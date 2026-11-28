@@ -21,6 +21,7 @@ const OPENED = new Map<string, readonly (readonly [string, string?])[]>([
   ["player-episodes", [["button[aria-label='Episodes']"]]],
   ["player-tracks", [["button[aria-label='Audio & subtitles']"]]],
   ["player-subtitles", [["button[aria-label='Audio & subtitles']"], ["[data-player-panel] button", "Subtitles"]]],
+  ["player-size", [["button[aria-label='Audio & subtitles']"], ["[data-player-panel] button", "Text size"]]],
   ["player-party-start", [["button[aria-label='Watch together']"]]],
   ["player-party", [["button[aria-label='Watch together']"]]],
   ["player-party-crowded", [["button[aria-label='Watch together']"]]],

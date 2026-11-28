@@ -119,6 +119,14 @@
     font-size: 1.6875rem;
   }
 
+  .player-subtitle-xl {
+    font-size: 2.0625rem;
+  }
+
+  .player-subtitle-xxl {
+    font-size: 2.4375rem;
+  }
+
   .player-subtitle-position {
     bottom: max(1rem, env(safe-area-inset-bottom));
   }
@@ -282,6 +290,14 @@
 
     .player-subtitle-large {
       font-size: 1.875rem;
+    }
+
+    .player-subtitle-xl {
+      font-size: 2.25rem;
+    }
+
+    .player-subtitle-xxl {
+      font-size: 2.625rem;
     }
   }
 

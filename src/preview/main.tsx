@@ -22,7 +22,7 @@ installTvRemote();
  * ?state=home-watching|home-fresh|home-finished (library home: shows in progress, none started, all watched)
  * ?state=profile|profile-open (profile page)
  * ?state=rename-episodes|rename-episode (rename dialogs over a release folder), organized (renamed season)
- * ?state=player|player-episodes|player-tracks|player-subtitles (the player and its side panels),
+ * ?state=player|player-episodes|player-tracks|player-subtitles|player-size (the player and its side panels),
  * player-party-start|player-party|player-party-crowded|player-party-leave (its watch-together panel),
  * login-tv|link|link-code (TV sign-in with a phone)
  * or ?state=skeleton-home|show|results|profile|admin (loading placeholders) under `bun run dev`.

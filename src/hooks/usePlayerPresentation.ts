@@ -14,7 +14,7 @@ const APPEARANCE_KEY = "nanime-subtitle-appearance-v1";
 function parseAppearance(value: unknown): SubtitleAppearance {
   if (typeof value === "object" && value !== null && "size" in value) {
     const { size } = value;
-    if (size === "small" || size === "medium" || size === "large") {
+    if (size === "small" || size === "medium" || size === "large" || size === "xl" || size === "xxl") {
       return { size };
     }
   }
