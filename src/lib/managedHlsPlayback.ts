@@ -3,7 +3,7 @@ import {
   releaseHlsPlayback,
   type HlsPlaybackLease,
 } from "../hlsApi.ts";
-import type { HlsAttachment } from "./hlsPlayback.ts";
+import type { HlsAttachment, HlsErrorKind } from "./hlsPlayback.ts";
 import { selectHlsPlaybackEngine } from "./hlsPlaybackSelection.ts";
 import { attachNativeHls } from "./nativeHlsPlayback.ts";
 import { attachmentLifecycle } from "./attachmentLifecycle.ts";
@@ -90,7 +90,7 @@ export function attachManagedHls(options: ManagedHlsAttachment, playerId: string
   const leasedOptions = {
     ...options,
     url: leasedHlsUrl(options.url, lease),
-    onError: (message: string, kind?: "media") => {
+    onError: (message: string, kind?: HlsErrorKind) => {
       if (lifecycle.active()) {
         options.onError(message, kind);
       }

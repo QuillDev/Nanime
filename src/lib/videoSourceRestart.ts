@@ -5,11 +5,14 @@ import type { MediaEntry } from "../types.ts";
 import { absolutePlaybackPosition, hlsTimelineOffset, planHlsSeek } from "./mediaTimeline.ts";
 import { attachManagedHls } from "./managedHlsPlayback.ts";
 import { markCodecUnplayable } from "./hevcPlayback.ts";
+import type { HlsErrorKind } from "./hlsPlayback.ts";
 
 export interface MutableSourceState {
   detach: (() => void) | undefined;
   hiddenAt: number | null;
   recoveryPending: boolean;
+  /** A new session replaced one the server dropped, and hasn't played yet. */
+  sessionReplaced: boolean;
   selectedAudio: number | null;
   pendingPosition: number | null;
   readonly playerId: string;
@@ -41,15 +44,31 @@ export function decoderFailed(video: HTMLVideoElement): boolean {
   return code === MediaError.MEDIA_ERR_DECODE || code === MediaError.MEDIA_ERR_SRC_NOT_SUPPORTED;
 }
 
-/** Reports playback errors, except a decoder failure on untouched video, which falls back instead. */
-export function playbackErrorHandler(options: Omit<RestartOptions, "audioTrack" | "position">): (message: string, kind?: "media") => void {
+/**
+ * Reports playback errors, except a decoder failure on untouched video, which
+ * falls back instead, and a session the server dropped (idle while paused, or a
+ * restart), which gets replaced once at the same spot.
+ */
+export function playbackErrorHandler(options: Omit<RestartOptions, "audioTrack" | "position">): (message: string, kind?: HlsErrorKind) => void {
   return (message, kind) => {
     const { video } = options.source;
     const position = video === null ? 0 : absolutePlaybackPosition(video.currentTime, options.source.timelineOffset, options.source.pendingPosition);
-    if (!fallBackFromPassthrough({ ...options, position }, kind === "media")) {
+    const recovered = fallBackFromPassthrough({ ...options, position }, kind === "media") ||
+      replaceExpiredSession({ ...options, position }, kind === "expired");
+    if (!recovered) {
       options.setError(message);
     }
   };
+}
+
+function replaceExpiredSession(options: Omit<RestartOptions, "audioTrack">, expired: boolean): boolean {
+  const { source } = options;
+  if (!expired || source.sessionReplaced) {
+    return false;
+  }
+  source.sessionReplaced = true;
+  restartHls({ ...options, audioTrack: source.selectedAudio });
+  return true;
 }
 
 /** Back to the original file served as-is, at the same spot. */
