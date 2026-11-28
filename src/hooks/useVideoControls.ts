@@ -8,6 +8,7 @@ import {
 } from "react";
 import { usePlayerFullscreen } from "./usePlayerFullscreen.ts";
 import { absoluteBufferedEnd, boundedSeekPosition } from "../lib/mediaTimeline.ts";
+import { loadVolume, saveVolume } from "../lib/volumePreference.ts";
 
 interface VideoControlState {
   readonly bufferedUntil: number;
@@ -58,7 +59,7 @@ function useVideoState({
   knownDuration,
   playbackPosition,
 }: VideoStateOptions) {
-  const [state, setState] = useState<VideoControlState>(INITIAL_STATE);
+  const [state, setState] = useState<VideoControlState>(() => ({ ...INITIAL_STATE, ...loadVolume() }));
   const handleDurationChange = useCallback((event: SyntheticEvent<HTMLVideoElement>) => {
     const video = event.currentTarget;
     const position = playbackPosition(video);
@@ -212,12 +213,24 @@ function usePlaybackActions(options: {
   return { handleTogglePlayback, handleSeek, handleSeekBy, handleVolume, handleToggleMuted };
 }
 
+/** Puts the remembered volume on the video when it mounts and saves every change after. */
+function useRememberedVolume(volume: number, muted: boolean, videoRef: RefObject<HTMLVideoElement | null>): void {
+  useEffect(() => {
+    if (videoRef.current !== null) {
+      videoRef.current.volume = volume;
+      videoRef.current.muted = muted;
+    }
+    saveVolume({ volume, muted });
+  }, [muted, videoRef, volume]);
+}
+
 export function useVideoControls(options: VideoControlsOptions): VideoControls {
   const { controlsVisible, knownDuration, playbackLocked, onBeforeSeek, onTimelineSeek, playbackPosition, playerRef, videoRef } = options;
   const { controlsVisibleRef, durationRef } = useControlRefs(controlsVisible, knownDuration);
   const playback = useVideoState({ controlsVisibleRef, durationRef, knownDuration, playbackPosition });
   const syncIfHidden = useHiddenSync({ controlsVisibleRef, playbackPosition, setState: playback.setState, videoRef });
   const actions = usePlaybackActions({ durationRef, onBeforeSeek, onTimelineSeek, playbackLocked, playbackPosition, setState: playback.setState, videoRef });
+  useRememberedVolume(playback.state.volume, playback.state.muted, videoRef);
   const { fullscreen, fullscreenError, handleToggleFullscreen } = usePlayerFullscreen(playerRef, videoRef);
   return {
     ...playback.state,
