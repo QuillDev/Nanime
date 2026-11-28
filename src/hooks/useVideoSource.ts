@@ -54,6 +54,7 @@ function usePlaybackErrorHandlers({ entry, setError, setOffset, sourceRef }: Err
   }, [entry, setError, setOffset, sourceRef]);
   const handlePlaying = useCallback(() => {
     sourceRef.current.pendingPosition = null;
+    sourceRef.current.sessionReplaced = false;
     setError(null);
   }, [setError, sourceRef]);
   return { handleVideoError, handlePlaying };
@@ -72,6 +73,7 @@ function useSourceReferences(options: SourceReferenceOptions) {
     detach: undefined,
     hiddenAt: null,
     recoveryPending: false,
+    sessionReplaced: false,
     selectedAudio: null,
     pendingPosition: null,
     passthroughCodec: null,

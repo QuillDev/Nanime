@@ -18,13 +18,27 @@ import hlsWorkerUrl from "hls.js/dist/hls.worker.js?url";
 export interface HlsAttachment {
   readonly video: HTMLVideoElement;
   readonly url: string;
-  /** `media`: the browser couldn't decode or buffer the video (as opposed to loading it). */
-  readonly onError: (message: string, kind?: "media") => void;
+  /**
+   * `media`: the browser couldn't decode or buffer the video (as opposed to loading it).
+   * `expired`: the server no longer has the session (it idled out or restarted).
+   */
+  readonly onError: (message: string, kind?: HlsErrorKind) => void;
   readonly resumeAt?: number;
   readonly shouldPlay?: boolean;
   readonly timelineOffset?: number;
   /** The playlist body already fetched from `url`, so hls.js doesn't ask the server again. */
   readonly playlist?: string;
+}
+
+export type HlsErrorKind = "expired" | "media";
+
+const SESSION_LOAD_ERRORS = new Set<string>([Hls.ErrorDetails.FRAG_LOAD_ERROR, Hls.ErrorDetails.LEVEL_LOAD_ERROR]);
+
+function errorKind(data: ErrorData): HlsErrorKind | undefined {
+  if (data.type === Hls.ErrorTypes.MEDIA_ERROR) {
+    return "media";
+  }
+  return SESSION_LOAD_ERRORS.has(data.details) && data.response?.code === 404 ? "expired" : undefined;
 }
 
 export function hlsJsSupported(): boolean {
@@ -112,7 +126,7 @@ function bindHlsEvents(hls: Hls, options: HlsAttachment): void {
       hls.recoverMediaError();
       return;
     }
-    onError(hlsErrorDetail(data), data.type === Hls.ErrorTypes.MEDIA_ERROR ? "media" : undefined);
+    onError(hlsErrorDetail(data), errorKind(data));
   });
 }
 
