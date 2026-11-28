@@ -3,7 +3,7 @@ import { useCallback, useState } from "react";
 import type { AudioTrack, PlayerStreamChoice, SubtitleTrack } from "../types.ts";
 import { PlayerPanel, PlayerPanelOption } from "./PlayerPanel.tsx";
 
-type SubtitleSize = "small" | "medium" | "large";
+type SubtitleSize = "small" | "medium" | "large" | "xl" | "xxl";
 
 export interface SubtitleAppearance {
   readonly size: SubtitleSize;
@@ -31,12 +31,9 @@ interface Choice {
   readonly handleSelect: () => void;
 }
 
-const SIZES: readonly SubtitleSize[] = ["small", "medium", "large"];
+const SIZES: readonly SubtitleSize[] = ["small", "medium", "large", "xl", "xxl"];
+const SIZE_LABELS = { small: "Small", medium: "Medium", large: "Large", xl: "XL", xxl: "XXL" } as const;
 const TITLES = { audio: "Audio", subtitles: "Subtitles", size: "Text size", video: "Video" } as const;
-
-function capitalized(text: string): string {
-  return text.charAt(0).toUpperCase() + text.slice(1);
-}
 
 function audioChoices(settings: PlayerTrackSettings): readonly Choice[] {
   return settings.audioTracks.map((track) => ({
@@ -62,7 +59,7 @@ function subtitleChoices(settings: PlayerTrackSettings): readonly Choice[] {
 function sizeChoices(settings: PlayerTrackSettings): readonly Choice[] {
   return SIZES.map((size) => ({
     key: size,
-    label: capitalized(size),
+    label: SIZE_LABELS[size],
     active: settings.appearance.size === size,
     handleSelect: () => { settings.onAppearance({ size }); },
   }));
