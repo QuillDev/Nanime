@@ -7,6 +7,7 @@ import { attachManagedHls } from "./managedHlsPlayback.ts";
 import { hlsTimelineOffset } from "./mediaTimeline.ts";
 
 export interface SourceAttachment {
+  readonly onBackgroundIdleMs: (idleMs: number | null) => void;
   readonly onPassthroughCodec: (codec: string | null) => void;
   readonly video: HTMLVideoElement;
   readonly entry: MediaEntry;
@@ -17,7 +18,7 @@ export interface SourceAttachment {
   readonly onTimelineOffset: (offset: number) => void;
 }
 export function attachSource(options: SourceAttachment): (() => void) | undefined {
-  const { video, entry, resumeAt, onError, playerId, direct, onTimelineOffset, onPassthroughCodec } = options;
+  const { video, entry, resumeAt, onBackgroundIdleMs, onError, playerId, direct, onTimelineOffset, onPassthroughCodec } = options;
   if (direct) {
     attachDirectVideoSource(video, entry.offlineUrl ?? streamUrl(entry.rel));
     return undefined;
@@ -26,6 +27,7 @@ export function attachSource(options: SourceAttachment): (() => void) | undefine
   return attachManagedHls({
     video,
     url: hlsUrl(entry.rel, null, resumeAt),
+    onBackgroundIdleMs,
     onError,
     resumeAt,
     timelineOffset,

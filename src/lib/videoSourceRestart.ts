@@ -8,6 +8,7 @@ import { markCodecUnplayable } from "./hevcPlayback.ts";
 import type { HlsErrorKind } from "./hlsPlayback.ts";
 
 export interface MutableSourceState {
+  backgroundIdleMs: number | null;
   detach: (() => void) | undefined;
   hiddenAt: number | null;
   recoveryPending: boolean;
@@ -35,6 +36,8 @@ export interface RestartOptions {
 
 function stopSource(source: MutableSourceState, setError: (error: string | null) => void): void {
   source.detach?.();
+  source.backgroundIdleMs = null;
+  source.hiddenAt = null;
   source.recoveryPending = false;
   setError(null);
 }
@@ -112,6 +115,9 @@ export function restartHls(options: RestartOptions): void {
     },
     onPassthroughCodec: (codec) => {
       source.passthroughCodec = codec;
+    },
+    onBackgroundIdleMs: (idleMs) => {
+      source.backgroundIdleMs = idleMs;
     },
   }, source.playerId);
 }

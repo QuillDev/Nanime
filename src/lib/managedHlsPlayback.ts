@@ -1,31 +1,48 @@
+import { HLS_SESSION_IDLE_MS, HLS_WARM_IDLE_MS } from "../../shared/playback.ts";
 import {
   leasedHlsUrl,
   releaseHlsPlayback,
   type HlsPlaybackLease,
 } from "../hlsApi.ts";
-import type { HlsAttachment, HlsErrorKind } from "./hlsPlayback.ts";
+import type {
+  HlsAttachment,
+  HlsErrorKind,
+  HlsSessionCredentials,
+  HlsSessionRenewal,
+} from "./hlsPlayback.ts";
 import { selectHlsPlaybackEngine } from "./hlsPlaybackSelection.ts";
 import { attachNativeHls } from "./nativeHlsPlayback.ts";
-import { attachmentLifecycle } from "./attachmentLifecycle.ts";
+import { attachmentLifecycle, type AttachmentLifecycle } from "./attachmentLifecycle.ts";
 
 interface LoadedHlsModule {
   readonly attachHls: (options: HlsAttachment) => (() => void) | undefined;
   readonly hlsJsSupported: () => boolean;
 }
 
+interface ResolvedAttachment {
+  readonly attachment: HlsAttachment;
+  readonly onBackgroundIdleMs?: ((idleMs: number | null) => void) | undefined;
+  readonly vod: boolean;
+}
+
 function attachLoadedHls(
   module: LoadedHlsModule,
-  options: HlsAttachment,
+  resolved: ResolvedAttachment,
 ): (() => void) | undefined {
-  const native = options.video.canPlayType("application/vnd.apple.mpegurl") !== "";
-  const engine = selectHlsPlaybackEngine(module.hlsJsSupported(), native);
+  const { attachment, onBackgroundIdleMs, vod } = resolved;
+  const engine = selectHlsPlaybackEngine(
+    module.hlsJsSupported(),
+    attachment.video.canPlayType("application/vnd.apple.mpegurl") !== "",
+  );
   if (engine === "hls.js") {
-    return module.attachHls(options);
+    onBackgroundIdleMs?.(null);
+    return module.attachHls(attachment);
   }
   if (engine === "native") {
-    return attachNativeHls(options);
+    onBackgroundIdleMs?.(vod ? HLS_WARM_IDLE_MS : HLS_SESSION_IDLE_MS);
+    return attachNativeHls(attachment);
   }
-  options.onError("This browser does not support HLS video playback.");
+  attachment.onError("This browser does not support HLS video playback.");
   return undefined;
 }
 
@@ -34,12 +51,16 @@ export interface ManagedHlsAttachment extends HlsAttachment {
   readonly onTimelineOffset?: (offset: number) => void;
   /** The codec the session streams untouched (`hevc`, `av1`), or null when it's converted. */
   readonly onPassthroughCodec?: (codec: string | null) => void;
+  /** Idle background threshold for engines that cannot renew expired segments underneath. */
+  readonly onBackgroundIdleMs?: (idleMs: number | null) => void;
 }
 
 interface SessionDetails {
   readonly offset: number | null;
   readonly passthroughCodec: string | null;
   readonly playlist: string | null;
+  readonly sessionId: string | null;
+  readonly vod: boolean;
 }
 
 /**
@@ -52,7 +73,7 @@ interface SessionDetails {
 async function sessionDetails(url: string): Promise<SessionDetails> {
   const response = await fetch(url, { credentials: "same-origin" });
   if (!response.ok) {
-    return { offset: null, passthroughCodec: null, playlist: null };
+    return { offset: null, passthroughCodec: null, playlist: null, sessionId: null, vod: false };
   }
   const playlist = await response.text();
   const start = Number(response.headers.get("x-nanime-hls-start") ?? Number.NaN);
@@ -60,18 +81,117 @@ async function sessionDetails(url: string): Promise<SessionDetails> {
     offset: Number.isFinite(start) ? start : null,
     passthroughCodec: response.headers.get("x-nanime-hls-passthrough"),
     playlist,
+    sessionId: response.headers.get("x-nanime-hls-session"),
+    vod: playlist.includes("#EXT-X-PLAYLIST-TYPE:VOD"),
   };
 }
 
-async function resolvedAttachment(options: ManagedHlsAttachment): Promise<HlsAttachment> {
-  const { offset, passthroughCodec, playlist } = await sessionDetails(options.url);
-  options.onPassthroughCodec?.(passthroughCodec);
-  const fetched = playlist === null ? options : { ...options, playlist };
-  if (offset === null) {
-    return fetched;
+function renewalUrl(baseUrl: string, lease: HlsPlaybackLease, startAt?: number): string {
+  const parsed = new URL(leasedHlsUrl(baseUrl, lease), "https://nanime.invalid");
+  if (startAt !== undefined && Number.isFinite(startAt) && startAt > 0) {
+    parsed.searchParams.set("start", String(startAt));
   }
-  options.onTimelineOffset?.(offset);
-  return { ...fetched, timelineOffset: offset };
+  return `${parsed.pathname}${parsed.search}`;
+}
+
+interface SessionRenewalOptions {
+  readonly baseUrl: string;
+  readonly initial: HlsSessionCredentials;
+  readonly lifecycle: AttachmentLifecycle;
+  readonly onLeaseChange: (lease: HlsPlaybackLease) => void;
+  readonly playerId: string;
+}
+
+async function openRenewedSession(
+  options: SessionRenewalOptions,
+  nextLease: HlsPlaybackLease,
+  startAt?: number,
+): Promise<HlsSessionCredentials | null> {
+  try {
+    const details = await sessionDetails(renewalUrl(options.baseUrl, nextLease, startAt));
+    if (!options.lifecycle.active()) {
+      void releaseSafely(nextLease);
+      return null;
+    }
+    return details.sessionId === null ? null : { session: details.sessionId, lease: nextLease.leaseId };
+  } catch {
+    return null;
+  }
+}
+
+function createSessionRenewal(options: SessionRenewalOptions): HlsSessionRenewal {
+  let credentials = options.initial;
+  let inFlight: Promise<HlsSessionCredentials | null> | null = null;
+  const startRenewal = async (startAt?: number): Promise<HlsSessionCredentials | null> => {
+    const nextLease: HlsPlaybackLease = { playerId: options.playerId, leaseId: crypto.randomUUID() };
+    options.onLeaseChange(nextLease);
+    try {
+      const next = await openRenewedSession(options, nextLease, startAt);
+      if (next !== null) {
+        credentials = next;
+      }
+      return next;
+    } finally {
+      inFlight = null;
+    }
+  };
+  return {
+    current: () => credentials,
+    renew(expiredSession: string, startAt?: number): Promise<HlsSessionCredentials | null> {
+      if (!options.lifecycle.active()) {
+        return Promise.resolve(null);
+      }
+      if (credentials.session !== expiredSession) {
+        return Promise.resolve(credentials);
+      }
+      inFlight ??= startRenewal(startAt);
+      return inFlight;
+    },
+  };
+}
+
+interface ResolveAttachmentOptions {
+  readonly baseUrl: string;
+  readonly leasedOptions: ManagedHlsAttachment;
+  readonly lease: HlsPlaybackLease;
+  readonly lifecycle: AttachmentLifecycle;
+  readonly onLeaseChange: (lease: HlsPlaybackLease) => void;
+}
+
+function mergeAttachmentDetails(
+  leasedOptions: ManagedHlsAttachment,
+  details: SessionDetails,
+  sessionRenewal: HlsSessionRenewal | undefined,
+): HlsAttachment {
+  let attachment: HlsAttachment = details.playlist === null ? leasedOptions : { ...leasedOptions, playlist: details.playlist };
+  if (sessionRenewal !== undefined) {
+    attachment = { ...attachment, sessionRenewal };
+  }
+  if (details.offset !== null) {
+    leasedOptions.onTimelineOffset?.(details.offset);
+    attachment = { ...attachment, timelineOffset: details.offset };
+  }
+  return attachment;
+}
+
+async function resolvedAttachment(options: ResolveAttachmentOptions): Promise<ResolvedAttachment> {
+  const { baseUrl, lease, leasedOptions, lifecycle, onLeaseChange } = options;
+  const details = await sessionDetails(leasedOptions.url);
+  leasedOptions.onPassthroughCodec?.(details.passthroughCodec);
+  const sessionRenewal = details.vod && details.sessionId !== null
+    ? createSessionRenewal({
+        baseUrl,
+        initial: { session: details.sessionId, lease: lease.leaseId },
+        lifecycle,
+        onLeaseChange,
+        playerId: lease.playerId,
+      })
+    : undefined;
+  return {
+    attachment: mergeAttachmentDetails(leasedOptions, details, sessionRenewal),
+    onBackgroundIdleMs: leasedOptions.onBackgroundIdleMs,
+    vod: details.vod,
+  };
 }
 
 async function releaseSafely(lease: HlsPlaybackLease): Promise<void> {
@@ -83,13 +203,13 @@ async function releaseSafely(lease: HlsPlaybackLease): Promise<void> {
 }
 
 export function attachManagedHls(options: ManagedHlsAttachment, playerId: string): () => void {
-  const lease: HlsPlaybackLease = { playerId, leaseId: crypto.randomUUID() };
+  let activeLease: HlsPlaybackLease = { playerId, leaseId: crypto.randomUUID() };
   const lifecycle = attachmentLifecycle(() => {
-    void releaseSafely(lease);
+    void releaseSafely(activeLease);
   });
-  const leasedOptions = {
+  const leasedOptions: ManagedHlsAttachment = {
     ...options,
-    url: leasedHlsUrl(options.url, lease),
+    url: leasedHlsUrl(options.url, activeLease),
     onError: (message: string, kind?: HlsErrorKind) => {
       if (lifecycle.active()) {
         options.onError(message, kind);
@@ -98,12 +218,20 @@ export function attachManagedHls(options: ManagedHlsAttachment, playerId: string
   };
   void (async (): Promise<void> => {
     try {
-      const [module, attachment] = await Promise.all([
+      const [module, resolved] = await Promise.all([
         import("./hlsPlayback.ts"),
-        resolvedAttachment(leasedOptions),
+        resolvedAttachment({
+          baseUrl: options.url,
+          lease: activeLease,
+          leasedOptions,
+          lifecycle,
+          onLeaseChange: (next) => {
+            activeLease = next;
+          },
+        }),
       ]);
       if (lifecycle.active()) {
-        lifecycle.attach(attachLoadedHls(module, attachment));
+        lifecycle.attach(attachLoadedHls(module, resolved));
       }
     } catch (error: unknown) {
       if (lifecycle.active()) {

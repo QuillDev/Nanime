@@ -1,7 +1,7 @@
 import { useEffect, type RefObject } from "react";
-import { HLS_SESSION_IDLE_MS } from "../../shared/playback.ts";
 
 interface BackgroundSource {
+  backgroundIdleMs: number | null;
   hiddenAt: number | null;
   recoveryPending: boolean;
   readonly video: HTMLVideoElement | null;
@@ -15,17 +15,23 @@ interface BackgroundRecoveryOptions<T extends BackgroundSource> {
 }
 
 function suspend(source: BackgroundSource): void {
-  source.hiddenAt ??= Date.now();
+  if (source.backgroundIdleMs !== null) {
+    source.hiddenAt ??= Date.now();
+  }
 }
 
-export function backgroundRecoveryDue(hiddenAt: number | null, now: number): boolean {
-  return hiddenAt !== null && now - hiddenAt >= HLS_SESSION_IDLE_MS;
+export function backgroundRecoveryDue(
+  hiddenAt: number | null,
+  now: number,
+  idleMs: number | null,
+): boolean {
+  return idleMs !== null && hiddenAt !== null && now - hiddenAt >= idleMs;
 }
 
 function updateRecoveryState(source: BackgroundSource): void {
   const { hiddenAt } = source;
   source.hiddenAt = null;
-  source.recoveryPending ||= backgroundRecoveryDue(hiddenAt, Date.now());
+  source.recoveryPending ||= backgroundRecoveryDue(hiddenAt, Date.now(), source.backgroundIdleMs);
 }
 
 function recoverIfNeeded(
