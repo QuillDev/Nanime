@@ -10,7 +10,16 @@ import {
   useSubtitleDisplay,
 } from "../hooks/usePlayerPresentation.ts";
 import { useAudioSelection, useSubtitleTracks } from "../hooks/useSubtitleTracks.ts";
-import type { EpisodeDisplay, MediaEntry, PlayerStreamChoice, PreferredAudioLanguage, SubtitleTrack } from "../types.ts";
+import type {
+  AudioTrackPreference,
+  EpisodeDisplay,
+  MediaEntry,
+  PlayerStreamChoice,
+  PreferredAudioLanguage,
+  ShowTrackPreference,
+  SubtitleTrack,
+  SubtitleTrackPreference,
+} from "../types.ts";
 import { PlayerCenter, PlayerPanels, PlayerTopBar } from "./PlayerChrome.tsx";
 import { PlayerControls } from "./PlayerControls.tsx";
 import { PlayerDiagnostics, PlayerErrors, PlayerPlaybackOverlay } from "./PlayerPlaybackOverlay.tsx";
@@ -27,6 +36,9 @@ interface PlayerSurfaceProps {
   readonly onClose: () => void;
   readonly entry: MediaEntry;
   readonly preferredAudioLanguage: PreferredAudioLanguage | null;
+  readonly showPreference: ShowTrackPreference | null;
+  readonly onSaveAudioPreference?: ((audio: AudioTrackPreference) => void) | undefined;
+  readonly onSaveSubtitlePreference?: ((subtitle: SubtitleTrackPreference) => void) | undefined;
   readonly playbackMode: "direct" | "hls";
   readonly episodeDisplay: EpisodeDisplay | null;
   readonly timelineOffset: number;
@@ -45,15 +57,22 @@ interface PlayerSurfaceProps {
   readonly stream: PlayerStreamChoice | null;
 }
 
-function usePlayerTracks(
-  entry: MediaEntry,
-  onAudioTrack: (index: number) => void,
-  preferredLanguage: PreferredAudioLanguage | null,
-) {
+interface PlayerTracksOptions {
+  readonly entry: MediaEntry;
+  readonly onAudioTrack: (index: number) => void;
+  readonly preferredAudio: AudioTrackPreference | null;
+  readonly preferredLanguage: PreferredAudioLanguage | null;
+  readonly onSaveAudioPreference?: ((audio: AudioTrackPreference) => void) | undefined;
+}
+
+function usePlayerTracks(options: PlayerTracksOptions) {
+  const { entry, onAudioTrack, preferredAudio, preferredLanguage, onSaveAudioPreference } = options;
   const subtitles = useSubtitleTracks(entry.rel);
   const audio = useAudioSelection(entry.rel, onAudioTrack, {
     enabled: entry.offlineUrl === undefined,
+    preferredAudio,
     preferredLanguage,
+    onSelectPreference: onSaveAudioPreference,
   });
   return { audio, subtitles };
 }
@@ -141,13 +160,20 @@ function useRevealControls(syncIfHidden: () => void, handleActivity: () => void)
 }
 
 export function PlayerSurface({
-  entry, preferredAudioLanguage, playbackMode, playbackLocked,
+  entry, preferredAudioLanguage, showPreference, onSaveAudioPreference, onSaveSubtitlePreference,
+  playbackMode, playbackLocked,
   episodeDisplay, timelineOffset, knownDuration, videoRef,
   setVideo, handleVideoError, handlePlaying, handleSourceMetadata, progress,
   nextAvailable, onNext, onClose, library, party,
   onAudioTrack, onTimelineSeek, playbackPosition, stream,
 }: PlayerSurfaceProps): React.JSX.Element {
-  const { audio, subtitles } = usePlayerTracks(entry, onAudioTrack, preferredAudioLanguage);
+  const { audio, subtitles } = usePlayerTracks({
+    entry,
+    onAudioTrack,
+    preferredAudio: showPreference?.audio ?? null,
+    preferredLanguage: preferredAudioLanguage,
+    onSaveAudioPreference,
+  });
   const playerRef = useRef<HTMLDivElement | null>(null);
   const { visibility, panels, controlsVisible } = usePlayerChromeState();
   const video = usePlayerVideo({
@@ -156,7 +182,10 @@ export function PlayerSurface({
   });
   const handleShowControls = useRevealControls(video.controls.syncIfHidden, visibility.handleActivity);
   const playbackEvents = usePlaybackEvents(progress, video.controls, { onPlay: handleShowControls, onSourceMetadata: handleSourceMetadata });
-  const display = useSubtitleDisplay(subtitles.data);
+  const display = useSubtitleDisplay(subtitles.data, {
+    preferredSubtitle: showPreference?.subtitle ?? null,
+    onSelectPreference: onSaveSubtitlePreference,
+  });
   const interaction = usePlayerSurfaceInteraction({
     playerRef, controlsVisible,
     onTogglePlayback: video.controls.handleTogglePlayback,

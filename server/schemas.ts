@@ -88,6 +88,29 @@ export const audioTrackSchema = object({
   isDefault: boolean(),
   sizeBytes: nullableNumber,
 });
+export const audioTrackPreferenceSchema = object({
+  language: string({ minLength: 1, maxLength: 200 }),
+  label: string({ minLength: 1, maxLength: 200 }),
+});
+export const subtitleTrackPreferenceSchema = union([
+  object({ mode: literal("off") }),
+  object({
+    mode: literal("track"),
+    language: string({ minLength: 1, maxLength: 200 }),
+    label: string({ minLength: 1, maxLength: 200 }),
+  }),
+]);
+const nullableAudioTrackPreferenceSchema = union([audioTrackPreferenceSchema, nullValue()]);
+const nullableSubtitleTrackPreferenceSchema = union([subtitleTrackPreferenceSchema, nullValue()]);
+export const showTrackPreferenceSchema = object({
+  audio: nullableAudioTrackPreferenceSchema,
+  subtitle: nullableSubtitleTrackPreferenceSchema,
+});
+export const showTrackPreferenceUpdateSchema = object({
+  show: string({ minLength: 1, maxLength: 500 }),
+  audio: optional(nullableAudioTrackPreferenceSchema),
+  subtitle: optional(nullableSubtitleTrackPreferenceSchema),
+});
 export const playbackProgressSchema = object({
   rel: string(),
   position: number(),

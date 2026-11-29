@@ -60,6 +60,7 @@ export function PlayerPreview({ show, progress, party }: PlayerPreviewProps): Re
       anilistTarget={null}
       knownDuration={1440}
       preferredAudioLanguage={null}
+      showPreference={null}
     />
   );
   return (

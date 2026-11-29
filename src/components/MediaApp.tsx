@@ -2,7 +2,7 @@ import { Suspense, useCallback, useEffect, useMemo, type ChangeEvent } from "rea
 import type { AuthUser, MediaEntry } from "../types.ts";
 import type { ShowGroup } from "../lib/library.ts";
 import { useLibrary, useMediaDuration } from "../hooks/useLibrary.ts";
-import { usePlaybackProgress } from "../hooks/usePlaybackProgress.ts";
+import { usePlaybackProgress, useShowTrackPreference } from "../hooks/usePlaybackProgress.ts";
 import {
   closeEpisode,
   navigateToEpisode,
@@ -110,13 +110,14 @@ function PlayerLayer({
   readonly entries: readonly MediaEntry[] | undefined;
   readonly canTranscode: boolean;
 }): React.JSX.Element | null {
+  const showTracks = useShowTrackPreference(navigation.selected?.folder ?? null);
   const library = useMemo(() => ({
     shows: index.shows,
     metadata: index.metadata,
     progress: progress.data ?? EMPTY_PROGRESS,
     onSelect,
   }), [index.shows, index.metadata, progress.data, onSelect]);
-  if (navigation.selected === null || progress.status === "pending") {
+  if (navigation.selected === null || progress.status === "pending" || showTracks.pending) {
     return null;
   }
   const initialProgress = progress.data?.[navigation.selected.rel];
@@ -126,7 +127,7 @@ function PlayerLayer({
   return (
     <Suspense fallback={PLAYER_LOADING}>
       <PlaybackGate key={navigation.selected.rel} entry={navigation.selected} canTranscode={canTranscode} seasonPaths={seasonStreamPaths(entries, navigation.selected)} onClose={closeEpisode}>
-        <Player key={navigation.selected.rel} entry={navigation.selected} episodeDisplay={navigation.display} anilistTarget={navigation.target} nextAvailable={navigation.next !== null} library={library} initialProgress={initialProgress} knownDuration={knownDuration} preferredAudioLanguage={preferredAudioLanguage} onClose={closeEpisode} onNext={navigation.handleNext} />
+        <Player key={navigation.selected.rel} entry={navigation.selected} episodeDisplay={navigation.display} anilistTarget={navigation.target} nextAvailable={navigation.next !== null} library={library} initialProgress={initialProgress} knownDuration={knownDuration} preferredAudioLanguage={preferredAudioLanguage} showPreference={showTracks.preference} onSaveAudioPreference={showTracks.handleAudioPreference} onSaveSubtitlePreference={showTracks.handleSubtitlePreference} onClose={closeEpisode} onNext={navigation.handleNext} />
       </PlaybackGate>
     </Suspense>
   );

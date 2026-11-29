@@ -17,6 +17,8 @@ import {
   type PlaybackWatchedUpdate,
 } from "../playbackApi.ts";
 
+export { useShowTrackPreference } from "./useShowPreferences.ts";
+
 const playbackProgressKey = ["playback-progress"] as const;
 
 interface DismissContext {

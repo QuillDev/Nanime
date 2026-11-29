@@ -1,6 +1,7 @@
 import { afterAll, beforeAll, expect, test } from "bun:test";
 import { copyFile, mkdir, readFile, rm, stat, utimes, writeFile } from "node:fs/promises";
 import { join } from "node:path";
+import type { ShowTrackPreferences } from "../shared/audioLanguage.ts";
 import { startLibraryTestServer, statusOf, viewerCookie, type LibraryTestServer } from "./libraryFilesTestServer.ts";
 import { firstVideoPacket, makeClip, probeStreams } from "./testMedia.ts";
 import { withTemporaryDirectory } from "./testProcess.ts";
@@ -299,4 +300,61 @@ test("episode thumbnails are rendered once and kept across restarts, and revalid
   await utimes(file, atime, new Date(mtime.getTime() + 60_000));
   expect(await statusAt(`/thumbnail?${query({ path: episode })}`)).toBe(404);
   await rm(join(target().media, "Thumb Show"), { recursive: true });
+}, 60_000);
+
+async function hlsAudio(params: Record<string, string>): Promise<{ readonly session: string | null; readonly language: string | undefined }> {
+  const opened = await playlist(params);
+  expect(opened.status).toBe(200);
+  const [first = ""] = opened.segments;
+  const streams = await inspect(await get(first), "segment.ts", probeStreams);
+  return { session: opened.session, language: streams.find((stream) => stream.codec_type === "audio")?.tags?.language };
+}
+
+test("per-show audio and subtitle preferences persist per user and steer subsequent HLS streams", async () => {
+  expect(await statusOf(target().request("/api/show-preferences", { cookie: null }))).toBe(401);
+  const initial = await hlsAudio({ path: H264 });
+  expect(initial.language).toBe("eng");
+
+  const saveAudio = await target().request("/api/show-preferences", {
+    method: "PUT",
+    cookie: viewer,
+    json: { show: "Clip Show", audio: { language: "jpn", label: "JPN · Mono" } },
+  });
+  expect(saveAudio.status).toBe(200);
+  const saveSubtitle = await target().request("/api/show-preferences", {
+    method: "PUT",
+    cookie: viewer,
+    json: { show: "Clip Show", subtitle: { mode: "off" } },
+  });
+  expect(saveSubtitle.status).toBe(200);
+
+  const expected: ShowTrackPreferences = {
+    "Clip Show": { audio: { language: "jpn", label: "JPN · Mono" }, subtitle: { mode: "off" } },
+  };
+  expect(await json<ShowTrackPreferences>("/api/show-preferences")).toEqual(expected);
+  // Another signed-in user (admin) keeps their own empty preferences.
+  const adminPrefs = await target().request("/api/show-preferences");
+  expect(await adminPrefs.json()).toEqual({});
+
+  // Saving the show preference must not reuse the older English HLS session.
+  const updated = await hlsAudio({ path: H264 });
+  expect(updated.session).not.toBe(initial.session);
+  expect(updated.language).toBe("jpn");
+
+  // Per-show preference overrides the account's global audio language, while an explicit audio index still wins.
+  const globalEn = await target().request("/api/auth/preferences", {
+    method: "PUT",
+    cookie: viewer,
+    json: { audioLanguage: "en" },
+  });
+  expect(globalEn.status).toBe(200);
+  const withGlobalEn = await hlsAudio({ path: H264 });
+  const explicit = await hlsAudio({ path: H264, audio: "1" });
+  expect(withGlobalEn.language).toBe("jpn");
+  expect(explicit.language).toBe("eng");
+
+  await target().restart();
+  expect(await json<ShowTrackPreferences>("/api/show-preferences")).toEqual(expected);
+  const afterRestart = await hlsAudio({ path: H264 });
+  expect(afterRestart.language).toBe("jpn");
 }, 60_000);

@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import { chmod, lstat, mkdir, realpath, rename, unlink } from "node:fs/promises";
 import { extname, join, relative, resolve, sep } from "node:path";
 import { libraryWriterResponse, revalidateWriterSource, type WriterSource } from "./libraryWriterAdmission.ts";
-import type { OfflineMediaArtifact } from "../shared/types.ts";
+import type { AudioTrackPreference, OfflineMediaArtifact } from "../shared/types.ts";
 import { db, execute, type OfflineMediaArtifactRow, OfflineMediaArtifactRowSchema, queryOne, queryRows } from "./database.ts";
 import { jsonObject } from "./json.ts";
 import { probeDuration, selectedAudioIndex } from "./offlineMediaInspection.ts";
@@ -21,6 +21,7 @@ export interface OfflineMediaOptions {
   readonly videoExtensions: ReadonlySet<string>;
   readonly directPlayExtensions: ReadonlySet<string>;
   readonly preferredAudioLanguage?: string | null;
+  readonly preferredAudioForRel?: (rel: string) => AudioTrackPreference | null;
 }
 
 interface Source {
@@ -308,7 +309,11 @@ async function prepareClaimedSource(
     return new Response(resolution.error ?? "Video not found", { status: 404 });
   }
   const { source } = resolution;
-  const audio = await selectedAudioIndex(source.abs, requestedAudio, preferredAudioLanguage);
+  const audio = await selectedAudioIndex(source.abs, {
+    audioIndex: requestedAudio,
+    preferredAudio: options.preferredAudioForRel?.(source.rel) ?? null,
+    preferredLanguage: preferredAudioLanguage,
+  });
   if (audio === undefined) {
     return new Response("Audio track not found", { status: 404 });
   }

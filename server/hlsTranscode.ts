@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 import { join } from "node:path";
 import { HLS_SEGMENT_SECONDS } from "../shared/playback.ts";
+import type { AudioTrackPreference } from "../shared/audioLanguage.ts";
 import { audioTracks, selectedAudioTrack, type AudioTrack } from "./audioTracks.ts";
 
 export { HLS_SEGMENT_SECONDS } from "../shared/playback.ts";
@@ -32,6 +33,7 @@ export interface HlsStreamSource {
 export interface HlsSourceOptions extends HlsOptions {
   readonly abs: string;
   readonly audioIndex: number | null;
+  readonly preferredAudio?: AudioTrackPreference | null;
   readonly preferredAudioLanguage: string | null;
   readonly source: HlsStreamSource;
 }
@@ -61,6 +63,7 @@ interface HlsSessionKeyOptions extends HlsOptions {
   readonly source?: HlsStreamSource;
   readonly audioIndex: number | null;
   readonly leaseId: string | null;
+  readonly preferredAudio?: AudioTrackPreference | null;
   readonly preferredAudioLanguage: string | null;
   readonly userId: number;
 }
@@ -68,6 +71,7 @@ interface HlsSessionKeyOptions extends HlsOptions {
 export function hlsSessionKey(options: HlsSessionKeyOptions, segmentIndex: number): string {
   return createHash("sha256").update([
     String(options.userId), options.abs, String(options.audioIndex),
+    options.preferredAudio?.language ?? "", options.preferredAudio?.label ?? "",
     String(options.preferredAudioLanguage), String(segmentIndex),
     options.hardwareAcceleration, options.leaseId === null ? "legacy" : "managed",
     options.source?.input ?? options.abs, options.source?.videoMode ?? "encode",
@@ -293,7 +297,11 @@ export async function sessionStreams(options: HlsSourceOptions): Promise<{
   readonly audioTrack: AudioTrack | undefined | null;
   readonly source: HlsStreamSource;
 }> {
-  const audioTrack = await selectedAudioTrack(options.abs, options.audioIndex, options.preferredAudioLanguage);
+  const audioTrack = await selectedAudioTrack(options.abs, {
+    audioIndex: options.audioIndex,
+    preferredAudio: options.preferredAudio,
+    preferredLanguage: options.preferredAudioLanguage,
+  });
   const source = audioTrack === null
     ? options.source
     : await storedAudioSource(options.abs, options.source, audioTrack);

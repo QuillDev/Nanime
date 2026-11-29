@@ -54,3 +54,9 @@ export function showMetadataKey(show: string): string {
 export function seasonMetadataKey(show: string, season: string): string {
   return `season:${show} / ${season}`;
 }
+
+export function showForRel(rel: string): string {
+  const slash = rel.lastIndexOf("/");
+  const folder = slash <= 0 ? "" : rel.slice(0, slash);
+  return folderIdentity(folder).show;
+}

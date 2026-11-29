@@ -2,10 +2,13 @@ import { useWatchTogether, useWatchTogetherPosition } from "./WatchTogether.tsx"
 import { useCallback } from "react";
 import type {
   AniListPlaybackTarget,
+  AudioTrackPreference,
   EpisodeDisplay,
   MediaEntry,
   PlaybackProgress,
   PreferredAudioLanguage,
+  ShowTrackPreference,
+  SubtitleTrackPreference,
 } from "../types.ts";
 import { usePlayerProgress, playerResumePosition } from "../hooks/usePlayerProgress.ts";
 import { useVideoSource } from "../hooks/useVideoSource.ts";
@@ -49,6 +52,9 @@ interface PlayerProps {
   readonly anilistTarget: AniListPlaybackTarget | null;
   readonly knownDuration: number;
   readonly preferredAudioLanguage: PreferredAudioLanguage | null;
+  readonly showPreference: ShowTrackPreference | null;
+  readonly onSaveAudioPreference?: ((audio: AudioTrackPreference) => void) | undefined;
+  readonly onSaveSubtitlePreference?: ((subtitle: SubtitleTrackPreference) => void) | undefined;
 }
 
 export function Player({
@@ -62,8 +68,12 @@ export function Player({
   anilistTarget,
   knownDuration,
   preferredAudioLanguage,
+  showPreference,
+  onSaveAudioPreference,
+  onSaveSubtitlePreference,
 }: PlayerProps): React.JSX.Element {
   const resumeAt = useWatchTogetherPosition(entry.rel, playerResumePosition(initialProgress));
+  const hasAudioPreference = preferredAudioLanguage !== null || (showPreference?.audio ?? null) !== null;
   const {
     playbackError,
     videoRef,
@@ -77,7 +87,7 @@ export function Player({
     playbackPosition,
     playbackMode,
     stream,
-  } = useVideoSource(entry, resumeAt, preferredAudioLanguage);
+  } = useVideoSource(entry, resumeAt, hasAudioPreference);
 
   const together = useWatchTogether({ rel: entry.rel, videoRef, playbackPosition, onSeek: handleTimelineSeek });
   const progress = usePlayerProgress({
@@ -115,6 +125,9 @@ export function Player({
             playbackLocked={together.guestId !== null}
             entry={entry}
             preferredAudioLanguage={preferredAudioLanguage}
+            showPreference={showPreference}
+            onSaveAudioPreference={onSaveAudioPreference}
+            onSaveSubtitlePreference={onSaveSubtitlePreference}
             playbackMode={playbackMode}
             episodeDisplay={episodeDisplay}
             timelineOffset={timelineOffset}

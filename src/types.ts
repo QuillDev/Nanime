@@ -4,7 +4,13 @@ import type {
   TranscodePreset,
 } from "../shared/types.ts";
 
-export type { PreferredAudioLanguage } from "../shared/audioLanguage.ts";
+export type {
+  AudioTrackPreference,
+  PreferredAudioLanguage,
+  ShowTrackPreference,
+  ShowTrackPreferences,
+  SubtitleTrackPreference,
+} from "../shared/audioLanguage.ts";
 
 export type {
   AniListListEntry,

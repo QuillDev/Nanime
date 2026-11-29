@@ -1,4 +1,5 @@
 import { watchTogetherRoute } from "./watchTogetherRoutes.ts";
+import { showPreferencesRoute } from "./showPreferences.ts";
 import type { AuthUser } from "../shared/types.ts";
 import type { AniListPlaybackTarget } from "./anilistAccountTypes.ts";
 import {
@@ -37,6 +38,10 @@ export function playbackRoute(
 ): Response | Promise<Response> | null {
   const { pathname, url, req, user } = context;
   const updates = updateOptions(user.id, options);
+  const showPreferences = showPreferencesRoute(pathname, req, user.id);
+  if (showPreferences !== null) {
+    return showPreferences;
+  }
   if (pathname === "/api/progress" && req.method === "GET") {
     return playbackProgressResponse(user.id);
   }
