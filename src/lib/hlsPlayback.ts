@@ -14,6 +14,9 @@ import Hls, {
 // hls.js demuxes and remuxes every MPEG-TS segment on the main thread, where
 // it competes with the player UI (and is heaviest on TVs and phones).
 import hlsWorkerUrl from "hls.js/dist/hls.worker.js?url";
+import { renewableFragmentLoader, type HlsSessionRenewal } from "./hlsFragmentRenewal.ts";
+
+export type { HlsSessionCredentials, HlsSessionRenewal } from "./hlsFragmentRenewal.ts";
 
 export interface HlsAttachment {
   readonly video: HTMLVideoElement;
@@ -28,6 +31,8 @@ export interface HlsAttachment {
   readonly timelineOffset?: number;
   /** The playlist body already fetched from `url`, so hls.js doesn't ask the server again. */
   readonly playlist?: string;
+  /** Renews an expired on-demand session underneath hls.js so playback stays seamless. */
+  readonly sessionRenewal?: HlsSessionRenewal;
 }
 
 export type HlsErrorKind = "expired" | "media" | "network";
@@ -227,11 +232,7 @@ function prefetchedPlaylistLoader(url: string, playlist: string): PlaylistLoader
   };
 }
 
-export function attachHls(options: HlsAttachment): (() => void) | undefined {
-  if (!hlsJsSupported()) {
-    options.onError("This browser does not support HLS video playback.");
-    return undefined;
-  }
+function hlsConfig(options: HlsAttachment): Partial<HlsConfig> {
   const config: Partial<HlsConfig> = {
     autoStartLoad: false,
     maxBufferLength: 30,
@@ -258,7 +259,18 @@ export function attachHls(options: HlsAttachment): (() => void) | undefined {
   if (options.playlist !== undefined) {
     config.pLoader = prefetchedPlaylistLoader(options.url, options.playlist);
   }
-  const hls = new Hls(config);
+  if (options.sessionRenewal !== undefined) {
+    config.fLoader = renewableFragmentLoader(options.sessionRenewal);
+  }
+  return config;
+}
+
+export function attachHls(options: HlsAttachment): (() => void) | undefined {
+  if (!hlsJsSupported()) {
+    options.onError("This browser does not support HLS video playback.");
+    return undefined;
+  }
+  const hls = new Hls(hlsConfig(options));
   const unbindPageLifecycle = startHls(hls, options);
   return () => {
     unbindPageLifecycle();

@@ -1,10 +1,7 @@
-import { HLS_SESSION_IDLE_MS } from "../shared/playback.ts";
+import { HLS_SESSION_IDLE_MS, HLS_WARM_IDLE_MS } from "../shared/playback.ts";
 
-/** Passthrough and cached sessions hold no active encoder while paused, so keep them warm across short pauses. */
-const HLS_ON_DEMAND_IDLE_MS = 15 * 60 * 1000;
-
-export function isHlsIdleExpired(lastAccess: number, now: number, onDemand: boolean): boolean {
-  const timeoutMs = onDemand ? HLS_ON_DEMAND_IDLE_MS : HLS_SESSION_IDLE_MS;
+export function isHlsIdleExpired(lastAccess: number, now: number, keepWarm: boolean): boolean {
+  const timeoutMs = keepWarm ? HLS_WARM_IDLE_MS : HLS_SESSION_IDLE_MS;
   return lastAccess <= now - timeoutMs;
 }
 

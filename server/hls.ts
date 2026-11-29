@@ -471,14 +471,18 @@ export async function releaseHlsPlayback(
   return true;
 }
 
+function keepsWarm(session: HlsSession | undefined): boolean {
+  return session !== undefined && (session.onDemand || session.process.exitCode !== null);
+}
+
 async function cleanupSessions(): Promise<void> {
   const now = Date.now();
   const expiredLeases = [...leasesById.values()].filter((lease) => (
-    isHlsIdleExpired(lease.lastAccess, now, sessionsById.get(lease.sessionId)?.onDemand ?? false)
+    isHlsIdleExpired(lease.lastAccess, now, keepsWarm(sessionsById.get(lease.sessionId)))
   ));
   await Promise.all(expiredLeases.map((lease) => releaseHlsPlayback(lease.userId, lease.playerId, lease.id)));
   const expired = [...sessionsById.values()].filter((session) => (
-    session.leases.size === 0 && isHlsIdleExpired(session.lastAccess, now, session.onDemand)
+    session.leases.size === 0 && isHlsIdleExpired(session.lastAccess, now, keepsWarm(session))
   ));
   await Promise.all(expired.map((session) => removeSession(session)));
   const cutoff = now - HLS_SESSION_IDLE_MS;

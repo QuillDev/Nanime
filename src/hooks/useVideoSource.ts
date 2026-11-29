@@ -48,11 +48,18 @@ interface ErrorHandlerOptions {
   readonly sourceRef: React.RefObject<MutableSourceState>;
 }
 
+function videoErrorKind(video: HTMLVideoElement): "media" | "network" | undefined {
+  if (decoderFailed(video)) {
+    return "media";
+  }
+  return video.error?.code === MediaError.MEDIA_ERR_NETWORK ? "network" : undefined;
+}
+
 function usePlaybackErrorHandlers({ entry, setError, setOffset, sourceRef }: ErrorHandlerOptions) {
   const handleVideoError = useCallback((event: SyntheticEvent<HTMLVideoElement>) => {
     // A decoder that can't play the untouched video gets the converted stream instead of an error.
     const report = playbackErrorHandler({ entry, setError, setOffset, source: sourceRef.current });
-    report(videoErrorDetail(event.currentTarget), decoderFailed(event.currentTarget) ? "media" : undefined);
+    report(videoErrorDetail(event.currentTarget), videoErrorKind(event.currentTarget));
   }, [entry, setError, setOffset, sourceRef]);
   const handlePlaying = useCallback(() => {
     if (sourceRef.current.recoveryPending) {
@@ -75,6 +82,7 @@ interface SourceReferenceOptions {
 function useSourceReferences(options: SourceReferenceOptions) {
   const { direct, entry, resumeAt, timelineOffset } = options;
   const sourceRef = useRef<MutableSourceState>({
+    backgroundIdleMs: null,
     detach: undefined,
     hiddenAt: null,
     recoveryPending: false,
@@ -137,6 +145,9 @@ export function useVideoSource(
           },
           onPassthroughCodec: (codec) => {
             sourceRef.current.passthroughCodec = codec;
+          },
+          onBackgroundIdleMs: (idleMs) => {
+            sourceRef.current.backgroundIdleMs = idleMs;
           },
         });
         return () => cleanupSource(sourceRef.current, videoRef, setVideoElement);
