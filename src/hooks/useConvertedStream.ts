@@ -21,6 +21,7 @@ interface ConvertedStreamOptions {
   readonly setError: (error: string | null) => void;
   readonly setOffset: (offset: number) => void;
   readonly sourceRef: React.RefObject<MutableSourceState>;
+  readonly video: HTMLVideoElement | null;
 }
 
 /** The original-or-converted choice: switching picks playback back up at the same spot. */
@@ -51,18 +52,20 @@ interface BackgroundRestartOptions {
   readonly setError: (error: string | null) => void;
   readonly setOffset: (offset: number) => void;
   readonly sourceRef: React.RefObject<MutableSourceState>;
+  readonly video: HTMLVideoElement | null;
 }
 
 function useBackgroundRestart(options: BackgroundRestartOptions): void {
-  const { direct, entry, playbackPosition, setError, setOffset, sourceRef } = options;
-  const recover = useCallback((video: HTMLVideoElement) => {
+  const { direct, entry, playbackPosition, setError, setOffset, sourceRef, video } = options;
+  const recover = useCallback((element: HTMLVideoElement) => {
+    sourceRef.current.sessionReplaced = false;
     restartHls({
       audioTrack: sourceRef.current.selectedAudio, entry,
-      position: playbackPosition(video), setError, setOffset,
+      position: playbackPosition(element), setError, setOffset,
       source: sourceRef.current,
     });
   }, [entry, playbackPosition, setError, setOffset, sourceRef]);
-  useHlsBackgroundRecovery({ enabled: !direct, onRecover: recover, sourceRef });
+  useHlsBackgroundRecovery({ enabled: !direct, onRecover: recover, sourceRef, video });
 }
 
 /**

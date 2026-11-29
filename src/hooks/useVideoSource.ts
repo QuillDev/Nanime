@@ -33,7 +33,9 @@ interface VideoSourceState {
 function cleanupSource(
   source: MutableSourceState,
   videoRef: React.RefObject<HTMLVideoElement | null>,
+  setVideoElement: (video: HTMLVideoElement | null) => void,
 ): void {
+  setVideoElement(null);
   videoRef.current = null;
   source.detach?.();
   Object.assign(source, { detach: undefined, video: null });
@@ -53,6 +55,9 @@ function usePlaybackErrorHandlers({ entry, setError, setOffset, sourceRef }: Err
     report(videoErrorDetail(event.currentTarget), decoderFailed(event.currentTarget) ? "media" : undefined);
   }, [entry, setError, setOffset, sourceRef]);
   const handlePlaying = useCallback(() => {
+    if (sourceRef.current.recoveryPending) {
+      return;
+    }
     sourceRef.current.pendingPosition = null;
     sourceRef.current.sessionReplaced = false;
     setError(null);
@@ -82,8 +87,9 @@ function useSourceReferences(options: SourceReferenceOptions) {
     video: null,
   });
   const videoRef = useRef<HTMLVideoElement | null>(null);
+  const [videoElement, setVideoElement] = useState<HTMLVideoElement | null>(null);
   const initialSourceRef = useRef({ direct, entry, resumeAt });
-  return { sourceRef, videoRef, initialSourceRef };
+  return { sourceRef, videoRef, videoElement, setVideoElement, initialSourceRef };
 }
 
 function useInitialSourceState(
@@ -106,7 +112,7 @@ export function useVideoSource(
 ): VideoSourceState {
   const initial = useInitialSourceState(entry, resumeAt, hasAudioPreference);
   const { playbackError, setPlaybackError, timelineOffset, setTimelineOffset } = initial;
-  const { sourceRef, videoRef, initialSourceRef } = useSourceReferences({
+  const { sourceRef, videoRef, videoElement, setVideoElement, initialSourceRef } = useSourceReferences({
     entry, resumeAt,
     timelineOffset,
     direct: initial.direct,
@@ -118,8 +124,9 @@ export function useVideoSource(
       }
       videoRef.current = video;
       sourceRef.current.video = video;
+      setVideoElement(video);
       try {
-        const detachSource = attachSource({
+        sourceRef.current.detach = attachSource({
           video,
           ...initialSourceRef.current,
           playerId: sourceRef.current.playerId,
@@ -132,8 +139,7 @@ export function useVideoSource(
             sourceRef.current.passthroughCodec = codec;
           },
         });
-        sourceRef.current.detach = detachSource;
-        return () => cleanupSource(sourceRef.current, videoRef);
+        return () => cleanupSource(sourceRef.current, videoRef, setVideoElement);
       } catch (error: unknown) {
         setPlaybackError(
           error instanceof Error ? error.message : "Failed to start playback.",
@@ -141,7 +147,7 @@ export function useVideoSource(
         return undefined;
       }
     },
-    [initialSourceRef, setPlaybackError, setTimelineOffset, sourceRef, videoRef],
+    [initialSourceRef, setPlaybackError, setTimelineOffset, setVideoElement, sourceRef, videoRef],
   );
   const { handleVideoError, handlePlaying } = usePlaybackErrorHandlers({
     entry, setError: setPlaybackError, setOffset: setTimelineOffset, sourceRef,
@@ -154,7 +160,7 @@ export function useVideoSource(
     )
   ), [sourceRef]);
   const { direct, handleTimelineSeek, stream } = useSourceSwitching({
-    entry, hasAudioPreference, playbackPosition, setError: setPlaybackError, setOffset: setTimelineOffset, sourceRef,
+    entry, hasAudioPreference, playbackPosition, setError: setPlaybackError, setOffset: setTimelineOffset, sourceRef, video: videoElement,
   });
   const handleSourceMetadata = useCallback((event: SyntheticEvent<HTMLVideoElement>) => {
     const source = sourceRef.current;

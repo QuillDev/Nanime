@@ -1,3 +1,13 @@
+import { HLS_SESSION_IDLE_MS } from "../shared/playback.ts";
+
+/** Passthrough and cached sessions hold no active encoder while paused, so keep them warm across short pauses. */
+const HLS_ON_DEMAND_IDLE_MS = 15 * 60 * 1000;
+
+export function isHlsIdleExpired(lastAccess: number, now: number, onDemand: boolean): boolean {
+  const timeoutMs = onDemand ? HLS_ON_DEMAND_IDLE_MS : HLS_SESSION_IDLE_MS;
+  return lastAccess <= now - timeoutMs;
+}
+
 export interface HlsCapacityState {
   readonly activeGlobal: number;
   readonly activeUser: number;
@@ -18,6 +28,12 @@ interface LegacyHlsSession {
   readonly userId: number;
 }
 
+interface IdleOnDemandSession {
+  readonly lastAccess: number;
+  readonly onDemand: boolean;
+  readonly userId: number;
+}
+
 export function oldestLegacyHlsSession<T extends LegacyHlsSession>(
   sessions: Iterable<T>,
   userId: number,
@@ -27,7 +43,20 @@ export function oldestLegacyHlsSession<T extends LegacyHlsSession>(
   )).toSorted((left, right) => left.lastAccess - right.lastAccess)[0];
 }
 
+export function oldestIdleOnDemandSession<T extends IdleOnDemandSession>(
+  sessions: Iterable<T>,
+  cutoff: number,
+  userId?: number,
+): T | undefined {
+  return [...sessions].filter((session) => (
+    session.onDemand &&
+    session.lastAccess <= cutoff &&
+    (userId === undefined || session.userId === userId)
+  )).toSorted((left, right) => left.lastAccess - right.lastAccess)[0];
+}
+
 interface ReserveHlsPlaybackOptions<T extends LegacyHlsSession> {
+  readonly evictableIdle?: () => T | undefined;
   readonly managed: boolean;
   readonly reclaim: (session: T) => Promise<void>;
   readonly sessions: () => Iterable<T>;
@@ -50,6 +79,11 @@ export async function reserveHlsPlaybackCapacity<T extends LegacyHlsSession>(
     return true;
   }
   if (await options.waitForStopping()) {
+    return reserveHlsPlaybackCapacity(options);
+  }
+  const idle = options.evictableIdle?.();
+  if (idle !== undefined) {
+    await options.reclaim(idle);
     return reserveHlsPlaybackCapacity(options);
   }
   return false;

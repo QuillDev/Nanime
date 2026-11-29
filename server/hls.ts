@@ -4,9 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { SingleFlight } from "./singleFlight.ts";
 import {
-  HlsStoppingCapacity,
-  hlsCapacityAvailable,
-  reserveHlsPlaybackCapacity,
+  HlsStoppingCapacity, hlsCapacityAvailable, isHlsIdleExpired, oldestIdleOnDemandSession, reserveHlsPlaybackCapacity,
 } from "./hlsCapacity.ts";
 import { HLS_SEGMENT_SECONDS, HLS_SESSION_IDLE_MS, hlsSessionKey, playlistReadyToServe, sessionStreams, transcodeArgs, type HlsSourceOptions } from "./hlsTranscode.ts";
 import { stopHlsProcess, type HlsProducer } from "./hlsProcess.ts";
@@ -44,6 +42,7 @@ interface HlsSession {
   readonly userId: number;
   readonly leases: Set<string>;
   readonly legacyAccess: boolean;
+  readonly onDemand: boolean;
   error: string | null;
   lastAccess: number;
   pendingClaims: number;
@@ -122,20 +121,9 @@ async function createSession(
       stdout: "ignore", stderr: "pipe",
     })));
   const session: HlsSession = {
-    id,
-    key,
-    directory,
-    playlistPath: join(directory, "index.m3u8"),
-    start: process.start ?? start,
-    process,
-    userId: options.userId,
-    leases: new Set(),
-    legacyAccess: options.leaseId === null,
-    error: null,
-    lastAccess: Date.now(),
-    pendingClaims: 0,
-    removal: null,
-    stopping: false,
+    id, key, directory, playlistPath: join(directory, "index.m3u8"), start: process.start ?? start,
+    process, userId: options.userId, leases: new Set(), legacyAccess: options.leaseId === null,
+    onDemand: onDemand(source), error: null, lastAccess: Date.now(), pendingClaims: 0, removal: null, stopping: false,
   };
   void monitorSession(session);
   return session;
@@ -175,13 +163,18 @@ function releaseReservation(userId: number): void {
   }
 }
 
+function evictableIdleSession(userId: number): HlsSession | undefined {
+  const userFull = activeProcessCount(userId) + (pendingSessionsByUser.get(userId) ?? 0) >= MAX_ACTIVE_SESSIONS_PER_USER;
+  const active = [...sessionsById.values()].filter((session) => session.process.exitCode === null && session.pendingClaims === 0);
+  return oldestIdleOnDemandSession(active, Date.now() - HLS_SESSION_IDLE_MS, userFull ? userId : undefined);
+}
+
 function reservePlaybackSession(options: HlsPlaylistOptions): Promise<boolean> {
   return reserveHlsPlaybackCapacity({
+    evictableIdle: () => evictableIdleSession(options.userId),
     managed: options.leaseId !== null,
     reclaim: removeSession,
-    sessions: () => [...sessionsById.values()].filter((session) => (
-      session.process.exitCode === null
-    )),
+    sessions: () => [...sessionsById.values()].filter((session) => session.process.exitCode === null),
     tryReserve: () => reserveSession(options.userId),
     userId: options.userId,
     waitForStopping: () => stoppingSessions.waitForChange(),
@@ -480,15 +473,15 @@ export async function releaseHlsPlayback(
 
 async function cleanupSessions(): Promise<void> {
   const now = Date.now();
-  const cutoff = now - HLS_SESSION_IDLE_MS;
-  const expiredLeases = [...leasesById.values()].filter((lease) => lease.lastAccess <= cutoff);
-  await Promise.all(expiredLeases.map((lease) => (
-    releaseHlsPlayback(lease.userId, lease.playerId, lease.id)
-  )));
+  const expiredLeases = [...leasesById.values()].filter((lease) => (
+    isHlsIdleExpired(lease.lastAccess, now, sessionsById.get(lease.sessionId)?.onDemand ?? false)
+  ));
+  await Promise.all(expiredLeases.map((lease) => releaseHlsPlayback(lease.userId, lease.playerId, lease.id)));
   const expired = [...sessionsById.values()].filter((session) => (
-    session.leases.size === 0 && session.lastAccess <= cutoff
+    session.leases.size === 0 && isHlsIdleExpired(session.lastAccess, now, session.onDemand)
   ));
   await Promise.all(expired.map((session) => removeSession(session)));
+  const cutoff = now - HLS_SESSION_IDLE_MS;
   for (const [key, releasedAt] of releasedLeases) {
     if (releasedAt <= cutoff) {
       releasedLeases.delete(key);

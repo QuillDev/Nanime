@@ -30,15 +30,19 @@ export interface HlsAttachment {
   readonly playlist?: string;
 }
 
-export type HlsErrorKind = "expired" | "media";
+export type HlsErrorKind = "expired" | "media" | "network";
 
 const SESSION_LOAD_ERRORS = new Set<string>([Hls.ErrorDetails.FRAG_LOAD_ERROR, Hls.ErrorDetails.LEVEL_LOAD_ERROR]);
+const SESSION_EXPIRED_STATUS = new Set([404, 410]);
 
 function errorKind(data: ErrorData): HlsErrorKind | undefined {
   if (data.type === Hls.ErrorTypes.MEDIA_ERROR) {
     return "media";
   }
-  return SESSION_LOAD_ERRORS.has(data.details) && data.response?.code === 404 ? "expired" : undefined;
+  if (SESSION_LOAD_ERRORS.has(data.details) && SESSION_EXPIRED_STATUS.has(data.response?.code ?? 0)) {
+    return "expired";
+  }
+  return data.type === Hls.ErrorTypes.NETWORK_ERROR ? "network" : undefined;
 }
 
 export function hlsJsSupported(): boolean {
@@ -118,7 +122,8 @@ function bindHlsEvents(hls: Hls, options: HlsAttachment): void {
     }
   });
   hls.on(Hls.Events.ERROR, (_event, data) => {
-    if (!data.fatal) {
+    const kind = errorKind(data);
+    if (!data.fatal && kind !== "expired") {
       return;
     }
     if (data.type === Hls.ErrorTypes.MEDIA_ERROR && !recoveredMediaError) {
@@ -126,7 +131,10 @@ function bindHlsEvents(hls: Hls, options: HlsAttachment): void {
       hls.recoverMediaError();
       return;
     }
-    onError(hlsErrorDetail(data), errorKind(data));
+    if (kind === "expired") {
+      hls.stopLoad();
+    }
+    onError(hlsErrorDetail(data), kind);
   });
 }
 

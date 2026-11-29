@@ -35,6 +35,7 @@ export interface RestartOptions {
 
 function stopSource(source: MutableSourceState, setError: (error: string | null) => void): void {
   source.detach?.();
+  source.recoveryPending = false;
   setError(null);
 }
 
@@ -56,6 +57,9 @@ export function playbackErrorHandler(options: Omit<RestartOptions, "audioTrack" 
     const recovered = fallBackFromPassthrough({ ...options, position }, kind === "media") ||
       replaceExpiredSession({ ...options, position }, kind === "expired");
     if (!recovered) {
+      if (kind === "network" || kind === "expired") {
+        options.source.recoveryPending = true;
+      }
       options.setError(message);
     }
   };
