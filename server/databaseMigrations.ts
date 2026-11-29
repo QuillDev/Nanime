@@ -206,6 +206,10 @@ function migratePlayback(database: Database): void {
   if (!currentPlaybackColumns.some((column) => column.name === "dismissed_at")) {
     database.run("ALTER TABLE playback_progress ADD COLUMN dismissed_at INTEGER");
   }
+  database.run(`CREATE TABLE IF NOT EXISTS user_show_preferences (
+    user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE, show TEXT NOT NULL, audio_language TEXT, audio_label TEXT,
+    subtitle_mode TEXT, subtitle_language TEXT, subtitle_label TEXT, updated_at INTEGER NOT NULL, PRIMARY KEY (user_id, show)
+  )`);
 }
 
 function migrateLibraryCaches(database: Database): void {

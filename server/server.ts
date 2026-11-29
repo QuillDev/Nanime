@@ -18,6 +18,7 @@ import {
   playbackPlan,
   playbackReadinessResponse,
   resumeTranscodeQueue,
+  showAudioPreferenceForRel,
   hlsSegmentResponse,
   offlineMediaRouteResponse,
   probeDuration,
@@ -198,9 +199,17 @@ async function timedMediaResponse(context: RouteContext, abs: string): Promise<R
   }
   if (pathname === "/hls/converted") {
     const audioIndex = optionalAudioIndex(url);
+    const rel = url.searchParams.get("path") ?? "";
     return audioIndex === undefined
       ? new Response("Bad request", { status: 400 })
-      : convertedProgressResponse({ abs, audioIndex, duration: await probeDuration(abs), mediaRoot: MEDIA_ROOT, preferredAudioLanguage: user.preferredAudioLanguage });
+      : convertedProgressResponse({
+        abs,
+        audioIndex,
+        duration: await probeDuration(abs),
+        mediaRoot: MEDIA_ROOT,
+        preferredAudio: showAudioPreferenceForRel(user.id, rel),
+        preferredAudioLanguage: user.preferredAudioLanguage,
+      });
   }
   if (pathname === "/hls/index") {
     const audioIndex = optionalAudioIndex(url);
@@ -211,7 +220,8 @@ async function timedMediaResponse(context: RouteContext, abs: string): Promise<R
     if (!Number.isFinite(requestedStart) || requestedStart < 0) {
       return new Response("Bad request", { status: 400 });
     }
-    const plan = await playbackPlan(abs, url.searchParams.get("path") ?? "", {
+    const rel = url.searchParams.get("path") ?? "";
+    const plan = await playbackPlan(abs, rel, {
       ...TRANSCODE_OPTIONS, hardwareAcceleration: HWACCEL, convertClient: url.searchParams.get("convert") === "1",
       hevcClient: url.searchParams.get("hevc") === "1", av1Client: url.searchParams.get("av1") === "1",
     });
@@ -227,6 +237,7 @@ async function timedMediaResponse(context: RouteContext, abs: string): Promise<R
       userId: user.id,
       leaseId: url.searchParams.get("lease"),
       playerId: url.searchParams.get("player"),
+      preferredAudio: showAudioPreferenceForRel(user.id, rel),
       preferredAudioLanguage: user.preferredAudioLanguage,
       hardwareAcceleration: HWACCEL,
       vaapiDevice: VAAPI_DEVICE,
@@ -360,7 +371,11 @@ async function authenticatedRoute(context: RouteContext): Promise<Response> {
   const offline = offlineMediaRouteResponse(
     context.req,
     context.pathname,
-    { ...OFFLINE_MEDIA_OPTIONS, preferredAudioLanguage: context.user.preferredAudioLanguage },
+    {
+      ...OFFLINE_MEDIA_OPTIONS,
+      preferredAudioLanguage: context.user.preferredAudioLanguage,
+      preferredAudioForRel: (rel) => showAudioPreferenceForRel(context.user.id, rel),
+    },
   );
   if (offline !== null) {
     return await offline;

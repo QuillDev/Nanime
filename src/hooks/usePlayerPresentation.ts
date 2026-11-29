@@ -1,7 +1,12 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type SyntheticEvent } from "react";
 import type { PlayerPanelName } from "../components/PlayerChrome.tsx";
 import type { SubtitleAppearance } from "../components/PlayerTracks.tsx";
-import type { SubtitleTrack } from "../types.ts";
+import type { SubtitleTrack, SubtitleTrackPreference } from "../types.ts";
+import {
+  audioLanguageMatches,
+  normalizedAudioLanguage,
+  normalizedTrackLabel,
+} from "../../shared/audioLanguage.ts";
 import { ControlVisibilityController } from "../lib/controlVisibility.ts";
 import type { PlaybackHandlers } from "./usePlayerProgress.ts";
 import type { VideoControls } from "./useVideoControls.ts";
@@ -50,6 +55,42 @@ function preferredSubtitleIndex(tracks: readonly SubtitleTrack[] | undefined): n
   ), null)?.index ?? null;
 }
 
+function matchSubtitleTrack(
+  tracks: readonly SubtitleTrack[],
+  preference: Extract<SubtitleTrackPreference, { readonly mode: "track" }>,
+): number | null {
+  const targetLabel = normalizedTrackLabel(preference.label);
+  const exact = tracks.find((track) => (
+    audioLanguageMatches(track.language, preference.language) &&
+    normalizedTrackLabel(track.label) === targetLabel
+  ));
+  if (exact !== undefined) {
+    return exact.index;
+  }
+  const normalizedLanguage = normalizedAudioLanguage(preference.language);
+  if (normalizedLanguage !== "" && normalizedLanguage !== "und") {
+    const sameLanguage = tracks.filter((track) => audioLanguageMatches(track.language, preference.language));
+    if (sameLanguage.length > 0) {
+      return preferredSubtitleIndex(sameLanguage);
+    }
+  }
+  return preferredSubtitleIndex(tracks);
+}
+
+function chosenSubtitleIndex(
+  tracks: readonly SubtitleTrack[] | undefined,
+  saved: SubtitleTrackPreference | null,
+): number | null {
+  if (saved === null) {
+    return preferredSubtitleIndex(tracks);
+  }
+  if (saved.mode === "off") {
+    return null;
+  }
+  const list = tracks ?? EMPTY_SUBTITLES;
+  return list.length === 0 ? null : matchSubtitleTrack(list, saved);
+}
+
 export function useControlVisibility() {
   const [visible, setVisible] = useState(true);
   const controllerRef = useRef<ControlVisibilityController | null>(null);
@@ -72,13 +113,12 @@ export function useControlVisibility() {
   };
 }
 
-export function useSubtitleDisplay(tracks: readonly SubtitleTrack[] | undefined) {
-  const [trackSelection, setTrackSelection] = useState<number | null | undefined>(undefined);
-  const [cueText, setCueText] = useState("");
-  const [appearance, setAppearance] = useState<SubtitleAppearance>(loadAppearance);
-  const selectedTrack = trackSelection === undefined
-    ? preferredSubtitleIndex(tracks)
-    : trackSelection;
+interface SubtitleDisplayOptions {
+  readonly preferredSubtitle?: SubtitleTrackPreference | null | undefined;
+  readonly onSelectPreference?: ((preference: SubtitleTrackPreference) => void) | undefined;
+}
+
+function useVideoPictureStyle() {
   const [videoAspect, setVideoAspect] = useState<number | null>(null);
   const handleVideoResize = useCallback((event: SyntheticEvent<HTMLVideoElement>) => {
     const { videoWidth, videoHeight } = event.currentTarget;
@@ -89,6 +129,21 @@ export function useSubtitleDisplay(tracks: readonly SubtitleTrack[] | undefined)
       ? undefined
       : { width: `min(100%, ${String(videoAspect * 100)}cqh)`, height: `min(100%, ${String(100 / videoAspect)}cqw)` }
   ), [videoAspect]);
+  return { pictureStyle, handleVideoResize };
+}
+
+export function useSubtitleDisplay(
+  tracks: readonly SubtitleTrack[] | undefined,
+  options: SubtitleDisplayOptions = {},
+) {
+  const { preferredSubtitle = null, onSelectPreference } = options;
+  const [trackSelection, setTrackSelection] = useState<number | null | undefined>(undefined);
+  const [cueText, setCueText] = useState("");
+  const [appearance, setAppearance] = useState<SubtitleAppearance>(loadAppearance);
+  const { pictureStyle, handleVideoResize } = useVideoPictureStyle();
+  const selectedTrack = trackSelection === undefined
+    ? chosenSubtitleIndex(tracks, preferredSubtitle)
+    : trackSelection;
   const handleAppearance = useCallback((nextAppearance: SubtitleAppearance) => {
     setAppearance(nextAppearance);
     try {
@@ -97,6 +152,17 @@ export function useSubtitleDisplay(tracks: readonly SubtitleTrack[] | undefined)
       // Browser privacy settings may disable storage; the in-memory setting still works.
     }
   }, []);
+  const handleTrack = useCallback((index: number | null) => {
+    setTrackSelection(index);
+    if (index === null) {
+      onSelectPreference?.({ mode: "off" });
+      return;
+    }
+    const track = (tracks ?? EMPTY_SUBTITLES).find((item) => item.index === index);
+    if (track !== undefined) {
+      onSelectPreference?.({ mode: "track", language: track.language, label: track.label });
+    }
+  }, [onSelectPreference, tracks]);
   return {
     appearance,
     cueText,
@@ -104,7 +170,7 @@ export function useSubtitleDisplay(tracks: readonly SubtitleTrack[] | undefined)
     selectedTrack,
     handleAppearance,
     handleCueText: setCueText,
-    handleTrack: setTrackSelection,
+    handleTrack,
     handleVideoResize,
   };
 }

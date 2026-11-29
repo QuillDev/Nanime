@@ -3,20 +3,20 @@ import { useStreamChoiceEnabled } from "../lib/streamChoicePreference.ts";
 import { convertedStreamPreferred, setConvertedStreamPreferred } from "../lib/streamPreference.ts";
 import { restartDirect, restartHls, seekTimeline, type MutableSourceState } from "../lib/videoSourceRestart.ts";
 import { useHlsBackgroundRecovery } from "./useHlsBackgroundRecovery.ts";
-import type { MediaEntry, PreferredAudioLanguage } from "../types.ts";
+import type { MediaEntry } from "../types.ts";
 
 /** Whether the file plays as-is in the browser, without HLS. */
-export function playsDirect(entry: MediaEntry, preferredAudioLanguage: PreferredAudioLanguage | null, converted: boolean): boolean {
-  return entry.offlineUrl !== undefined || (entry.direct && preferredAudioLanguage === null && !converted);
+export function playsDirect(entry: MediaEntry, hasAudioPreference: boolean, converted: boolean): boolean {
+  return entry.offlineUrl !== undefined || (entry.direct && !hasAudioPreference && !converted);
 }
 
-export function initiallyDirect(entry: MediaEntry, preferredAudioLanguage: PreferredAudioLanguage | null): boolean {
-  return playsDirect(entry, preferredAudioLanguage, convertedStreamPreferred());
+export function initiallyDirect(entry: MediaEntry, hasAudioPreference: boolean): boolean {
+  return playsDirect(entry, hasAudioPreference, convertedStreamPreferred());
 }
 
 interface ConvertedStreamOptions {
   readonly entry: MediaEntry;
-  readonly preferredAudioLanguage: PreferredAudioLanguage | null;
+  readonly hasAudioPreference: boolean;
   readonly playbackPosition: (video: HTMLVideoElement) => number;
   readonly setError: (error: string | null) => void;
   readonly setOffset: (offset: number) => void;
@@ -25,7 +25,7 @@ interface ConvertedStreamOptions {
 
 /** The original-or-converted choice: switching picks playback back up at the same spot. */
 function useConvertedStream(options: ConvertedStreamOptions) {
-  const { entry, preferredAudioLanguage, playbackPosition, setError, setOffset, sourceRef } = options;
+  const { entry, hasAudioPreference, playbackPosition, setError, setOffset, sourceRef } = options;
   const [converted, setConverted] = useState(convertedStreamPreferred);
   const handleConverted = useCallback((next: boolean) => {
     setConvertedStreamPreferred(next);
@@ -35,12 +35,12 @@ function useConvertedStream(options: ConvertedStreamOptions) {
       return;
     }
     const position = playbackPosition(source.video);
-    if (playsDirect(entry, preferredAudioLanguage, next) && source.selectedAudio === null) {
+    if (playsDirect(entry, hasAudioPreference, next) && source.selectedAudio === null) {
       restartDirect({ entry, position, setError, setOffset, source });
     } else {
       restartHls({ audioTrack: source.selectedAudio, entry, position, setError, setOffset, source });
     }
-  }, [entry, playbackPosition, preferredAudioLanguage, setError, setOffset, sourceRef]);
+  }, [entry, hasAudioPreference, playbackPosition, setError, setOffset, sourceRef]);
   return { converted, handleConverted };
 }
 
@@ -70,9 +70,9 @@ function useBackgroundRestart(options: BackgroundRestartOptions): void {
  * original or converted. Seeks and background recovery follow the current choice.
  */
 export function useSourceSwitching(options: ConvertedStreamOptions) {
-  const { entry, preferredAudioLanguage, setError, setOffset, sourceRef } = options;
+  const { entry, hasAudioPreference, setError, setOffset, sourceRef } = options;
   const { converted, handleConverted } = useConvertedStream(options);
-  const direct = playsDirect(entry, preferredAudioLanguage, converted);
+  const direct = playsDirect(entry, hasAudioPreference, converted);
   useBackgroundRestart({ ...options, direct });
   const handleTimelineSeek = useCallback((position: number): void => {
     seekTimeline({ direct, entry, position, setError, setOffset, source: sourceRef.current });

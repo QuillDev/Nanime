@@ -1,6 +1,13 @@
 import type { PreferredAudioLanguage } from "./audioLanguage.ts";
 import type { FileOperationActivityState } from "./libraryFiles.ts";
 
+export type {
+  AudioTrackPreference,
+  ShowTrackPreference,
+  ShowTrackPreferences,
+  SubtitleTrackPreference,
+} from "./audioLanguage.ts";
+
 export interface MediaEntry {
   /** Filesystem occupant identity: stable across managed moves, captured by queued edits. */
   readonly mediaIdentity?: string;

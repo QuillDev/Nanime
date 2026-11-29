@@ -59,6 +59,17 @@ export const PlaybackProgressRowSchema = z.object({
   dismissed_at: nullableNumber,
 });
 export type PlaybackProgressRow = z.infer<typeof PlaybackProgressRowSchema>;
+export const UserShowPreferenceRowSchema = z.object({
+  user_id: z.number(),
+  show: z.string(),
+  audio_language: nullableText,
+  audio_label: nullableText,
+  subtitle_mode: z.enum(["off", "track"]).nullable(),
+  subtitle_language: nullableText,
+  subtitle_label: nullableText,
+  updated_at: z.number(),
+});
+export type UserShowPreferenceRow = z.infer<typeof UserShowPreferenceRowSchema>;
 export const PlaybackAuditRowSchema = z.object({
   id: z.number(),
   user_id: z.number(),
@@ -302,6 +313,7 @@ export interface Database {
   readonly device_logins: DeviceLoginRow;
   readonly agent_keys: Table<AgentKeyRow, "id">;
   readonly playback_progress: PlaybackProgressRow;
+  readonly user_show_preferences: UserShowPreferenceRow;
   readonly playback_audit_log: Table<PlaybackAuditRow, "id">;
   readonly library_activity_log: Table<LibraryActivityRow, "id">;
   readonly media_metadata: MediaMetadataRow;

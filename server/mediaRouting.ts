@@ -5,6 +5,7 @@ export { rangedFileResponse } from "./httpRange.ts";
 export { thumbnailResponse } from "./thumbnails.ts";
 export { artResponse } from "./artProxy.ts";
 export { convertedProgressResponse } from "./convertedProgressRoute.ts";
+export { showAudioPreferenceForRel } from "./showPreferences.ts";
 export {
   audioTracksResponse,
   hlsPlaylistResponse,

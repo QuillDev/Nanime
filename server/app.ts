@@ -27,6 +27,8 @@ import {
   playbackReadinessSchema,
   provisionedUserSchema,
   schema,
+  showTrackPreferenceSchema,
+  showTrackPreferenceUpdateSchema,
   storageStatusSchema,
   subtitleTrackSchema,
   transcodeJobSchema,
@@ -197,6 +199,15 @@ export const app = new Elysia({ name: "nanime" })
       audioLanguage: preferredAudioLanguageSchema,
     }),
     response: authUserSchema,
+  })
+  .get("/api/show-preferences", ({ request, server }) => handle(request, server), {
+    response: schema.record(schema.string(), showTrackPreferenceSchema),
+  })
+  .put("/api/show-preferences", ({ request, server, body }) => (
+    handle(jsonRequest(request, body), server)
+  ), {
+    body: showTrackPreferenceUpdateSchema,
+    response: schema.object({ show: schema.string(), preference: showTrackPreferenceSchema }),
   })
   .get("/api/list", ({ request, server }) => handle(request, server), {
     response: schema.array(mediaEntrySchema),

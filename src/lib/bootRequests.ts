@@ -3,6 +3,7 @@ import { libraryQuery } from "../hooks/useLibrary.ts";
 import { mediaRoute } from "../hooks/useMediaRoute.ts";
 import { playbackProgressQuery } from "../hooks/usePlaybackProgress.ts";
 import { showMetadataQuery } from "../hooks/useShowMetadata.ts";
+import { showPreferencesQuery } from "../hooks/useShowPreferences.ts";
 import { hasRememberedUser } from "../offline/runtime.ts";
 import {
   preloadAdminApp,
@@ -18,6 +19,7 @@ function prefetchLibrary(): void {
   void queryClient.prefetchQuery(libraryQuery);
   void queryClient.prefetchQuery(showMetadataQuery);
   void queryClient.prefetchQuery(playbackProgressQuery);
+  void queryClient.prefetchQuery(showPreferencesQuery);
 }
 
 /** The URL's page code, plus its library data for every page but admin. */

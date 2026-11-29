@@ -1,5 +1,5 @@
 import { useCallback, useRef, useState, type SyntheticEvent } from "react";
-import type { MediaEntry, PlayerStreamChoice, PreferredAudioLanguage } from "../types.ts";
+import type { MediaEntry, PlayerStreamChoice } from "../types.ts";
 import {
   absolutePlaybackPosition,
   hlsTimelineOffset,
@@ -89,9 +89,9 @@ function useSourceReferences(options: SourceReferenceOptions) {
 function useInitialSourceState(
   entry: MediaEntry,
   resumeAt: number,
-  preferredAudioLanguage: PreferredAudioLanguage | null,
+  hasAudioPreference: boolean,
 ) {
-  const direct = initiallyDirect(entry, preferredAudioLanguage);
+  const direct = initiallyDirect(entry, hasAudioPreference);
   const [playbackError, setPlaybackError] = useState<string | null>(null);
   const [timelineOffset, setTimelineOffset] = useState(
     direct ? 0 : hlsTimelineOffset(resumeAt),
@@ -102,9 +102,9 @@ function useInitialSourceState(
 export function useVideoSource(
   entry: MediaEntry,
   resumeAt: number,
-  preferredAudioLanguage: PreferredAudioLanguage | null,
+  hasAudioPreference: boolean,
 ): VideoSourceState {
-  const initial = useInitialSourceState(entry, resumeAt, preferredAudioLanguage);
+  const initial = useInitialSourceState(entry, resumeAt, hasAudioPreference);
   const { playbackError, setPlaybackError, timelineOffset, setTimelineOffset } = initial;
   const { sourceRef, videoRef, initialSourceRef } = useSourceReferences({
     entry, resumeAt,
@@ -154,7 +154,7 @@ export function useVideoSource(
     )
   ), [sourceRef]);
   const { direct, handleTimelineSeek, stream } = useSourceSwitching({
-    entry, preferredAudioLanguage, playbackPosition, setError: setPlaybackError, setOffset: setTimelineOffset, sourceRef,
+    entry, hasAudioPreference, playbackPosition, setError: setPlaybackError, setOffset: setTimelineOffset, sourceRef,
   });
   const handleSourceMetadata = useCallback((event: SyntheticEvent<HTMLVideoElement>) => {
     const source = sourceRef.current;

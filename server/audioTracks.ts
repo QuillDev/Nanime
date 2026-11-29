@@ -6,7 +6,10 @@ import { detachTorrentsForFiles } from "./torrents.ts";
 import { scannedTrackSizes } from "./scanCache.ts";
 import { probeStreams } from "./ffprobe.ts";
 import { jsonObject, type JsonObject } from "./json.ts";
-import { audioLanguageMatches } from "../shared/audioLanguage.ts";
+import {
+  choosePreferredAudioTrack,
+  type AudioTrackSelectionOptions,
+} from "../shared/audioLanguage.ts";
 
 export interface AudioTrack {
   readonly index: number;
@@ -112,25 +115,17 @@ export function audioTracks(abs: string): Promise<readonly AudioTrack[]> {
 
 export function chooseAudioTrack(
   tracks: readonly AudioTrack[],
-  audioIndex: number | null,
-  preferredLanguage: string | null = null,
+  options: AudioTrackSelectionOptions,
 ): AudioTrack | undefined | null {
-  if (audioIndex !== null) {
-    return tracks.find((track) => track.index === audioIndex) ?? null;
-  }
-  const preferred = preferredLanguage === null
-    ? undefined
-    : tracks.find((track) => audioLanguageMatches(track.language, preferredLanguage));
-  return preferred ?? tracks.find((track) => track.isDefault) ?? tracks[0];
+  return choosePreferredAudioTrack(tracks, options);
 }
 
 export async function selectedAudioTrack(
   abs: string,
-  audioIndex: number | null,
-  preferredLanguage: string | null = null,
+  options: AudioTrackSelectionOptions,
 ): Promise<AudioTrack | undefined | null> {
   const tracks = await audioTracks(abs);
-  return chooseAudioTrack(tracks, audioIndex, preferredLanguage);
+  return chooseAudioTrack(tracks, options);
 }
 
 export async function audioTracksResponse(abs: string, rel: string): Promise<Response> {

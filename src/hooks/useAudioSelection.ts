@@ -1,7 +1,11 @@
 import { useCallback, useState } from "react";
 import type { AudioTrack } from "../types.ts";
 import { useAudioTracks } from "./useAudioTracks.ts";
-import { audioLanguageMatches, type PreferredAudioLanguage } from "../../shared/audioLanguage.ts";
+import {
+  choosePreferredAudioTrack,
+  type AudioTrackPreference,
+  type PreferredAudioLanguage,
+} from "../../shared/audioLanguage.ts";
 
 const EMPTY_AUDIO_TRACKS: readonly AudioTrack[] = [];
 
@@ -14,7 +18,9 @@ interface AudioSelection {
 
 interface AudioSelectionOptions {
   readonly enabled?: boolean;
-  readonly preferredLanguage?: PreferredAudioLanguage | null;
+  readonly preferredAudio?: AudioTrackPreference | null | undefined;
+  readonly preferredLanguage?: PreferredAudioLanguage | null | undefined;
+  readonly onSelectPreference?: ((audio: AudioTrackPreference) => void) | undefined;
 }
 
 export function useAudioSelection(
@@ -22,20 +28,23 @@ export function useAudioSelection(
   onTrack: (index: number) => void,
   options: AudioSelectionOptions = {},
 ): AudioSelection {
-  const { enabled = true, preferredLanguage = null } = options;
+  const { enabled = true, preferredAudio = null, preferredLanguage = null, onSelectPreference } = options;
   const audio = useAudioTracks(rel, enabled);
   const [selection, setSelection] = useState<number | null>(null);
   const tracks = audio.data ?? EMPTY_AUDIO_TRACKS;
-  const selectedTrack = selection ??
-    (preferredLanguage === null
-      ? undefined
-      : tracks.find((track) => audioLanguageMatches(track.language, preferredLanguage))?.index) ??
-    tracks.find((track) => track.isDefault)?.index ??
-    tracks[0]?.index ?? null;
+  const selectedTrack = choosePreferredAudioTrack(tracks, {
+    audioIndex: selection,
+    preferredAudio,
+    preferredLanguage,
+  })?.index ?? null;
   const handleTrack = useCallback((index: number) => {
     setSelection(index);
     onTrack(index);
-  }, [onTrack]);
+    const track = tracks.find((item) => item.index === index);
+    if (track !== undefined) {
+      onSelectPreference?.({ language: track.language, label: track.label });
+    }
+  }, [onSelectPreference, onTrack, tracks]);
   return {
     error: audio.error,
     tracks,
