@@ -108,7 +108,7 @@ export function attachManagedHls(options: ManagedHlsAttachment, playerId: string
     } catch (error: unknown) {
       if (lifecycle.active()) {
         const detail = error instanceof Error ? error.message : "Unknown loading error";
-        leasedOptions.onError(`Could not load HLS playback support: ${detail}`);
+        leasedOptions.onError(`Could not load HLS playback support: ${detail}`, "network");
       }
     }
   })();

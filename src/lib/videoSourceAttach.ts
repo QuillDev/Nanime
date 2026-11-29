@@ -2,6 +2,7 @@ import { streamUrl } from "../api.ts";
 import { hlsUrl } from "../hlsApi.ts";
 import type { MediaEntry } from "../types.ts";
 import { attachDirectVideoSource } from "./directVideoPlayback.ts";
+import type { HlsErrorKind } from "./hlsPlayback.ts";
 import { attachManagedHls } from "./managedHlsPlayback.ts";
 import { hlsTimelineOffset } from "./mediaTimeline.ts";
 
@@ -10,7 +11,7 @@ export interface SourceAttachment {
   readonly video: HTMLVideoElement;
   readonly entry: MediaEntry;
   readonly resumeAt: number;
-  readonly onError: (message: string) => void;
+  readonly onError: (message: string, kind?: HlsErrorKind) => void;
   readonly playerId: string;
   readonly direct: boolean;
   readonly onTimelineOffset: (offset: number) => void;

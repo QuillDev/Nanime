@@ -11,6 +11,7 @@ interface BackgroundRecoveryOptions<T extends BackgroundSource> {
   readonly enabled: boolean;
   readonly onRecover: (video: HTMLVideoElement) => void;
   readonly sourceRef: RefObject<T>;
+  readonly video: HTMLVideoElement | null;
 }
 
 function suspend(source: BackgroundSource): void {
@@ -42,17 +43,18 @@ function recoverIfNeeded(
 export function useHlsBackgroundRecovery<T extends BackgroundSource>(
   options: BackgroundRecoveryOptions<T>,
 ): void {
-  const { enabled, onRecover, sourceRef } = options;
+  const { enabled, onRecover, sourceRef, video } = options;
   useEffect(() => {
     if (!enabled) {
       return undefined;
     }
-    return bindRecoveryLifecycle(sourceRef.current, onRecover);
-  }, [enabled, onRecover, sourceRef]);
+    return bindRecoveryLifecycle(sourceRef.current, video, onRecover);
+  }, [enabled, onRecover, sourceRef, video]);
 }
 
 function bindRecoveryLifecycle(
   source: BackgroundSource,
+  video: HTMLVideoElement | null,
   onRecover: (video: HTMLVideoElement) => void,
 ): () => void {
   const foreground = () => {
@@ -63,16 +65,21 @@ function bindRecoveryLifecycle(
     updateRecoveryState(source);
     recoverIfNeeded(source, onRecover);
   };
+  const play = () => {
+    if (document.visibilityState !== "hidden") {
+      updateRecoveryState(source);
+    }
+    recoverIfNeeded(source, onRecover);
+  };
   const background = () => suspend(source);
-  const { video } = source;
   document.addEventListener("visibilitychange", foreground);
   globalThis.addEventListener("pagehide", background);
   globalThis.addEventListener("pageshow", foreground);
-  video?.addEventListener("play", foreground);
+  video?.addEventListener("play", play);
   return () => {
     document.removeEventListener("visibilitychange", foreground);
     globalThis.removeEventListener("pagehide", background);
     globalThis.removeEventListener("pageshow", foreground);
-    video?.removeEventListener("play", foreground);
+    video?.removeEventListener("play", play);
   };
 }
