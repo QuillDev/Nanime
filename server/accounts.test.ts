@@ -61,7 +61,7 @@ async function userNamed(target: LibraryTestServer, username: string): Promise<P
   return users.find((user) => user.username === username);
 }
 
-test("an admin invites a user who sets their own password once; unused invites can be cancelled", async () => {
+test("an admin can replace or cancel a pending invite; only the latest invite works, once", async () => {
   server = await startLibraryTestServer();
   const target = server;
   expect(await statusOf(provision(target, ""))).toBe(400);
@@ -69,17 +69,23 @@ test("an admin invites a user who sets their own password once; unused invites c
   const invited = await provision(target, "guest");
   expect(invited.status).toBe(201);
   const { setupToken } = await invited.json() as { readonly setupToken: string };
-  expect(await userNamed(target, "guest")).toMatchObject({ isAdmin: false, passwordSet: false });
+  const guest = await userNamed(target, "guest");
+  expect(guest).toMatchObject({ isAdmin: false, passwordSet: false });
 
   expect(await statusOf(setUpPassword(target, "guest", "not-the-invite-code-at-all-000000"))).toBe(401);
-  const joined = await setUpPassword(target, "guest", setupToken);
+  const path = `/api/users/${String(guest?.id)}`;
+  const replacement = await target.request(path, { method: "POST" });
+  expect(replacement.status).toBe(200);
+  const { setupToken: fresh } = await replacement.json() as { readonly setupToken: string };
+  expect(await statusOf(setUpPassword(target, "guest", setupToken))).toBe(401);
+  const joined = await setUpPassword(target, "guest", fresh);
   expect(joined.status).toBe(200);
   expect(sessionCookie(joined)).not.toBe("");
   expect(await userNamed(target, "guest")).toMatchObject({ passwordSet: true });
-  expect(await statusOf(setUpPassword(target, "guest", setupToken))).toBe(401);
+  expect(await statusOf(setUpPassword(target, "guest", fresh))).toBe(401);
+  expect(await statusOf(target.request(path, { method: "POST" }))).toBe(409);
 
-  const guest = await userNamed(target, "guest");
-  const keep = target.request(`/api/users/${String(guest?.id)}`, { method: "DELETE" });
+  const keep = target.request(path, { method: "DELETE" });
   expect(await statusOf(keep)).toBe(409);
   expect(await statusOf(provision(target, "never-joined"))).toBe(201);
   const unused = await userNamed(target, "never-joined");
@@ -98,6 +104,7 @@ interface AdminAction {
 const ADMIN_ACTIONS: readonly AdminAction[] = [
   { method: "GET", path: "/api/users" },
   { method: "POST", path: "/api/users", body: { username: "intruder", isAdmin: true } },
+  { method: "POST", path: "/api/users/1" },
   { method: "DELETE", path: "/api/users/1" },
   { method: "POST", path: "/api/media/delete", body: { paths: [EPISODE] } },
   { method: "POST", path: "/api/media/prune-tracks", body: { operations: [{ path: EPISODE, audioIndices: [0], subtitleIndices: [] }] } },

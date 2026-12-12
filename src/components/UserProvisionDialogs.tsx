@@ -32,7 +32,7 @@ export function CancelProvisionDialog({ user }: { readonly user: ProvisionedUser
           <DialogHeader>
             <DialogTitle>Cancel the invite for {user.username}?</DialogTitle>
             <DialogDescription>
-              This removes the pending account and its setup code stops working.
+              This removes the pending account and invalidates its setup link or code.
             </DialogDescription>
           </DialogHeader>
           <div className="flex justify-end gap-3">

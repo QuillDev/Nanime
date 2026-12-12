@@ -14,6 +14,7 @@ import {
   login,
   logout,
   provisionUser,
+  replaceInvite,
   setupPassword,
   updatePlaybackPreferences,
 } from "../api.ts";
@@ -117,6 +118,14 @@ export function useProvisionUser(): UseMutationResult<string, Error, ProvisionUs
   return useMutation({
     mutationFn: ({ username, isAdmin }) => provisionUser(username, isAdmin),
     onSuccess: () => queryClient.invalidateQueries({ queryKey: usersKey }),
+  });
+}
+
+export function useReplaceInvite(): UseMutationResult<string, Error, number> {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: replaceInvite,
+    onSettled: () => queryClient.invalidateQueries({ queryKey: usersKey }),
   });
 }
 

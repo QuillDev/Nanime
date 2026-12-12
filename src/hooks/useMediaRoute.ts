@@ -1,4 +1,5 @@
 import { useSyncExternalStore } from "react";
+import { setupInvite, type SetupInvite } from "../lib/setupInvite.ts";
 
 function locationSnapshot(): string {
   return `${globalThis.location.pathname}${globalThis.location.search}${globalThis.location.hash}`;
@@ -22,6 +23,7 @@ function updateUrl(url: URL, replace = false): void {
 }
 
 export interface MediaRoute {
+  readonly invite: SetupInvite | null;
   readonly admin: boolean;
   readonly adminTab: AdminTab;
   readonly profile: boolean;
@@ -68,6 +70,7 @@ export function useMediaRoute(): MediaRoute {
 
 export function mediaRoute(url: URL): MediaRoute {
   return {
+    invite: setupInvite(url),
     admin: url.pathname === "/admin",
     adminTab: adminTabFromUrl(url),
     profile: url.pathname === "/profile",
@@ -113,18 +116,14 @@ export function navigateToDownloads(): void {
 }
 
 export function navigateToLogin(): void {
-  const url = new URL(globalThis.location.href);
-  url.pathname = "/login";
-  url.search = "";
-  updateUrl(url, true);
+  updateUrl(new URL("/login", globalThis.location.origin), true);
 }
 
 function leaveLoginPage(): void {
-  const url = new URL(globalThis.location.href);
-  url.pathname = "/";
-  const episode = url.searchParams.get("episode");
-  const watch = url.searchParams.get("watch");
-  url.search = "";
+  const params = new URLSearchParams(globalThis.location.search);
+  const url = new URL("/", globalThis.location.origin);
+  const episode = params.get("episode");
+  const watch = params.get("watch");
   if (watch !== null) {
     url.searchParams.set("watch", watch);
     if (episode !== null) { url.searchParams.set("episode", episode); }

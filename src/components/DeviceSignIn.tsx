@@ -2,7 +2,7 @@ import { QRCodeSVG } from "qrcode.react";
 import { useCallback, useState, type ChangeEvent, type FormEvent } from "react";
 import { deviceLinkUrl, formatUserCode } from "../deviceLoginApi.ts";
 import { useDeviceApproval, useTvSignIn } from "../hooks/useDeviceLogin.ts";
-import { navigateToShows } from "../hooks/useMediaRoute.ts";
+import { navigateAfterAuthentication, navigateToShows, type MediaRoute } from "../hooks/useMediaRoute.ts";
 import { isTvApp } from "../lib/tvRemote.ts";
 import type { AuthUser } from "../types.ts";
 import { BrandLogo } from "./BrandLogo.tsx";
@@ -50,11 +50,30 @@ function TvLoginScreen({ onPassword }: { readonly onPassword: () => void }): Rea
   );
 }
 
-/** Signed out: the QR sign-in on Android TV, the password form everywhere else. */
-export function SignInScreen({ tv = isTvApp() }: { readonly tv?: boolean }): React.JSX.Element {
+function SignedInNotice({ user }: { readonly user: AuthUser }): React.JSX.Element {
+  return (
+    <main className="flex min-h-screen items-center justify-center bg-background px-6 text-foreground">
+      <div className="w-full max-w-sm rounded-xl border border-border bg-card p-8">
+        <BrandLogo className="mb-6 h-9 w-auto" />
+        <p className="break-words font-semibold">You’re signed in as {user.username}.</p>
+        <p className="mb-6 mt-2 text-sm text-muted-foreground">Open the setup link in a private window, or sign out and open it again.</p>
+        <button type="button" onClick={navigateAfterAuthentication} className={PRIMARY_BUTTON}>Return to library</button>
+      </div>
+    </main>
+  );
+}
+
+export function SignInScreen({ tv = isTvApp(), invite = null, user = null }: {
+  readonly tv?: boolean;
+  readonly invite?: MediaRoute["invite"];
+  readonly user?: AuthUser | null;
+}): React.JSX.Element {
   const [usePassword, setUsePassword] = useState(false);
   const handlePassword = useCallback(() => setUsePassword(true), []);
   const handlePhone = useCallback(() => setUsePassword(false), []);
+  if (invite !== null) {
+    return user === null ? <LoginScreen key={invite.setupToken} invite={invite} /> : <SignedInNotice user={user} />;
+  }
   if (!tv) {
     return <LoginScreen />;
   }
