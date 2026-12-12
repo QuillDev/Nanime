@@ -4,6 +4,7 @@
  */
 export const ART_HOSTS = [
   "s4.anilist.co",
+  "static.tvmaze.com",
   "img1.ak.crunchyroll.com",
   "artworks.thetvdb.com",
   "image.tmdb.org",

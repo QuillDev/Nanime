@@ -20,7 +20,7 @@ function seasonHeading(seasons: readonly SeasonGroup[], season: SeasonGroup, med
   if (seasons.length === 1 && !isMovieMedia(media)) {
     return "Episodes";
   }
-  const number = media === undefined ? statedSeasonNumber(season, media) : undefined;
+  const number = media === undefined || media.provider === "tvmaze" ? statedSeasonNumber(season, media) : undefined;
   return number === undefined ? "" : `Season ${String(number)}`;
 }
 

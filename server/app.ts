@@ -35,7 +35,9 @@ import {
   trickplayManifestSchema,
 } from "./schemas.ts";
 
+const provider = schema.optional(schema.union([schema.literal("anilist"), schema.literal("tvmaze")]));
 const aniListLinkSchema = schema.object({
+  provider,
   key: schema.string({ minLength: 1 }), id: schema.integer({ minimum: 1 }),
   manualTitle: schema.optional(schema.string({ minLength: 1, maxLength: 300 })),
 });
@@ -132,7 +134,7 @@ const aniListUpdateSchema = schema.object({
   progress: schema.optional(schema.integer({ minimum: 0 })),
   score: schema.optional(schema.number({ minimum: 0, maximum: 10 })),
 });
-const searchQuerySchema = schema.object({ q: schema.string({ minLength: 2 }) });
+const searchQuerySchema = schema.object({ provider, q: schema.string({ minLength: 2 }) });
 const pathQuerySchema = schema.object({ path: schema.string({ minLength: 1 }) });
 const offlineMediaPrepareSchema = schema.object({
   path: schema.string({ minLength: 1 }),

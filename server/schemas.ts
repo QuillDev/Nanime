@@ -199,6 +199,7 @@ const aniListCoverSchema = object({
 const streamingEpisodeSchema = object({
   title: string(),
   thumbnail: nullableString,
+  season: optional(integer()),
   site: string(),
 });
 const mediaDateSchema = object({
@@ -207,7 +208,7 @@ const mediaDateSchema = object({
   day: nullableNumber,
 });
 export const aniListMediaSchema = object({
-  provider: literal("anilist"),
+  provider: union([literal("anilist"), literal("tvmaze")]),
   id: number(),
   anilistId: nullableNumber,
   idMal: nullableNumber,

@@ -19,7 +19,7 @@ import type { MetadataProvider } from "./metadataTypes.ts";
  * `show` is the series of every video under a top-level folder and is only
  * read there. `season` is the season of the videos directly inside the folder
  * holding the file. A match may carry `title`, a manual match whose entry
- * isn't fetched. AniList is the only provider; any other match is ignored.
+ * isn't fetched. Only AniList and TVmaze matches are read.
  */
 export const FOLDER_METADATA_FILE = "nanime.json";
 const FORMAT_VERSION = 1;
@@ -64,6 +64,9 @@ function parseMatch(value: unknown): FolderMatch | null {
   const object = jsonObject(value);
   const provider = object?.["provider"];
   const id = object?.["id"];
+  if (provider === "tvmaze" && positiveInteger(id) && object?.["title"] === undefined) {
+    return { provider, id };
+  }
   if (provider !== "anilist" || !positiveInteger(id)) {
     return null;
   }

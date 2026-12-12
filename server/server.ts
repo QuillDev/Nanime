@@ -3,6 +3,7 @@ import { extname, join, resolve, sep } from "node:path";
 import type { Server } from "bun";
 import {
   aniListErrorResponse,
+  TvmazeError,
   configureMetadataLibrary,
   linkAniListResponse,
   metadataResponse,
@@ -444,6 +445,9 @@ async function route(context: RequestContext): Promise<Response> {
     }
     return await authenticatedRoute({ pathname, url, req, user });
   } catch (error) {
+    if (error instanceof TvmazeError) {
+      return Response.json({ source: "tvmaze", message: error.message }, { status: 502 });
+    }
     return aniListErrorResponse(error) ?? new Response("Server error", { status: 500 });
   }
 }

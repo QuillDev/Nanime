@@ -6,7 +6,7 @@ import {
   type UseMutationResult,
   type UseQueryResult,
 } from "@tanstack/react-query";
-import type { AniListMedia, ShowMetadata } from "../types.ts";
+import type { AniListMedia, MetadataProvider, ShowMetadata } from "../types.ts";
 import {
   fetchShowMetadata,
   linkMetadata,
@@ -25,10 +25,10 @@ export function useShowMetadata(): UseQueryResult<ShowMetadata, Error> {
   return useQuery(showMetadataQuery);
 }
 
-export function useMetadataSearch(search: string): UseQueryResult<readonly AniListMedia[], Error> {
+export function useMetadataSearch(search: string, provider: MetadataProvider): UseQueryResult<readonly AniListMedia[], Error> {
   return useQuery({
-    queryKey: ["metadata-search", search],
-    queryFn: ({ signal }) => searchMetadata(search, signal),
+    queryKey: ["metadata-search", provider, search],
+    queryFn: ({ signal }) => searchMetadata(search, provider, signal),
     enabled: search.length >= 2,
     staleTime: 300_000,
   });

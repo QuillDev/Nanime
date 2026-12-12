@@ -2,7 +2,7 @@ import { useCallback, useState } from "react";
 import { ArrowLeft, ExternalLink, Link, Play } from "lucide-react";
 import type { AniListMedia, MediaEntry, PlaybackProgressMap, ShowMetadata } from "../types.ts";
 import { isMovieMedia, seasonMetadata, seasonNumber, type ShowGroup } from "../lib/library.ts";
-import { episodeNumber, mediaTitle } from "../lib/anilist.ts";
+import { episodeNumber, mediaTitle, providerNames } from "../lib/anilist.ts";
 import { thumbnailUrl } from "../api.ts";
 import { cn } from "../lib/utils.ts";
 import { ShowAbout } from "./ShowAbout.tsx";
@@ -170,14 +170,14 @@ export function ShowHero({ show, media, metadata, progress, onBack, onLink, onPl
           )}
           {media !== undefined && (
             <a href={media.siteUrl} target="_blank" rel="noreferrer" className="hidden items-center gap-1.5 text-sm text-muted-foreground hover:text-foreground sm:inline-flex">
-              AniList
+              {providerNames[media.provider]}
               <ExternalLink className="size-3.5" />
             </a>
           )}
         </div>
       </div>
     </section>
-    <ShowAbout description={text.description} genres={text.genres} facts={facts} romaji={text.romaji} siteUrl={media?.siteUrl} />
+    <ShowAbout description={text.description} genres={text.genres} facts={facts} romaji={text.romaji} media={media} />
     </>
   );
 }

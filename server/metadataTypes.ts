@@ -1,4 +1,4 @@
-export type MetadataProvider = "anilist";
+export type MetadataProvider = "anilist" | "tvmaze";
 
 export interface MediaDate {
   readonly year: number | null;
@@ -36,6 +36,7 @@ export interface AnimeMetadata {
   readonly streamingEpisodes: readonly {
     readonly title: string;
     readonly thumbnail: string | null;
+    readonly season?: number | undefined;
     readonly site: string;
   }[];
 }

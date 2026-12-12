@@ -1,4 +1,6 @@
 import { ChevronRight, ExternalLink } from "lucide-react";
+import type { AniListMedia } from "../types.ts";
+import { providerNames } from "../lib/anilist.ts";
 
 interface ShowAboutProps {
   readonly description: string | null;
@@ -6,11 +8,11 @@ interface ShowAboutProps {
   /** "2006", "2 seasons", "50 episodes": the line that sits under the title on wide screens. */
   readonly facts: readonly string[];
   readonly romaji: string | null;
-  readonly siteUrl: string | undefined;
+  readonly media: AniListMedia | undefined;
 }
 
 /** On phones everything about the show but its title waits under one closed heading, so the episodes come first. */
-export function ShowAbout({ description, genres, facts, romaji, siteUrl }: ShowAboutProps): React.JSX.Element {
+export function ShowAbout({ description, genres, facts, romaji, media }: ShowAboutProps): React.JSX.Element {
   return (
     <details className="group/about mb-6 sm:hidden">
       <summary className="flex w-fit cursor-pointer list-none items-center gap-2 rounded-sm outline-none focus-visible:ring-2 focus-visible:ring-ring [&::-webkit-details-marker]:hidden">
@@ -26,9 +28,9 @@ export function ShowAbout({ description, genres, facts, romaji, siteUrl }: ShowA
         )}
         <p>{facts.join(" · ")}</p>
         {romaji !== null && <p>{romaji}</p>}
-        {siteUrl !== undefined && (
-          <a href={siteUrl} target="_blank" rel="noreferrer" className="inline-flex w-fit items-center gap-1.5 hover:text-foreground">
-            AniList
+        {media !== undefined && (
+          <a href={media.siteUrl} target="_blank" rel="noreferrer" className="inline-flex w-fit items-center gap-1.5 hover:text-foreground">
+            {providerNames[media.provider]}
             <ExternalLink className="size-3.5" />
           </a>
         )}
