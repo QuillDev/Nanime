@@ -134,7 +134,7 @@ function showDownloadPercent(
 function indexDownloads(downloads: readonly DownloadStatus[]): ReadonlyMap<string, DownloadTotals> {
   const indexed = new Map<string, DownloadTotals>();
   for (const download of downloads) {
-    if (download.showFolder !== null) {
+    if (download.state === "downloading" && download.showFolder !== null) {
       const current = indexed.get(download.showFolder);
       indexed.set(download.showFolder, {
         completed: (current?.completed ?? 0) + download.completed,
