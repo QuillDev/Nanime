@@ -56,10 +56,10 @@ export function App(): React.JSX.Element {
       </main>
     );
   }
-  if (currentUser.data === null) {
+  if (currentUser.data === null || route.invite !== null) {
     return (
       <Suspense fallback={SIGN_IN_LOADING}>
-        <SignInScreen />
+        <SignInScreen invite={route.invite} user={currentUser.data} />
       </Suspense>
     );
   }

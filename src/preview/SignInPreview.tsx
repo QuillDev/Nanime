@@ -1,9 +1,26 @@
 import { LinkDevicePage, SignInScreen } from "../components/DeviceSignIn.tsx";
+import { SetupLink } from "../components/InviteUserDialog.tsx";
+import { Dialog, DialogContent } from "../components/ui/dialog.tsx";
 import { previewUser } from "./fixtures.ts";
 import { PREVIEW_DEVICE_CODE } from "./signInFixtures.ts";
 
-/** `login-tv` (the TV's QR sign-in), `link` (the phone's approval) and `link-code` (no code yet). */
+const invite = { username: "ren", setupToken: "example-only-not-a-real-invite-1" };
+
+function closePreview(): void {}
+
 export function SignInPreview({ state }: { readonly state: string }): React.JSX.Element {
+  if (state === "admin-users-link") {
+    return (
+      <Dialog open>
+        <DialogContent className="sm:max-w-md">
+          <SetupLink invite={invite} origin="https://nanime.example.test" onDone={closePreview} />
+        </DialogContent>
+      </Dialog>
+    );
+  }
+  if (state.startsWith("login-setup")) {
+    return <SignInScreen invite={invite} user={state === "login-setup-signed-in" ? previewUser : null} />;
+  }
   if (state === "login-tv") {
     return <SignInScreen tv />;
   }

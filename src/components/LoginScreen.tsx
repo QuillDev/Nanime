@@ -6,6 +6,9 @@ import {
 } from "react";
 import { Input } from "./ui/input.tsx";
 import { useLogin, useSetupPassword } from "../hooks/useAuth.ts";
+import { navigateToLogin } from "../hooks/useMediaRoute.ts";
+import type { SetupInvite } from "../lib/setupInvite.ts";
+import { ApiError } from "../apiError.ts";
 import { BrandLogo } from "./BrandLogo.tsx";
 import { Link2 } from "lucide-react";
 import { useAniListAuthConfig } from "../hooks/useAniListAccount.ts";
@@ -58,25 +61,26 @@ function useCredentialFields() {
   return { username, password, confirmation, setupToken };
 }
 
-function useLoginForm() {
+function useLoginForm(invite: SetupInvite | null) {
   const fields = useCredentialFields();
-  const [setupMode, setSetupMode] = useState<boolean>(false);
+  const [manualSetup, setManualSetup] = useState(false);
+  const setupMode = invite !== null || manualSetup;
   const { login, setup } = useAuthenticationMutations();
   const handleSubmit = useCallback((event: FormEvent<HTMLFormElement>) => {
     event.preventDefault();
     if (setupMode) {
       if (fields.password[0] === fields.confirmation[0]) {
         setup.mutate({
-          username: fields.username[0],
+          username: invite?.username ?? fields.username[0],
           password: fields.password[0],
-          setupToken: fields.setupToken[0],
+          setupToken: invite?.setupToken ?? fields.setupToken[0],
         });
       }
     } else {
       login.mutate({ username: fields.username[0], password: fields.password[0] });
     }
-  }, [fields, login, setup, setupMode]);
-  const handleModeChange = useCallback(() => setSetupMode((current) => !current), []);
+  }, [fields, invite, login, setup, setupMode]);
+  const handleModeChange = useCallback(() => setManualSetup((current) => !current), []);
   const status = authenticationStatus(login, setup);
   return { fields, setupMode, ...status, handleSubmit, handleModeChange };
 }
@@ -88,6 +92,7 @@ function currentOAuthError(): string | undefined {
 
 interface CredentialInputsProps {
   readonly setupMode: boolean;
+  readonly linked: boolean;
   readonly username: string;
   readonly password: string;
   readonly confirmation: string;
@@ -103,9 +108,9 @@ function CredentialInputs(props: CredentialInputsProps): React.JSX.Element {
     <>
       <label htmlFor="login-username" className="mb-4 block text-sm font-medium">
         Username
-        <Input id="login-username" autoComplete="username" value={props.username} onChange={props.onUsernameChange} className="mt-2" />
+        <Input readOnly={props.linked} id="login-username" autoComplete="username" value={props.username} onChange={props.onUsernameChange} className="mt-2" />
       </label>
-      {props.setupMode && (
+      {props.setupMode && !props.linked && (
         <label htmlFor="login-setup-token" className="mb-4 block text-sm font-medium">
           One-time setup code
           <Input type="password" id="login-setup-token" autoComplete="one-time-code" value={props.setupToken} onChange={props.onSetupTokenChange} className="mt-2" />
@@ -113,12 +118,13 @@ function CredentialInputs(props: CredentialInputsProps): React.JSX.Element {
       )}
       <label htmlFor="login-password" className="mb-4 block text-sm font-medium">
         {props.setupMode ? "Create password" : "Password"}
-        <Input type="password" id="login-password" minLength={props.setupMode ? 15 : undefined} autoComplete={props.setupMode ? "new-password" : "current-password"} value={props.password} onChange={props.onPasswordChange} className="mt-2" />
+        <Input type="password" required id="login-password" minLength={props.setupMode ? 15 : undefined} autoComplete={props.setupMode ? "new-password" : "current-password"} value={props.password} onChange={props.onPasswordChange} className="mt-2" />
       </label>
+      {props.linked && <p className="-mt-2 mb-4 text-xs text-muted-foreground">Use at least 15 characters.</p>}
       {props.setupMode && (
         <label htmlFor="login-confirmation" className="mb-4 block text-sm font-medium">
           Confirm password
-          <Input type="password" id="login-confirmation" minLength={15} autoComplete="new-password" value={props.confirmation} onChange={props.onConfirmationChange} className="mt-2" />
+          <Input type="password" required id="login-confirmation" minLength={15} autoComplete="new-password" value={props.confirmation} onChange={props.onConfirmationChange} className="mt-2" />
         </label>
       )}
     </>
@@ -167,6 +173,13 @@ function OpenInApp(): React.JSX.Element | null {
   );
 }
 
+function loginError(error: Error, linked: boolean): string {
+  if (linked && error instanceof ApiError && (error.status === 401 || error.status === 409)) {
+    return "This link is invalid or already used. Sign in or ask for a new link.";
+  }
+  return error.message;
+}
+
 function loginPrompt(setupMode: boolean): string {
   if (setupMode) {
     return "Activate your provisioned account";
@@ -175,12 +188,16 @@ function loginPrompt(setupMode: boolean): string {
 }
 
 /** `onUsePhone` (on a TV) goes back to the QR sign-in. */
-export function LoginScreen({ onUsePhone }: { readonly onUsePhone?: () => void }): React.JSX.Element {
-  const { fields, setupMode, error, pending, handleSubmit, handleModeChange } = useLoginForm();
-  const [username, handleUsernameChange] = fields.username;
+export function LoginScreen({ onUsePhone, invite = null }: {
+  readonly onUsePhone?: () => void;
+  readonly invite?: SetupInvite | null;
+}): React.JSX.Element {
+  const { fields, setupMode, error, pending, handleSubmit, handleModeChange } = useLoginForm(invite);
+  const [name, handleUsernameChange] = fields.username;
   const [password, handlePasswordChange] = fields.password;
   const [confirmation, handleConfirmationChange] = fields.confirmation;
   const [setupToken, handleSetupTokenChange] = fields.setupToken;
+  const username = invite?.username ?? name;
   const aniListConfig = useAniListAuthConfig();
   const oauthError = currentOAuthError();
 
@@ -193,16 +210,16 @@ export function LoginScreen({ onUsePhone }: { readonly onUsePhone?: () => void }
         <div className="mb-8">
           <BrandLogo className="mb-2 h-9 w-auto" />
           <div>
-            <p className="text-sm text-muted-foreground">{loginPrompt(setupMode)}</p>
+            <p className="text-sm text-muted-foreground">{invite === null ? loginPrompt(setupMode) : "Set a password to activate your account."}</p>
           </div>
         </div>
         <OpenInApp />
-        <CredentialInputs setupMode={setupMode} username={username} password={password} confirmation={confirmation} setupToken={setupToken} onUsernameChange={handleUsernameChange} onPasswordChange={handlePasswordChange} onConfirmationChange={handleConfirmationChange} onSetupTokenChange={handleSetupTokenChange} />
+        <CredentialInputs linked={invite !== null} setupMode={setupMode} username={username} password={password} confirmation={confirmation} setupToken={setupToken} onUsernameChange={handleUsernameChange} onPasswordChange={handlePasswordChange} onConfirmationChange={handleConfirmationChange} onSetupTokenChange={handleSetupTokenChange} />
         {setupMode && password !== confirmation && confirmation !== "" && (
           <p className="mb-4 text-sm text-destructive">Passwords do not match.</p>
         )}
         {error !== null && (
-          <p className="mb-4 text-sm text-destructive">{error.message}</p>
+          <p className="mb-4 text-sm text-destructive">{loginError(error, invite !== null)}</p>
         )}
         {oauthError !== undefined && (
           <p className="mb-4 text-sm text-destructive">{oauthError}</p>
@@ -216,7 +233,7 @@ export function LoginScreen({ onUsePhone }: { readonly onUsePhone?: () => void }
         </button>
         <button
           type="button"
-          onClick={handleModeChange}
+          onClick={invite === null ? handleModeChange : navigateToLogin}
           className="mt-3 w-full py-2 text-sm text-muted-foreground hover:text-foreground"
         >
           {setupMode ? "Back to sign in" : "Activate a provisioned account"}

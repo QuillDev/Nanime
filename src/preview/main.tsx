@@ -85,12 +85,18 @@ const container = document.querySelector("#root");
 if (container === null) {
   throw new Error("Root container #root is missing");
 }
-const adminRequest = { "admin-find-results": "admin-find", "admin-find-torrents": "admin-find", "admin-find-show": "admin-find", "admin-find-sources": "admin-find", "admin-videos-selected": "admin-videos", "admin-users-invite": "admin-users", "admin-agents-new": "admin-agents", "admin-agents-created": "admin-agents", "admin-agents-created-codex": "admin-agents", "admin-agents-created-claude": "admin-agents", "admin-notifications": "admin-downloads", "admin-notifications-match": "admin-downloads", "admin-account": "admin-downloads" }[requested] ?? requested;
+const adminRequest = { "admin-find-results": "admin-find", "admin-find-torrents": "admin-find", "admin-find-show": "admin-find", "admin-find-sources": "admin-find", "admin-videos-selected": "admin-videos", "admin-users-invite": "admin-users", "admin-users-link": "admin-users", "admin-users-replace": "admin-users", "admin-users-cancel": "admin-users", "admin-agents-new": "admin-agents", "admin-agents-created": "admin-agents", "admin-agents-created-codex": "admin-agents", "admin-agents-created-claude": "admin-agents", "admin-notifications": "admin-downloads", "admin-notifications-match": "admin-downloads", "admin-account": "admin-downloads" }[requested] ?? requested;
 const adminTab = adminRequest.startsWith("admin-") && isAdminTab(adminRequest.slice(6)) ? adminRequest.slice(6) as AdminTab : null;
 // "admin-users-invite" opens the invite dialog; "admin-agents-new" the new agent key dialog.
 if (requested === "admin-users-invite" || requested === "admin-agents-new") {
   setTimeout(() => {
     [...document.querySelectorAll<HTMLButtonElement>("main header button")].at(0)?.click();
+  }, 400);
+}
+if (requested === "admin-users-replace" || requested === "admin-users-cancel") {
+  setTimeout(() => {
+    const label = requested === "admin-users-replace" ? "New link" : "Cancel invite";
+    [...document.querySelectorAll<HTMLButtonElement>("main li button")].find((button) => button.textContent === label)?.click();
   }, 400);
 }
 // "admin-notifications" opens the header notification bell; "-match" also opens the first show's match dialog.
@@ -149,7 +155,7 @@ function PagePreview(): React.JSX.Element {
   if (requested.startsWith("player")) {
     return <PlayerPreview show={shownShow} progress={franchise?.progress ?? previewProgress("ready")} party={requested.replace(/^player-?/u, "").replace(/-leave$/u, "")} />;
   }
-  if (requested === "login-tv" || requested.startsWith("link")) {
+  if (requested.startsWith("login-") || requested.startsWith("link")) {
     return <SignInPreview state={requested} />;
   }
   return <ShowPreview show={shownShow} progress={franchise?.progress ?? previewProgress(state)} />;
@@ -173,6 +179,7 @@ createRoot(container).render(
     <QueryClientProvider client={client}>
       <SessionProviders userId={previewUser.id}>
         <PreviewPage />
+        {requested === "admin-users-link" && <SignInPreview state={requested} />}
         {requested.startsWith("match-") && <MatchPreview source={requested === "match-tvmaze" ? "tvmaze" : "anilist"} />}
       </SessionProviders>
     </QueryClientProvider>

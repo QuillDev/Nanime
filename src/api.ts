@@ -207,6 +207,10 @@ export async function provisionUser(username: string, isAdmin: boolean): Promise
   return unwrap(await api.api.users.post({ username, isAdmin }), "Provisioning").setupToken;
 }
 
+export async function replaceInvite(userId: number): Promise<string> {
+  return unwrap(await api.api.users({ id: String(userId) }).post(), "Replacing invite").setupToken;
+}
+
 export async function cancelUserProvision(userId: number): Promise<void> {
   unwrap(
     await api.api.users({ id: String(userId) }).delete(),

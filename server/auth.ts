@@ -226,7 +226,7 @@ async function setupPassword(req: Request, clientAddress: string): Promise<Respo
   }
   const hash = await Bun.password.hash(body.password, "argon2id");
   const changed = execute(db.updateTable("users").set({ password_hash: hash, setup_token_hash: null })
-    .where("id", "=", user.id).where("password_hash", "is", null));
+    .where("id", "=", user.id).where("password_hash", "is", null).where("setup_token_hash", "=", user.setup_token_hash));
   if (changed !== 1) {
     return new Response("Password setup is no longer available", { status: 409 });
   }
@@ -309,6 +309,9 @@ export function usersResponse(
     return new Response("Forbidden", { status: 403 });
   }
   if (requestedUserId !== null) {
+    if (req.method === "POST") {
+      return replaceInvite(requestedUserId);
+    }
     return req.method === "DELETE"
       ? cancelProvision(requestedUserId, user.id)
       : new Response("Method not allowed", { status: 405 });
@@ -328,6 +331,18 @@ export function usersResponse(
   return req.method === "POST"
     ? provisionUser(req)
     : new Response("Method not allowed", { status: 405 });
+}
+
+function replaceInvite(userId: number): Response {
+  if (!Number.isSafeInteger(userId) || userId <= 0) {
+    return new Response("Invalid user ID", { status: 400 });
+  }
+  const setupToken = randomBytes(24).toString("base64url");
+  const changed = execute(db.updateTable("users").set({ setup_token_hash: tokenHash(setupToken) })
+    .where("id", "=", userId).where("password_hash", "is", null));
+  return changed === 1
+    ? Response.json({ setupToken })
+    : new Response("This invite is no longer pending", { status: 409 });
 }
 
 function cancelProvision(userId: number, currentUserId: number): Response {

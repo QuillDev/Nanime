@@ -13,6 +13,19 @@ function avatarTone(user: ProvisionedUser): string {
   return user.passwordSet ? AVATAR_TONES[user.id % AVATAR_TONES.length] ?? "bg-pink-400" : "bg-muted";
 }
 
+function PendingActions({ user }: { readonly user: ProvisionedUser }): React.JSX.Element {
+  const [replacing, setReplacing] = useState(false);
+  const handleReplace = useCallback(() => setReplacing(true), []);
+  const handleClose = useCallback(() => setReplacing(false), []);
+  return (
+    <div className="flex shrink-0 flex-col items-end sm:flex-row sm:items-center">
+      <button type="button" onClick={handleReplace} className="h-8 rounded-md px-2.5 text-[13px] font-medium hover:bg-accent">New link</button>
+      <CancelProvisionDialog user={user} />
+      {replacing && <InviteUserDialog user={user} onClose={handleClose} />}
+    </div>
+  );
+}
+
 function UserRow({ user }: { readonly user: ProvisionedUser }): React.JSX.Element {
   return (
     <li className="flex items-center gap-4 border-b border-border py-3">
@@ -24,9 +37,9 @@ function UserRow({ user }: { readonly user: ProvisionedUser }): React.JSX.Elemen
           <span className="truncate font-semibold">{user.username}</span>
           {user.isAdmin && <span className="rounded bg-secondary px-1.5 py-0.5 text-[11px] font-semibold text-muted-foreground">Admin</span>}
         </p>
-        <p className="mt-0.5 text-[13px] text-muted-foreground">{user.passwordSet ? "Active" : "Invite pending · waiting for setup"}</p>
+        <p className="mt-0.5 text-[13px] text-muted-foreground">{user.passwordSet ? "Active" : "Invite pending"}</p>
       </div>
-      {!user.passwordSet && <CancelProvisionDialog user={user} />}
+      {!user.passwordSet && <PendingActions user={user} />}
     </li>
   );
 }
