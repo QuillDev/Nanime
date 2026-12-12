@@ -1,7 +1,7 @@
 import { useCallback, useState } from "react";
 import { ExternalLink, Link } from "lucide-react";
 import type { AniListMedia } from "../types.ts";
-import { mediaTitle } from "../lib/anilist.ts";
+import { mediaTitle, providerNames } from "../lib/anilist.ts";
 import { Badge } from "./ui/badge.tsx";
 import { MediaThumbnail } from "./MediaThumbnail.tsx";
 import {
@@ -86,7 +86,7 @@ function AnimeMetadata({ media, expanded }: {
         </CollapsibleTrigger>
       )}
       <a href={media.siteUrl} target="_blank" rel="noreferrer" className="mt-4 flex items-center gap-1.5 text-sm text-primary hover:underline">
-        View on AniList<ExternalLink className="size-3.5" />
+        View on {providerNames[media.provider]}<ExternalLink className="size-3.5" />
       </a>
     </>
   );

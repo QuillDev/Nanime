@@ -60,7 +60,7 @@ interface LegacyTvmazeFields {
 }
 
 /**
- * Validates a stored AniList payload, including ones older versions wrote.
+ * Validates a stored metadata payload, including ones older versions wrote.
  * Payloads from removed providers (Jikan) are dropped, and the TVmaze episode
  * data older versions attached is left out.
  */
@@ -70,10 +70,13 @@ export function mediaFromUnknown(value: unknown): AnimeMetadata | null {
   const coverImage = jsonObject(media?.["coverImage"]);
   if (media === null || !validMediaIdentity(media, title, coverImage) ||
     !validMediaDetails(media) || !validMediaCollections(media) ||
-    (media["provider"] !== undefined && media["provider"] !== "anilist")) {
+    (media["provider"] !== undefined && media["provider"] !== "anilist" && media["provider"] !== "tvmaze")) {
     return null;
   }
   const { tvmaze: _tvmaze, tvmazeCheckedAt: _checkedAt, ...stored } = value as AnimeMetadata & LegacyTvmazeFields;
+  if (stored.provider === "tvmaze") {
+    return { ...stored, anilistId: null, startDate: mediaDate(media["startDate"]) };
+  }
   const storedAniListId = media["anilistId"];
   return {
     ...stored,

@@ -75,6 +75,7 @@ interface AniListCoverImage {
 interface AniListEpisode {
   readonly title: string;
   readonly thumbnail: string | null;
+  readonly season?: number | undefined;
   readonly site: string;
 }
 
@@ -84,7 +85,7 @@ export interface MediaDate {
   readonly day: number | null;
 }
 
-export type MetadataProvider = "anilist";
+export type MetadataProvider = "anilist" | "tvmaze";
 
 export interface AniListMedia {
   readonly provider: MetadataProvider;

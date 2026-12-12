@@ -199,19 +199,23 @@ function MetadataLinkDialog({
   dialogKey,
   metadata,
   navigation,
+  showTitle,
+  showProvider,
   suggestedSearch,
 }: {
   readonly canManageMappings: boolean;
   readonly dialogKey: string | null;
   readonly metadata: ShowMetadata;
   readonly navigation: ReturnType<typeof useLibraryNavigation>;
+  readonly showTitle: string;
+  readonly showProvider: AniListMedia["provider"] | undefined;
   readonly suggestedSearch: string;
 }): React.JSX.Element | null {
   if (!canManageMappings || navigation.linkTarget === null || dialogKey === null) {
     return null;
   }
   return (
-    <AniListLinkDialog currentMedia={metadata[dialogKey]} metadataKey={dialogKey} suggestedSearch={suggestedSearch} subject={navigation.linkTarget.type} onClose={navigation.handleLinkClose} />
+    <AniListLinkDialog currentMedia={metadata[dialogKey]} showTitle={showTitle} showProvider={showProvider} metadataKey={dialogKey} suggestedSearch={suggestedSearch} subject={navigation.linkTarget.type} onClose={navigation.handleLinkClose} />
   );
 }
 
@@ -247,7 +251,7 @@ export function Library({
   return (
     <>
       <LibraryView canManageMappings={canManageMappings} entries={entries} metadata={metadata} onSelect={onSelect} onShowSelect={onShowSelect} onShowsBack={onShowsBack} progress={progress} query={query} continueWatching={continueWatching} downloads={downloads.data?.downloads ?? NO_DOWNLOADS} selectedShow={selectedShow} showMedia={showMedia} shows={shows} navigation={navigation} />
-      <MetadataLinkDialog canManageMappings={canManageMappings} dialogKey={dialogKey} metadata={metadata} navigation={navigation} suggestedSearch={suggestedSearch} />
+      <MetadataLinkDialog canManageMappings={canManageMappings} dialogKey={dialogKey} metadata={metadata} navigation={navigation} showTitle={displayShowName} showProvider={showMedia?.provider} suggestedSearch={suggestedSearch} />
     </>
   );
 }

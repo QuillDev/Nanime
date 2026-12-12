@@ -1,5 +1,9 @@
 import type { AniListMedia, MediaEntry } from "../types.ts";
+import { folderIdentity } from "../../shared/folderIdentity.ts";
 import { parseNumberedName, type NumberedName } from "../../shared/numberedName.ts";
+import { seasonNumberFromTitles } from "./library.ts";
+
+export const providerNames = { anilist: "AniList", tvmaze: "TVmaze" } as const;
 
 interface EpisodeMetadata {
   readonly title: string;
@@ -17,7 +21,7 @@ export function numberedEpisode(entry: MediaEntry): NumberedName | null {
 
 const streamingEpisodeIndex = new WeakMap<
   AniListMedia["streamingEpisodes"],
-  ReadonlyMap<number, EpisodeMetadata>
+  ReadonlyMap<string, EpisodeMetadata>
 >();
 
 function fallbackEpisodeNumber(name: string): number | null {
@@ -32,9 +36,9 @@ export function episodeNumber(entry: MediaEntry): number | null {
   return numberedEpisode(entry)?.number ?? fallbackEpisodeNumber(entry.name);
 }
 
-function streamingEpisodeNumber(title: string): number | null {
+function streamingEpisodeKey(title: string, season = 1): string | null {
   const number = /^Episode\s+(?<number>\d+)/iu.exec(title)?.groups?.["number"];
-  return number === undefined ? null : Number(number);
+  return number === undefined ? null : `${String(season)}:${String(Number(number))}`;
 }
 
 function episodeTitle(title: string): string {
@@ -43,16 +47,16 @@ function episodeTitle(title: string): string {
 
 function indexStreamingEpisodes(
   episodes: AniListMedia["streamingEpisodes"],
-): ReadonlyMap<number, EpisodeMetadata> {
+): ReadonlyMap<string, EpisodeMetadata> {
   const cached = streamingEpisodeIndex.get(episodes);
   if (cached !== undefined) {
     return cached;
   }
-  const index = new Map<number, EpisodeMetadata>();
+  const index = new Map<string, EpisodeMetadata>();
   for (const candidate of episodes) {
-    const number = streamingEpisodeNumber(candidate.title);
-    if (number !== null && !index.has(number)) {
-      index.set(number, {
+    const key = streamingEpisodeKey(candidate.title, candidate.season);
+    if (key !== null && !index.has(key)) {
+      index.set(key, {
         title: episodeTitle(candidate.title),
         thumbnail: candidate.thumbnail,
       });
@@ -62,15 +66,22 @@ function indexStreamingEpisodes(
   return index;
 }
 
+function tvSeason(entry: MediaEntry): number {
+  const { season, show } = folderIdentity(entry.folder);
+  const explicit = /S(?<season>\d+)E\d+/iu.exec(entry.name)?.groups?.["season"];
+  return Number(explicit ?? parseNumberedName(season)?.number ?? seasonNumberFromTitles(season, show) ?? 1);
+}
+
 export function episodeMetadata(entry: MediaEntry, media: AniListMedia | undefined): EpisodeMetadata | null {
   const numbered = numberedEpisode(entry);
   const number = numbered === null ? fallbackEpisodeNumber(entry.name) : numbered.number;
   if (number === null) {
     return null;
   }
+  const season = media?.provider === "tvmaze" ? tvSeason(entry) : 1;
   const fetched = media === undefined
     ? null
-    : indexStreamingEpisodes(media.streamingEpisodes).get(number) ?? null;
+    : indexStreamingEpisodes(media.streamingEpisodes).get(`${String(season)}:${String(number)}`) ?? null;
   // An organized file's name is its title; fetched metadata only adds art and details.
   if (numbered === null) {
     return fetched;

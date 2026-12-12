@@ -92,7 +92,9 @@ export function seasonMetadata(
   show: string,
   season: string,
 ): AniListMedia | undefined {
-  return metadata[seasonMetadataKey(show, season)] ?? metadata[`${show} / ${season}`];
+  const series = metadata[showMetadataKey(show)];
+  return metadata[seasonMetadataKey(show, season)] ?? metadata[`${show} / ${season}`]
+    ?? (series?.provider === "tvmaze" ? series : undefined);
 }
 
 /** An organized season folder (`003. Title`) states its own number. */
@@ -122,7 +124,7 @@ export function seasonDisplayName(season: SeasonGroup): string {
   return parseNumberedName(season.name)?.title ?? season.name;
 }
 
-function seasonNumberFromTitles(
+export function seasonNumberFromTitles(
   ...titles: readonly (string | null | undefined)[]
 ): number | undefined {
   for (const title of titles) {
@@ -192,7 +194,7 @@ function mergeSeasons(
   const merged = new Map<string, SeasonGroup>();
   for (const season of seasons) {
     const media = seasonMetadata(metadata, season.sourceShow, season.name);
-    const key = media === undefined
+    const key = media === undefined || media.provider === "tvmaze"
       ? `local:${season.sourceShow}/${season.name}`
       : `${media.provider}:${String(media.id)}`;
     const existing = merged.get(key);

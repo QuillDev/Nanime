@@ -1,7 +1,7 @@
 import { StrictMode } from "react";
 import { createRoot } from "react-dom/client";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { PlayerPreview, ShowPreview } from "./PlayerPreview.tsx";
+import { PlayerPreview, ShowPreview, MatchPreview } from "./PlayerPreview.tsx";
 import { SessionProviders } from "../components/SessionProviders.tsx";
 import { HomePreview, type HomeState } from "./homePreview.tsx";
 import { AdminPreview, ProfilePreview, SkeletonPreview } from "./AppPreviews.tsx";
@@ -173,6 +173,7 @@ createRoot(container).render(
     <QueryClientProvider client={client}>
       <SessionProviders userId={previewUser.id}>
         <PreviewPage />
+        {requested.startsWith("match-") && <MatchPreview source={requested === "match-tvmaze" ? "tvmaze" : "anilist"} />}
       </SessionProviders>
     </QueryClientProvider>
   </StrictMode>,

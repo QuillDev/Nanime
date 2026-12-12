@@ -1,3 +1,4 @@
+import { providerNames } from "../lib/anilist.ts";
 import {
   CheckCheck,
   EllipsisVertical,
@@ -119,7 +120,7 @@ export function SeasonActionsMenu({
             className="flex w-full items-center gap-2 rounded-sm px-2 py-2 text-left text-sm hover:bg-accent focus-visible:bg-accent focus-visible:outline-none"
           >
             <ExternalLink className="size-4" />
-            View on AniList
+            View on {providerNames[media.provider]}
           </a>
         )}
         {watchedState.error !== null && (

@@ -6,7 +6,7 @@ import type { PlaybackProgressMap } from "../types.ts";
 import { showPageMetadata } from "./seasonsFixtures.ts";
 import { ShowPreview } from "./ShowPreview.tsx";
 
-export { ShowPreview } from "./ShowPreview.tsx";
+export { MatchPreview, ShowPreview } from "./ShowPreview.tsx";
 
 const noop = (): void => undefined;
 const PARTY_ID = "preview-party";

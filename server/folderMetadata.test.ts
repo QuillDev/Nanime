@@ -2,6 +2,8 @@ import { afterEach, expect, test } from "bun:test";
 import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { fixtureMapping, getJson, startLibraryTestServer, statusOf, type LibraryTestServer } from "./libraryFilesTestServer.ts";
+import { withFakeUpstream } from "./testFetch.ts";
+import { fetchTvmaze } from "./tvmaze.ts";
 
 const RELEASE = "[Group] Fixture Title (Season 02) [1080p]";
 let server: LibraryTestServer | null = null;
@@ -183,4 +185,43 @@ test("re-reads nanime.json after same-length hand edits or deletion and reflects
   await Bun.file(join(target.media, "Edit Show", "nanime.json")).delete();
   const removed = await getJson<Metadata>(target, "/api/metadata");
   expect(removed["show:Edit Show"]).toBeUndefined();
+});
+
+test("a TVmaze match with unclassified artwork keeps its backdrop and both season premieres without AniList sync", async () => {
+  server = await startLibraryTestServer((media) => writeTree(media, {
+    "Night Line/S01E01.mkv": "first",
+    "Night Line/S02E01.mkv": "second",
+    "Night Line/nanime.json": JSON.stringify({ version: 1, show: { provider: "tvmaze", id: 41 } }),
+  }));
+  const backdrop = "https://static.tvmaze.com/background.jpg";
+  const show = {
+    id: 41, name: "Night Line", url: "https://www.tvmaze.com/shows/41/night-line",
+    image: null, summary: null, premiered: null, genres: [], type: "Scripted", status: "Ended",
+    averageRuntime: null, rating: { average: null },
+    _embedded: {
+      episodes: [
+        { season: 1, number: 1, name: "Departure", image: null },
+        { season: 2, number: 1, name: "Arrival", image: null },
+      ],
+      images: [
+        { type: null, main: true, resolutions: { original: { url: "https://static.tvmaze.com/legacy.jpg" } } },
+        { type: "background", main: false, resolutions: { original: { url: backdrop } } },
+      ],
+    },
+  };
+  const payload = await withFakeUpstream(() => Response.json(show), () => fetchTvmaze(41));
+  const database = server.database();
+  try {
+    database.query("INSERT INTO metadata_cache (ref, payload, updated_at) VALUES (?, ?, 1)").run("show|tvmaze:41", JSON.stringify(payload));
+  } finally {
+    database.close();
+  }
+  const metadata = await getJson<Metadata>(server, "/api/metadata");
+  expect(metadata["show:Night Line"]).toMatchObject({
+    provider: "tvmaze", anilistId: null, bannerImage: backdrop,
+    streamingEpisodes: [
+      { season: 1, title: "Episode 1 - Departure" },
+      { season: 2, title: "Episode 1 - Arrival" },
+    ],
+  });
 });

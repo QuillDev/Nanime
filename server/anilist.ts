@@ -1,4 +1,5 @@
 import type { MetadataRefreshStatus } from "../shared/types.ts";
+import { fetchTvmaze, searchTvmaze } from "./tvmaze.ts";
 import { aniListGraphQl } from "./anilistClient.ts";
 import { jsonObject } from "./json.ts";
 import type { AnimeMetadata, MetadataStore } from "./metadataTypes.ts";
@@ -8,6 +9,7 @@ import { canonicalMetadataKey, matchRef, metadataSlots, readFolderMetadataAsync,
 import { cachedMetadataBatch, migrateLegacyMetadata, storeCachedMetadata } from "./metadataCache.ts";
 import { enrichMediaEpisodes } from "./episodeMetadata.ts";
 
+export { TvmazeError } from "./tvmaze.ts";
 export { aniListErrorResponse } from "./anilistClient.ts";
 
 interface SearchData {
@@ -93,7 +95,7 @@ type BaseFetcher = (match: FolderMatch) => Promise<AnimeMetadata | undefined>;
 
 /** Fetches non-manual matches. A manual match keeps `previous`: its AniList entry may not exist. */
 function linkBase(previous: AnimeMetadata | undefined): BaseFetcher {
-  return (match) => (match.title === undefined ? fetchMedia(match.id) : Promise.resolve(previous));
+  return (match) => (match.title === undefined ? fetchMedia(match) : Promise.resolve(previous));
 }
 
 /** A match's payload: AniList's, or a manual title standing in for it. */
@@ -138,7 +140,7 @@ async function mediaFor(
   const ref = matchRef(role, match);
   const cached = cachedByRef.get(ref);
   if (cached !== undefined) {
-    return match.title === undefined ? await enrichCachedMedia(ref, cached) : cached;
+    return match.provider === "anilist" && match.title === undefined ? await enrichCachedMedia(ref, cached) : cached;
   }
   if ((failedUntil.get(ref) ?? 0) > Date.now()) {
     return undefined;
@@ -203,7 +205,8 @@ export async function metadataResponse(): Promise<Response> {
   return Response.json(await metadata());
 }
 
-async function fetchMedia(id: number, bypassEpisodeCache = false): Promise<AnimeMetadata> {
+async function fetchMedia({ provider, id }: FolderMatch, bypassEpisodeCache = false): Promise<AnimeMetadata> {
+  if (provider === "tvmaze") { return await fetchTvmaze(id); }
   const query = `query ($id: Int!) {
     Media(id: $id, type: ANIME) { ${MEDIA_FIELDS} }
   }`;
@@ -222,12 +225,12 @@ function distinctMatches(placed: readonly PlacedMatch[]): readonly { readonly ro
 }
 
 async function pacedFetch(match: FolderMatch): Promise<AnimeMetadata> {
-  const media = await fetchMedia(match.id, true);
+  const media = await fetchMedia(match, true);
   await Bun.sleep(METADATA_REFRESH_INTERVAL_MS);
   return media;
 }
 
-/** Fetches each AniList entry once per refresh, pacing requests to stay under its rate limit. */
+/** Fetches each provider entry once per refresh, pacing requests to stay under its rate limit. */
 function refreshBase(): BaseFetcher {
   const fetched = new Map<string, Promise<AnimeMetadata>>();
   return (match) => {
@@ -306,6 +309,7 @@ export async function searchAniListResponse(url: URL): Promise<Response> {
   if (search.length < 2) {
     return new Response("Search must be at least 2 characters", { status: 400 });
   }
+  if (url.searchParams.get("provider") === "tvmaze") { return Response.json(await searchTvmaze(search)); }
   const query = `query ($search: String!) {
     Page(page: 1, perPage: 8) {
       media(search: $search, type: ANIME, sort: SEARCH_MATCH) { ${MEDIA_FIELDS} }
@@ -321,6 +325,7 @@ export async function searchAniListResponse(url: URL): Promise<Response> {
 }
 
 interface LinkBody {
+  readonly provider: FolderMatch["provider"];
   readonly key: string;
   readonly id: number;
   readonly manualTitle: string | undefined;
@@ -331,10 +336,11 @@ function linkBody(value: unknown): LinkBody | null {
   if (object === null) {
     return null;
   }
-  const { key, id, manualTitle } = object;
+  const { key, id, manualTitle, provider = "anilist" } = object;
+  if (provider !== "anilist" && (provider !== "tvmaze" || manualTitle !== undefined)) { return null; }
   if (manualTitle !== undefined && (typeof manualTitle !== "string" || manualTitle.trim() === "" || manualTitle.length > 300)) { return null; }
   return typeof key === "string" && key !== "" && Number.isInteger(id) && Number(id) > 0
-    ? { key, id: id as number, manualTitle: manualTitle?.trim() }
+    ? { provider, key, id: id as number, manualTitle: manualTitle?.trim() }
     : null;
 }
 
@@ -378,7 +384,7 @@ export async function linkAniListResponse(req: Request, actor: ActivityActor): P
     return new Response("Invalid link request", { status: 400 });
   }
   const match: FolderMatch = body.manualTitle === undefined
-    ? { provider: "anilist", id: body.id }
+    ? { provider: body.provider, id: body.id }
     : { provider: "anilist", id: body.id, title: body.manualTitle };
   return await saveMatch({ key: body.key, match, actor });
 }
