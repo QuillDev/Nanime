@@ -94,6 +94,110 @@ test("an admin can replace or cancel a pending invite; only the latest invite wo
   expect(await userNamed(target, "never-joined")).toBeUndefined();
 });
 
+async function viewerPath(target: LibraryTestServer): Promise<string> {
+  const viewer = await userNamed(target, "viewer");
+  return `/api/users/${String(viewer?.id)}`;
+}
+
+async function resetLink(target: LibraryTestServer, path: string): Promise<string> {
+  const response = await target.request(path, { method: "PUT", json: { action: "reset" } });
+  expect(response.status).toBe(200);
+  const result = await response.json() as { readonly setupToken: string };
+  return result.setupToken;
+}
+
+test("deactivation blocks sign-in without losing history, deletion erases it and leaves other accounts alone", async () => {
+  server = await startLibraryTestServer();
+  const target = server;
+  const cookie = await viewerCookie(target);
+  const path = await viewerPath(target);
+  const mark = { method: "POST", json: { rel: EPISODE, watched: true } };
+  await target.request("/api/progress/watched", { ...mark, cookie });
+  await target.request("/api/progress/watched", mark);
+  const history = await getJson<readonly unknown[]>(target, "/api/progress/history", cookie);
+  expect(history).toHaveLength(1);
+  const reset = await resetLink(target, path);
+  const change = (action: string) => statusOf(target.request(path, { method: "PUT", json: { action } }));
+  expect(await change("deactivate")).toBe(200);
+  await target.restart();
+  expect(await userNamed(target, "viewer")).toMatchObject({ deactivated: true });
+  expect(await statusOf(target.request("/api/progress", { cookie }))).toBe(401);
+  expect(await statusOf(login(target, VIEWER_PASSWORD))).toBe(401);
+  expect(await change("reactivate")).toBe(200);
+  expect(await statusOf(setUpPassword(target, "viewer", reset))).toBe(401);
+  expect(await statusOf(target.request("/api/progress", { cookie }))).toBe(401);
+  const signedIn = await login(target, VIEWER_PASSWORD);
+  const fresh = sessionCookie(signedIn);
+  expect(await getJson(target, "/api/progress/history", fresh)).toEqual(history);
+  expect(await change("delete")).toBe(200);
+  expect(await userNamed(target, "viewer")).toBeUndefined();
+  expect(await statusOf(target.request("/api/progress", { cookie: fresh }))).toBe(401);
+  const database = target.database();
+  try {
+    expect(database.query("SELECT actor_username FROM playback_audit_log").all()).toEqual([{ actor_username: "admin" }]);
+  } finally {
+    database.close();
+  }
+});
+
+test("a password change revokes sessions and links; only the latest reset link works, once", async () => {
+  server = await startLibraryTestServer();
+  const target = server;
+  const cookie = await viewerCookie(target);
+  const path = await viewerPath(target);
+  const reset = await resetLink(target, path);
+  const password = "a-new-password-set-by-admin";
+  const change = target.request(path, { method: "PUT", json: { action: "password", password } });
+  expect(await statusOf(change)).toBe(200);
+  expect(await statusOf(target.request("/api/progress", { cookie }))).toBe(401);
+  expect(await statusOf(login(target, VIEWER_PASSWORD))).toBe(401);
+  expect(await statusOf(setUpPassword(target, "viewer", reset))).toBe(401);
+  const expired = await resetLink(target, path);
+  const database = target.database();
+  try {
+    database.run("UPDATE users SET reset_expires_at = 1 WHERE username = 'viewer'");
+  } finally {
+    database.close();
+  }
+  expect(await statusOf(setUpPassword(target, "viewer", expired))).toBe(401);
+  const replaced = await resetLink(target, path);
+  const latest = await resetLink(target, path);
+  const signedIn = await login(target, password);
+  expect(signedIn.status).toBe(200);
+  expect(await statusOf(setUpPassword(target, "viewer", replaced))).toBe(401);
+  expect(await statusOf(setUpPassword(target, "viewer", latest))).toBe(200);
+  expect(await statusOf(setUpPassword(target, "viewer", latest))).toBe(401);
+  const previous = sessionCookie(signedIn);
+  expect(await statusOf(target.request("/api/progress", { cookie: previous }))).toBe(401);
+  expect(await statusOf(login(target, password))).toBe(401);
+  expect(await statusOf(login(target, "a-long-enough-test-password"))).toBe(200);
+});
+
+test("another admin cannot remove themselves or the built-in admin, and loses access while deactivated", async () => {
+  server = await startLibraryTestServer();
+  const target = server;
+  const invited = await target.request("/api/users", { method: "POST", json: { username: "helper", isAdmin: true } });
+  const { setupToken } = await invited.json() as { readonly setupToken: string };
+  const signedIn = await setUpPassword(target, "helper", setupToken);
+  const cookie = sessionCookie(signedIn);
+  const helper = await userNamed(target, "helper");
+  const path = `/api/users/${String(helper?.id)}`;
+  const remove = { method: "PUT", json: { action: "delete" } };
+  expect(await statusOf(target.request(path, { ...remove, cookie }))).toBe(409);
+  expect(await statusOf(target.request("/api/users/1", { ...remove, cookie }))).toBe(409);
+  const folder = { method: "POST", cookie, json: { parent: null, name: "New Show" } };
+  expect(await statusOf(target.request("/api/library/files/folders", folder))).toBe(200);
+  const created = await target.request("/api/agent-keys", { method: "POST", cookie, json: { name: "Test" } });
+  const { key } = await created.json() as { readonly key: string };
+  const headers = { authorization: `Bearer ${key}` };
+  const keyed = () => statusOf(target.request("/api/progress", { cookie: null, headers }));
+  expect(await keyed()).toBe(200);
+  expect(await statusOf(target.request(path, { method: "PUT", json: { action: "deactivate" } }))).toBe(200);
+  expect(await keyed()).toBe(401);
+  expect(await statusOf(target.request(path, remove))).toBe(200);
+  expect(await getJson(target, "/api/library/activity")).toMatchObject([{ actorUsername: "Deleted user", subject: "New Show" }]);
+});
+
 interface AdminAction {
   readonly method: string;
   readonly path: string;
@@ -106,6 +210,7 @@ const ADMIN_ACTIONS: readonly AdminAction[] = [
   { method: "POST", path: "/api/users", body: { username: "intruder", isAdmin: true } },
   { method: "POST", path: "/api/users/1" },
   { method: "DELETE", path: "/api/users/1" },
+  { method: "PUT", path: "/api/users/1", body: { action: "deactivate" } },
   { method: "POST", path: "/api/media/delete", body: { paths: [EPISODE] } },
   { method: "POST", path: "/api/media/prune-tracks", body: { operations: [{ path: EPISODE, audioIndices: [0], subtitleIndices: [] }] } },
   { method: "POST", path: "/api/media/uploads", body: { fileName: "Example Show - 04.mkv", folder: "Example Show/Season 2", size: 4 } },

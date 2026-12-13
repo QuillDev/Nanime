@@ -151,6 +151,7 @@ export type AniListWatchStatus =
 
 export interface ProvisionedUser extends Omit<AuthUser, "preferredAudioLanguage"> {
   readonly passwordSet: boolean;
+  readonly deactivated: boolean;
 }
 
 export interface StorageStatus {

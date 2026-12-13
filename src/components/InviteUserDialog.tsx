@@ -26,10 +26,10 @@ export function SetupLink({ invite, onDone, origin }: {
   return (
     <>
       <DialogHeader>
-        <DialogTitle className="break-words pr-8">Setup link for {invite.username}</DialogTitle>
-        <DialogDescription>Share this link privately. It works once and won’t be shown again.</DialogDescription>
+        <DialogTitle className="break-words pr-8">{invite.reset ? "Password reset link" : "Setup link"} for {invite.username}</DialogTitle>
+        <DialogDescription>Share this link privately. {invite.reset ? "It works once and expires in an hour." : "It works once and won’t be shown again."}</DialogDescription>
       </DialogHeader>
-      <Input value={link} readOnly aria-label="One-time setup link" className="select-all font-mono" />
+      <Input value={link} readOnly aria-label="One-time link" className="select-all font-mono" />
       {copy === "failed" && <p className="text-sm text-destructive">Copy failed. Select the link and copy it manually.</p>}
       <div className="flex justify-end gap-2">
         <button type="button" onClick={onDone} className="h-10 rounded-lg px-4 text-sm font-medium text-muted-foreground hover:bg-accent hover:text-foreground">Done</button>

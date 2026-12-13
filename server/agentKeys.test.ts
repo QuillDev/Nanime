@@ -1,5 +1,5 @@
 import { afterEach, expect, test } from "bun:test";
-import type { AgentKey } from "../shared/types.ts";
+import type { AgentKey, AuthUser } from "../shared/types.ts";
 import { getJson, startLibraryTestServer, statusOf, viewerCookie, type LibraryTestServer } from "./libraryFilesTestServer.ts";
 
 let server: LibraryTestServer | null = null;
@@ -69,6 +69,13 @@ test("a key can't manage keys or users, made-up keys are refused, and viewers ca
   expect(await statusOf(forged("/api/downloads"))).toBe(401);
 
   const viewer = await viewerCookie(target);
+  const { id } = await getJson<AuthUser>(target, "/api/auth/me", viewer);
+  const mixed = { cookie: "unrelated=1", headers: { authorization: `Bearer ${key}` } };
+  expect(await statusOf(target.request("/api/users", mixed))).toBe(401);
+  const change = target.request(`/api/users/${String(id)}`, { ...mixed, method: "PUT", json: { action: "deactivate" } });
+  expect(await statusOf(change)).toBe(401);
+  expect(await getJson(target, "/api/auth/me", viewer)).toMatchObject({ id });
+
   expect(await statusOf(target.request("/api/agent-keys", { method: "POST", json: { name: "Mine" }, cookie: viewer }))).toBe(403);
   expect(await statusOf(target.request("/api/agent-keys", { method: "POST", json: { name: "   " } }))).toBe(400);
 }, 60_000);

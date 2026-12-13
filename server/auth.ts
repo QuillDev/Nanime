@@ -1,4 +1,5 @@
-import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
+import { manageUser, redeemLink, tokenHash, validPassword } from "./userManagement.ts";
+import { randomBytes, timingSafeEqual } from "node:crypto";
 import { agentKeyUser } from "./agentKeys.ts";
 import { deviceLoginResponse } from "./deviceLogins.ts";
 import { db, execute, queryOne, queryRows, sql, UserRowSchema } from "./database.ts";
@@ -10,7 +11,6 @@ export type { AuthUser } from "../shared/types.ts";
 
 const SESSION_COOKIE = "nanime_session";
 const SESSION_LIFETIME_MS = 30 * 24 * 60 * 60 * 1000;
-const MINIMUM_PASSWORD_LENGTH = 15;
 const LOGIN_WINDOW_MS = 15 * 60 * 1000;
 const LOGIN_ATTEMPT_LIMIT = 5;
 const CLIENT_ATTEMPT_LIMIT = 50;
@@ -18,10 +18,10 @@ const MAX_ATTEMPT_KEYS = 10_000;
 const SECURE_COOKIES = process.env["NANIME_SECURE_COOKIES"] !== "false";
 const DUMMY_PASSWORD_HASH = Bun.password.hashSync(randomBytes(32), "argon2id");
 
-const UserFieldsSchema = UserRowSchema.omit({ created_at: true });
+const UserFieldsSchema = UserRowSchema.omit({ created_at: true, deactivated: true });
 type UserRow = z.infer<typeof UserFieldsSchema>;
 const USER_COLUMNS = ["users.id", "users.username", "users.password_hash", "users.setup_token_hash", "users.is_admin",
-  "users.preferred_audio_language"] as const;
+  "users.reset_expires_at", "users.preferred_audio_language"] as const;
 
 interface Credentials {
   readonly username?: unknown;
@@ -37,17 +37,17 @@ interface LoginAttempts {
 const loginAttempts = new Map<string, LoginAttempts>();
 
 function findUser(username: string): UserRow | null {
-  return queryOne(db.selectFrom("users").select(USER_COLUMNS).where("username", "=", username), UserFieldsSchema);
+  return queryOne(db.selectFrom("users").select(USER_COLUMNS).where("deactivated", "=", 0).where("username", "=", username), UserFieldsSchema);
 }
 function findSessionUser(sessionHash: string, now: number): UserRow | null {
   return queryOne(db.selectFrom("sessions").innerJoin("users", "users.id", "sessions.user_id").select(USER_COLUMNS)
-    .where("sessions.token_hash", "=", sessionHash).where("sessions.expires_at", ">", now), UserFieldsSchema);
+    .where("users.deactivated", "=", 0).where("sessions.token_hash", "=", sessionHash).where("sessions.expires_at", ">", now), UserFieldsSchema);
 }
 function insertSession(sessionHash: string, userId: number, now: number): void {
   execute(db.insertInto("sessions").values({ token_hash: sessionHash, user_id: userId, expires_at: now + SESSION_LIFETIME_MS, created_at: now }));
 }
 function findUserById(id: number): UserRow | null {
-  return queryOne(db.selectFrom("users").select(USER_COLUMNS).where("id", "=", id), UserFieldsSchema);
+  return queryOne(db.selectFrom("users").select(USER_COLUMNS).where("deactivated", "=", 0).where("id", "=", id), UserFieldsSchema);
 }
 execute(db.deleteFrom("sessions").where("expires_at", "<=", Date.now()));
 
@@ -70,10 +70,6 @@ async function updatePlaybackPreferences(req: Request, user: AuthUser): Promise<
   }
   execute(db.updateTable("users").set({ preferred_audio_language: audioLanguage }).where("id", "=", user.id));
   return Response.json({ ...user, preferredAudioLanguage: audioLanguage });
-}
-
-function tokenHash(token: string): string {
-  return createHash("sha256").update(token).digest("hex");
 }
 
 function cookieValue(req: Request): string | null {
@@ -127,12 +123,6 @@ function validUsername(value: unknown): value is string {
   return typeof value === "string" && /^[\p{L}\p{N}_-]{2,32}$/u.test(value);
 }
 
-function validPassword(value: unknown): value is string {
-  return typeof value === "string" &&
-    value.length >= MINIMUM_PASSWORD_LENGTH &&
-    value.length <= 256;
-}
-
 function validLoginPassword(value: unknown): value is string {
   return typeof value === "string" && value.length > 0 && value.length <= 256;
 }
@@ -144,7 +134,7 @@ function validSetupToken(value: unknown): value is string {
 export function authenticatedUser(req: Request): AuthUser | null {
   const token = cookieValue(req);
   if (token === null) {
-    return agentKeyUser(req);
+    return req.headers.has("cookie") ? null : agentKeyUser(req);
   }
   const row = findSessionUser(tokenHash(token), Date.now());
   return row === null ? null : publicUser(row);
@@ -206,7 +196,7 @@ async function setupPassword(req: Request, clientAddress: string): Promise<Respo
     !validPassword(body.password) ||
     !validSetupToken(body.setupToken)
   ) {
-    return new Response(`Password must be ${String(MINIMUM_PASSWORD_LENGTH)}–256 characters`, {
+    return new Response("Password must be 15–256 characters", {
       status: 400,
     });
   }
@@ -217,7 +207,7 @@ async function setupPassword(req: Request, clientAddress: string): Promise<Respo
   const user = findUser(body.username);
   if (
     user === null ||
-    user.password_hash !== null ||
+    (user.password_hash !== null && (user.reset_expires_at ?? 0) <= Date.now()) ||
     user.setup_token_hash === null ||
     !tokenMatches(body.setupToken, user.setup_token_hash)
   ) {
@@ -225,9 +215,7 @@ async function setupPassword(req: Request, clientAddress: string): Promise<Respo
     return new Response("Invalid account or setup code", { status: 401 });
   }
   const hash = await Bun.password.hash(body.password, "argon2id");
-  const changed = execute(db.updateTable("users").set({ password_hash: hash, setup_token_hash: null })
-    .where("id", "=", user.id).where("password_hash", "is", null).where("setup_token_hash", "=", user.setup_token_hash));
-  if (changed !== 1) {
+  if (!redeemLink(user.id, user.setup_token_hash, hash)) {
     return new Response("Password setup is no longer available", { status: 409 });
   }
   clearAttempts(keys);
@@ -246,7 +234,7 @@ async function login(req: Request, clientAddress: string): Promise<Response> {
   const user = findUser(body.username);
   const hash = user?.password_hash ?? DUMMY_PASSWORD_HASH;
   const valid = await Bun.password.verify(body.password, hash);
-  if (!valid || user === null || user.password_hash === null) {
+  if (!valid || user === null || user.password_hash === null || findUserById(user.id)?.password_hash !== hash) {
     recordFailure(keys);
     return new Response("Invalid username or password", { status: 401 });
   }
@@ -298,7 +286,7 @@ export function authResponse(
 }
 
 const UserSetupRowSchema = z.object({ password_set: z.number() });
-const UserListRowSchema = UserRowSchema.pick({ id: true, username: true, is_admin: true }).extend({ password_set: z.number() });
+const UserListRowSchema = UserRowSchema.pick({ id: true, username: true, is_admin: true, deactivated: true }).extend({ password_set: z.number() });
 
 export function usersResponse(
   req: Request,
@@ -309,6 +297,12 @@ export function usersResponse(
     return new Response("Forbidden", { status: 403 });
   }
   if (requestedUserId !== null) {
+    if (req.method === "PUT") {
+      if (!Number.isSafeInteger(requestedUserId) || requestedUserId <= 0 || requestedUserId === user.id) {
+        return new Response("Account unavailable", { status: 409 });
+      }
+      return manageUser(req, requestedUserId, () => authenticatedUser(req)?.id === user.id);
+    }
     if (req.method === "POST") {
       return replaceInvite(requestedUserId);
     }
@@ -318,7 +312,7 @@ export function usersResponse(
   }
   if (req.method === "GET") {
     const rows = queryRows(sql`
-      SELECT id, username, is_admin, password_hash IS NOT NULL AS password_set
+      SELECT id, username, is_admin, deactivated, password_hash IS NOT NULL AS password_set
       FROM users ORDER BY username COLLATE NOCASE
     `, UserListRowSchema);
     return Response.json(rows.map((row) => ({
@@ -326,6 +320,7 @@ export function usersResponse(
       username: row.username,
       isAdmin: row.is_admin === 1,
       passwordSet: row.password_set === 1,
+      deactivated: row.deactivated === 1,
     })));
   }
   return req.method === "POST"

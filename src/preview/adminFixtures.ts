@@ -56,9 +56,10 @@ const downloads = {
 };
 
 const users: readonly ProvisionedUser[] = [
-  { id: 1, username: "preview", isAdmin: true, passwordSet: true },
-  { id: 2, username: "mika", isAdmin: false, passwordSet: true },
-  { id: 3, username: "ren", isAdmin: false, passwordSet: false },
+  { id: 1, username: "preview", isAdmin: true, passwordSet: true, deactivated: false },
+  { id: 2, username: "mika", isAdmin: false, passwordSet: true, deactivated: false },
+  { id: 3, username: "ren", isAdmin: false, passwordSet: false, deactivated: false },
+  { id: 4, username: "yu", isAdmin: false, passwordSet: true, deactivated: true },
 ];
 
 function job(index: number, status: TranscodeJob["status"], progress: number): TranscodeJob {
@@ -122,7 +123,7 @@ const metadataRefresh: MetadataRefreshStatus = {
 export function adminQueryClient(): QueryClient {
   const client = new QueryClient({ defaultOptions: { queries: { staleTime: Number.POSITIVE_INFINITY, retry: false } } });
   const seeded: readonly (readonly [string, unknown])[] = [
-    ["library", libraryEntries], ["show-metadata", homeMetadata], ["downloads", downloads], ["users", users],
+    ["library", libraryEntries], ["show-metadata", homeMetadata], ["downloads", downloads], ["users", users], ["current-user", users[0]],
     ["transcodes", transcodes], ["media-scans", scans], ["library-files", libraryFiles()],
     ["storage-status", storage], ["library-status", libraryStatus], ["metadata-refresh", metadataRefresh], ["agent-keys", agentKeys],
   ];

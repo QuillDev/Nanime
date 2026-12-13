@@ -46,9 +46,12 @@ function authenticationStatus(
   };
 }
 
-function authenticationLabel(setupMode: boolean, pending: boolean): string {
+function authenticationLabel(setupMode: boolean, pending: boolean, reset: boolean): string {
   if (pending) {
     return "Please wait…";
+  }
+  if (reset) {
+    return "Reset password";
   }
   return setupMode ? "Activate account" : "Sign in";
 }
@@ -180,7 +183,10 @@ function loginError(error: Error, linked: boolean): string {
   return error.message;
 }
 
-function loginPrompt(setupMode: boolean): string {
+function loginPrompt(setupMode: boolean, invite: SetupInvite | null): string {
+  if (invite !== null) {
+    return invite.reset ? "Choose a new password for your account." : "Set a password to activate your account.";
+  }
   if (setupMode) {
     return "Activate your provisioned account";
   }
@@ -210,7 +216,7 @@ export function LoginScreen({ onUsePhone, invite = null }: {
         <div className="mb-8">
           <BrandLogo className="mb-2 h-9 w-auto" />
           <div>
-            <p className="text-sm text-muted-foreground">{invite === null ? loginPrompt(setupMode) : "Set a password to activate your account."}</p>
+            <p className="text-sm text-muted-foreground">{loginPrompt(setupMode, invite)}</p>
           </div>
         </div>
         <OpenInApp />
@@ -229,7 +235,7 @@ export function LoginScreen({ onUsePhone, invite = null }: {
           disabled={pending || username === ""}
           className="w-full rounded-md bg-primary px-4 py-2.5 font-semibold text-primary-foreground disabled:cursor-not-allowed disabled:bg-muted disabled:text-muted-foreground"
         >
-          {authenticationLabel(setupMode, pending)}
+          {authenticationLabel(setupMode, pending, invite?.reset === true)}
         </button>
         <button
           type="button"

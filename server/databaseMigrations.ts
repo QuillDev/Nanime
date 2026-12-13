@@ -1,3 +1,4 @@
+import { migrateAccountDeletion } from "./accountMigration.ts";
 import type { Database } from "bun:sqlite";
 import { createHash } from "node:crypto";
 import { TableColumnRowSchema, UserRowSchema, type TableColumnRow } from "./databaseRows.ts";
@@ -25,6 +26,12 @@ function migrateUsers(database: Database, adminSetupToken: string): void {
   }
   if (!userColumns.some((column) => column.name === "preferred_audio_language")) {
     database.run("ALTER TABLE users ADD COLUMN preferred_audio_language TEXT");
+  }
+  if (!userColumns.some((column) => column.name === "deactivated")) {
+    database.run("ALTER TABLE users ADD COLUMN deactivated INTEGER NOT NULL DEFAULT 0");
+  }
+  if (!userColumns.some((column) => column.name === "reset_expires_at")) {
+    database.run("ALTER TABLE users ADD COLUMN reset_expires_at INTEGER");
   }
   if (adminSetupToken !== "" && adminSetupToken.length < 32) {
     throw new Error("NANIME_ADMIN_SETUP_TOKEN must contain at least 32 characters");
@@ -166,13 +173,6 @@ function migratePlayback(database: Database): void {
     END
   `);
   database.run(`
-    CREATE TRIGGER IF NOT EXISTS playback_audit_log_no_delete
-    BEFORE DELETE ON playback_audit_log
-    BEGIN
-      SELECT RAISE(ABORT, 'playback audit entries are immutable');
-    END
-  `);
-  database.run(`
     CREATE TABLE IF NOT EXISTS library_activity_log (
       id INTEGER PRIMARY KEY AUTOINCREMENT,
       actor_user_id INTEGER NOT NULL,
@@ -187,13 +187,6 @@ function migratePlayback(database: Database): void {
   database.run(`
     CREATE INDEX IF NOT EXISTS library_activity_created
     ON library_activity_log(created_at DESC, id DESC)
-  `);
-  database.run(`
-    CREATE TRIGGER IF NOT EXISTS library_activity_log_no_update
-    BEFORE UPDATE ON library_activity_log
-    BEGIN
-      SELECT RAISE(ABORT, 'library activity entries are immutable');
-    END
   `);
   database.run(`
     CREATE TRIGGER IF NOT EXISTS library_activity_log_no_delete
@@ -496,4 +489,5 @@ export function migrateDatabase(database: Database, adminSetupToken: string): vo
   migrateJobsAndAniList(database);
   migrateWatchParties(database);
   migrateFileOperations(database);
+  migrateAccountDeletion(database);
 }

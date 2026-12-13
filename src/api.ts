@@ -1,4 +1,5 @@
 import { treaty } from "@elysiajs/eden";
+import type { UserChange as AccountChange } from "../server/schemas.ts";
 import type { App } from "../server/app.ts";
 import { apiError } from "./apiError.ts";
 import {
@@ -209,6 +210,12 @@ export async function provisionUser(username: string, isAdmin: boolean): Promise
 
 export async function replaceInvite(userId: number): Promise<string> {
   return unwrap(await api.api.users({ id: String(userId) }).post(), "Replacing invite").setupToken;
+}
+
+export interface UserChange extends AccountChange { readonly id: number }
+
+export async function manageUser({ id, ...change }: UserChange): Promise<string | null> {
+  return unwrap(await api.api.users({ id: String(id) }).put(change), "Updating account").setupToken;
 }
 
 export async function cancelUserProvision(userId: number): Promise<void> {
