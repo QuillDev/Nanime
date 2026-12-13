@@ -41,8 +41,14 @@ export const aniListListEntrySchema = object({
   progress: number(),
   score: number(),
 });
+export const userChangeSchema = object({
+  action: union([literal("password"), literal("reset"), literal("deactivate"), literal("reactivate"), literal("delete")]),
+  password: optional(string()),
+});
+export type UserChange = typeof userChangeSchema.static;
+export const userChangeResultSchema = object({ setupToken: nullableString });
 export const provisionedUserSchema = object({
-  id: number(), username: string(), isAdmin: boolean(), passwordSet: boolean(),
+  id: number(), username: string(), isAdmin: boolean(), passwordSet: boolean(), deactivated: boolean(),
 });
 export const mediaEntrySchema = object({
   rel: string(), name: string(), folder: string(), size: number(), direct: boolean(),

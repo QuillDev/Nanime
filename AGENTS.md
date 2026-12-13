@@ -43,6 +43,9 @@ include AniList and qBittorrent. AniList and TVmaze supply metadata.
 - Upload and mapping changes belong in the immutable library activity log.
   State changes and their activity entries must commit atomically when they are
   part of the same operation.
+- Permanent account deletion is the only exception to both logs' immutability:
+  erase that user's playback audit entries and anonymize the actor in shared
+  library activity. Deactivation keeps both logs intact.
 - Manual watched/unwatched state must remain durable. Removing an item from the
   home screen only changes its dismissal state and must not erase progress.
   Season/series operations must use the same per-episode mutation semantics, and

@@ -26,6 +26,8 @@ import {
   playbackReadinessBodySchema,
   playbackReadinessSchema,
   provisionedUserSchema,
+  userChangeSchema,
+  userChangeResultSchema,
   schema,
   showTrackPreferenceSchema,
   showTrackPreferenceUpdateSchema,
@@ -309,6 +311,10 @@ export const app = new Elysia({ name: "nanime" })
   })
   .post("/api/users/:id", ({ request, server }) => handle(request, server), {
     response: schema.object({ setupToken: schema.string() }),
+  })
+  .put("/api/users/:id", ({ request, server, body }) => handle(jsonRequest(request, body), server), {
+    body: userChangeSchema,
+    response: userChangeResultSchema,
   })
   .delete("/api/users/:id", ({ request, server }) => handle(request, server))
   .get("/api/storage", ({ request, server }) => handle(request, server), {

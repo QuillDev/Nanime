@@ -13,6 +13,8 @@ import {
   cancelUserProvision,
   login,
   logout,
+  manageUser,
+  type UserChange,
   provisionUser,
   replaceInvite,
   setupPassword,
@@ -126,6 +128,15 @@ export function useReplaceInvite(): UseMutationResult<string, Error, number> {
   return useMutation({
     mutationFn: replaceInvite,
     onSettled: () => queryClient.invalidateQueries({ queryKey: usersKey }),
+  });
+}
+
+export function useManageUser(): UseMutationResult<string | null, Error, UserChange> {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: manageUser,
+    gcTime: 0,
+    onSuccess: () => queryClient.invalidateQueries({ queryKey: usersKey }),
   });
 }
 

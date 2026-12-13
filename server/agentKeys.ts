@@ -41,7 +41,7 @@ export function agentKeyUser(req: Request): AuthUser | null {
   const key = bearerKey(req);
   const row = key === null ? null : queryOne(db.selectFrom("agent_keys").innerJoin("users", "users.id", "agent_keys.user_id")
     .select(["agent_keys.id as key_id", "agent_keys.last_used_at", "users.id", "users.username", "users.is_admin", "users.preferred_audio_language"])
-    .where("agent_keys.key_hash", "=", keyHash(key)), KeyUserRowSchema);
+    .where("users.deactivated", "=", 0).where("agent_keys.key_hash", "=", keyHash(key)), KeyUserRowSchema);
   if (row === null) {
     return null;
   }

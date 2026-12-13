@@ -56,7 +56,7 @@ function SignedInNotice({ user }: { readonly user: AuthUser }): React.JSX.Elemen
       <div className="w-full max-w-sm rounded-xl border border-border bg-card p-8">
         <BrandLogo className="mb-6 h-9 w-auto" />
         <p className="break-words font-semibold">You’re signed in as {user.username}.</p>
-        <p className="mb-6 mt-2 text-sm text-muted-foreground">Open the setup link in a private window, or sign out and open it again.</p>
+        <p className="mb-6 mt-2 text-sm text-muted-foreground">Open the link in a private window, or sign out and open it again.</p>
         <button type="button" onClick={navigateAfterAuthentication} className={PRIMARY_BUTTON}>Return to library</button>
       </div>
     </main>

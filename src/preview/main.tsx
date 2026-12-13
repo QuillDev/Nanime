@@ -85,12 +85,23 @@ const container = document.querySelector("#root");
 if (container === null) {
   throw new Error("Root container #root is missing");
 }
-const adminRequest = { "admin-find-results": "admin-find", "admin-find-torrents": "admin-find", "admin-find-show": "admin-find", "admin-find-sources": "admin-find", "admin-videos-selected": "admin-videos", "admin-users-invite": "admin-users", "admin-users-link": "admin-users", "admin-users-replace": "admin-users", "admin-users-cancel": "admin-users", "admin-agents-new": "admin-agents", "admin-agents-created": "admin-agents", "admin-agents-created-codex": "admin-agents", "admin-agents-created-claude": "admin-agents", "admin-notifications": "admin-downloads", "admin-notifications-match": "admin-downloads", "admin-account": "admin-downloads" }[requested] ?? requested;
+const adminRequest = requested.startsWith("admin-users-") ? "admin-users" : { "admin-find-results": "admin-find", "admin-find-torrents": "admin-find", "admin-find-show": "admin-find", "admin-find-sources": "admin-find", "admin-videos-selected": "admin-videos", "admin-agents-new": "admin-agents", "admin-agents-created": "admin-agents", "admin-agents-created-codex": "admin-agents", "admin-agents-created-claude": "admin-agents", "admin-notifications": "admin-downloads", "admin-notifications-match": "admin-downloads", "admin-account": "admin-downloads" }[requested] ?? requested;
 const adminTab = adminRequest.startsWith("admin-") && isAdminTab(adminRequest.slice(6)) ? adminRequest.slice(6) as AdminTab : null;
 // "admin-users-invite" opens the invite dialog; "admin-agents-new" the new agent key dialog.
 if (requested === "admin-users-invite" || requested === "admin-agents-new") {
   setTimeout(() => {
     [...document.querySelectorAll<HTMLButtonElement>("main header button")].at(0)?.click();
+  }, 400);
+}
+const accountAction = requested.slice("admin-users-".length);
+if (requested.startsWith("admin-users-") && ["menu", "password", "reset", "deactivate", "reactivate", "delete", "inactive"].includes(accountAction)) {
+  setTimeout(() => {
+    const name = accountAction === "reactivate" || accountAction === "inactive" ? "yu" : "mika";
+    document.querySelector(`button[aria-label="Manage ${name}"]`)?.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true }));
+    requestAnimationFrame(() => {
+      const items = document.querySelectorAll<HTMLElement>("[role=menuitem]");
+      [...items].find((item) => item.textContent?.toLowerCase().includes(accountAction))?.click();
+    });
   }, 400);
 }
 if (requested === "admin-users-replace" || requested === "admin-users-cancel") {
@@ -179,7 +190,7 @@ createRoot(container).render(
     <QueryClientProvider client={client}>
       <SessionProviders userId={previewUser.id}>
         <PreviewPage />
-        {requested === "admin-users-link" && <SignInPreview state={requested} />}
+        {(requested === "admin-users-link" || requested === "admin-users-reset-link") && <SignInPreview state={requested} />}
         {requested.startsWith("match-") && <MatchPreview source={requested === "match-tvmaze" ? "tvmaze" : "anilist"} />}
       </SessionProviders>
     </QueryClientProvider>

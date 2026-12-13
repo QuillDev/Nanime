@@ -19,6 +19,8 @@ export const UserRowSchema = z.object({
   username: z.string(),
   password_hash: nullableText,
   setup_token_hash: nullableText,
+  reset_expires_at: nullableNumber,
+  deactivated: z.number(),
   is_admin: z.number(),
   created_at: z.number(),
   preferred_audio_language: nullableText,
@@ -308,7 +310,7 @@ type Table<Columns, Defaults extends keyof Columns = never> = {
 
 /** Kysely's view of the database, inferred from the row schemas above. */
 export interface Database {
-  readonly users: Table<UserRow, "id" | "is_admin">;
+  readonly users: Table<UserRow, "id" | "is_admin" | "deactivated">;
   readonly sessions: SessionRow;
   readonly device_logins: DeviceLoginRow;
   readonly agent_keys: Table<AgentKeyRow, "id">;

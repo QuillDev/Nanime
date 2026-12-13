@@ -4,16 +4,20 @@ import { Dialog, DialogContent } from "../components/ui/dialog.tsx";
 import { previewUser } from "./fixtures.ts";
 import { PREVIEW_DEVICE_CODE } from "./signInFixtures.ts";
 
+const reset = { username: "mika", setupToken: "example-only-not-a-real-reset-1", reset: true };
 const invite = { username: "ren", setupToken: "example-only-not-a-real-invite-1" };
 
 function closePreview(): void {}
 
 export function SignInPreview({ state }: { readonly state: string }): React.JSX.Element {
-  if (state === "admin-users-link") {
+  if (state === "login-reset") {
+    return <SignInScreen invite={reset} />;
+  }
+  if (state === "admin-users-link" || state === "admin-users-reset-link") {
     return (
       <Dialog open>
         <DialogContent className="sm:max-w-md">
-          <SetupLink invite={invite} origin="https://nanime.example.test" onDone={closePreview} />
+          <SetupLink invite={state === "admin-users-link" ? invite : reset} origin="https://nanime.example.test" onDone={closePreview} />
         </DialogContent>
       </Dialog>
     );
