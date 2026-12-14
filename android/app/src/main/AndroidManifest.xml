@@ -31,12 +31,13 @@
                 <category android:name="android.intent.category.LAUNCHER" />
                 <category android:name="android.intent.category.LEANBACK_LAUNCHER" />
             </intent-filter>
-            <!-- A phone's browser hands a TV sign-in code to the app. -->
+            <!-- A phone's browser hands a TV or device sign-in link to the app. -->
             <intent-filter>
                 <action android:name="android.intent.action.VIEW" />
                 <category android:name="android.intent.category.DEFAULT" />
                 <category android:name="android.intent.category.BROWSABLE" />
                 <data android:scheme="nanime" android:host="link" />
+                <data android:scheme="nanime" android:host="pair" />
             </intent-filter>
         </activity>
 

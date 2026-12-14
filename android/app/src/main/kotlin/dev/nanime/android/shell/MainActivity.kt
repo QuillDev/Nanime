@@ -23,6 +23,8 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.launch
+import okhttp3.Request
+import okhttp3.RequestBody.Companion.toRequestBody
 import org.json.JSONObject
 import kotlin.math.roundToInt
 
@@ -52,6 +54,8 @@ class MainActivity : RuneActivity() {
     private var fullscreen = false
     private var startup: Startup? = null
     private var stopped = false
+    private var pairing: LocalPairing? = null
+    private var pairingActive = false
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -80,14 +84,24 @@ class MainActivity : RuneActivity() {
                 .put("origin", savedOrigin?.value ?: JSONObject.NULL)
                 .put("hasSession", session?.cookieHeader() != null)
                 .put("deviceCode", deviceCode ?: JSONObject.NULL)
+                .put("television", television)
             event(JSONObject().put("androidInit", init).toString())
+            val pairTarget = if (savedInstanceState == null) pairingTarget(intent) else null
+            if (pairTarget != null) {
+                handlePairingTarget(pairTarget)
+            }
         }
     }
 
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
-        val code = deviceLinkCode(intent) ?: return
-        event(JSONObject().put("deviceLink", code).toString())
+        val code = deviceLinkCode(intent)
+        if (code != null) {
+            event(JSONObject().put("deviceLink", code).toString())
+            return
+        }
+        val pairTarget = pairingTarget(intent) ?: return
+        handlePairingTarget(pairTarget)
     }
 
     override fun dispatchViewIntent(intent: Intent?) = false
@@ -97,6 +111,35 @@ class MainActivity : RuneActivity() {
             return null
         }
         return intent.dataString?.let(ServerOrigin::deviceLinkCode)
+    }
+
+    private fun pairingTarget(intent: Intent?): PairingTarget? {
+        if (intent == null || (intent.flags and Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY) != 0) {
+            return null
+        }
+        return intent.dataString?.let(ServerOrigin::pairingTarget)
+    }
+
+    private fun handlePairingTarget(target: PairingTarget) {
+        val origin = session?.origin ?: store.loadOrigin()
+        if (origin == null) {
+            event(
+                JSONObject()
+                    .put("pairingError", "Sign in to a server on this device first, then scan the QR code again.")
+                    .toString(),
+            )
+            return
+        }
+        scope.launch(Dispatchers.IO) {
+            val result = LocalPairing.sendOrigin(target, origin)
+            runeView.post {
+                if (isDestroyed) return@post
+                when (result) {
+                    is SendOriginResult.Code -> event(JSONObject().put("deviceLink", result.userCode).toString())
+                    is SendOriginResult.Failed -> event(JSONObject().put("pairingError", result.message).toString())
+                }
+            }
+        }
     }
 
     override fun dispatchKeyEvent(event: KeyEvent): Boolean {
@@ -176,8 +219,18 @@ class MainActivity : RuneActivity() {
                 event(JSONObject().put("copiedText", tag).put("ok", copied).toString())
             }
             "close" -> if (playback == null || id == playback?.id) close()
+            "startPairing" -> {
+                pairingActive = true
+                startPairingServer()
+            }
+            "stopPairing" -> {
+                pairingActive = false
+                stopPairingServer()
+            }
             "origin" -> {
                 close()
+                pairingActive = false
+                stopPairingServer()
                 val created = Session.create(message.getString("url"), television, store, ::onSessionSaved)
                 if (created != null) {
                     store.saveOrigin(created.origin)
@@ -226,6 +279,79 @@ class MainActivity : RuneActivity() {
         }
     }
 
+    private fun startPairingServer() {
+        stopPairingServer()
+        val host = LocalPairing.localLanAddress()
+        if (host == null) {
+            pairingActive = false
+            event(
+                JSONObject()
+                    .put("pairingError", "Connect to Wi-Fi to sign in with a QR code, or enter your server address.")
+                    .toString(),
+            )
+            return
+        }
+        val created = runCatching {
+            LocalPairing(host, television, BuildConfig.APPLICATION_ID, ::completePairing)
+        }.getOrNull()
+        if (created == null) {
+            pairingActive = false
+            event(JSONObject().put("pairingError", "Could not start QR code sign-in. Enter your server address.").toString())
+            return
+        }
+        pairing = created
+        event(JSONObject().put("pairingReady", JSONObject().put("url", created.pairingUrl)).toString())
+    }
+
+    private fun stopPairingServer() {
+        pairing?.close()
+        pairing = null
+    }
+
+    private fun completePairing(origin: ServerOrigin): PairResult {
+        if (isDestroyed) {
+            return PairResult.Failed("Pairing was cancelled.")
+        }
+        val candidate = Session.create(origin, television, store, ::onSessionSaved)
+            ?: return PairResult.Failed("Enter a server address like https://anime.example.com")
+        val request = Request.Builder()
+            .url("${origin.url}api/auth/device")
+            .post(byteArrayOf().toRequestBody())
+            .build()
+        val payload = try {
+            candidate.client.newCall(request).execute().use { response ->
+                if (!response.isSuccessful) {
+                    return PairResult.Failed("Could not reach that Nanime server.")
+                }
+                val raw = if (response.body.source().request(65536L + 1)) "" else response.body.string()
+                JSONObject(raw)
+            }
+        } catch (_: Exception) {
+            return PairResult.Failed("Could not reach that Nanime server. Check the address and try again.")
+        }
+        val deviceCode = payload.optString("deviceCode")
+        val userCode = payload.optString("userCode")
+        val rawInterval = payload.optDouble("interval", 2.0)
+        val interval = if (rawInterval.isFinite() && rawInterval > 0.0) rawInterval else 2.0
+        if (deviceCode.isBlank() || !ServerOrigin.isValidDeviceCode(userCode)) {
+            return PairResult.Failed("That address does not look like a Nanime server.")
+        }
+        runeView.post {
+            if (isDestroyed || !pairingActive) return@post
+            pairingActive = false
+            pairing = null
+            store.saveOrigin(origin)
+            session = candidate
+            val complete = JSONObject()
+                .put("origin", origin.value)
+                .put("deviceCode", deviceCode)
+                .put("userCode", userCode)
+                .put("interval", interval)
+            event(JSONObject().put("pairingComplete", complete).toString())
+        }
+        return PairResult.Paired(userCode)
+    }
+
     private fun close() {
         frost.fraction = 0f
         playback?.close()
@@ -239,6 +365,9 @@ class MainActivity : RuneActivity() {
         stopped = false
         startup?.start()
         playback?.start()
+        if (pairingActive && pairing == null) {
+            startPairingServer()
+        }
     }
 
     override fun onResume() {
@@ -250,11 +379,14 @@ class MainActivity : RuneActivity() {
         stopped = true
         startup?.pause()
         playback?.stop()
+        stopPairingServer()
         super.onStop()
     }
 
     override fun onDestroy() {
         scope.cancel()
+        pairingActive = false
+        stopPairingServer()
         close()
         startup?.dismiss()
         session = null

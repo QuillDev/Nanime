@@ -63,13 +63,41 @@ fn event(json: &str) {
             let origin = init["origin"].as_str().map(str::to_owned);
             let has_session = init["hasSession"].as_bool().unwrap_or(false);
             let device_code = init["deviceCode"].as_str().map(str::to_owned);
-            update(move |s| auth::init(s, origin, has_session, device_code));
+            let television = init["television"].as_bool().unwrap_or(false);
+            update(move |s| auth::init(s, origin, has_session, device_code, television));
             return;
         }
         #[cfg(target_os = "android")]
         if let Some(code) = value["deviceLink"].as_str() {
             let code = code.to_owned();
             update(move |s| auth::device_link(s, code));
+            return;
+        }
+        #[cfg(target_os = "android")]
+        if let Some(url) = value["pairingReady"]["url"].as_str() {
+            let url = url.to_owned();
+            update(move |s| auth::pairing_ready(s, url));
+            return;
+        }
+        #[cfg(target_os = "android")]
+        if let Some(complete) = value.get("pairingComplete")
+            && let (Some(origin), Some(device_code), Some(user_code)) = (
+                complete["origin"].as_str(),
+                complete["deviceCode"].as_str(),
+                complete["userCode"].as_str(),
+            )
+        {
+            let origin = origin.to_owned();
+            let device_code = device_code.to_owned();
+            let user_code = user_code.to_owned();
+            let interval = complete["interval"].as_f64().unwrap_or(2.);
+            update(move |s| auth::pairing_complete(s, origin, device_code, user_code, interval));
+            return;
+        }
+        #[cfg(target_os = "android")]
+        if let Some(message) = value["pairingError"].as_str() {
+            let message = message.to_owned();
+            update(move |s| auth::pairing_error(s, message));
             return;
         }
         #[cfg(target_arch = "wasm32")]
@@ -211,6 +239,8 @@ pub fn start() {
     let spec = AppSpec::<AppState> {
         scenes: &[
             ("login", |s| s.demo = true),
+            ("login-qr", |s| auth::qr_scene(s, false)),
+            ("login-pair", |s| auth::qr_scene(s, true)),
             ("setup-invite", |s| auth::setup_scene(s, false)),
             ("setup-reset", |s| auth::setup_scene(s, true)),
             ("link-device", |s| {

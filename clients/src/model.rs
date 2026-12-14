@@ -50,4 +50,5 @@ pub struct AppState {
     pub management: crate::admin::Admin,
     pub demo: bool,
     pub sample: bool,
+    pub television: bool,
 }

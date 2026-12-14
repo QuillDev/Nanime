@@ -11,7 +11,7 @@ pub(super) struct Tv {
     request_id: u32,
     device: Option<Device>,
     approved: bool,
-    error: Option<&'static str>,
+    error: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -23,7 +23,7 @@ struct Device {
 
 fn failure(status: u16) -> &'static str {
     match status {
-        404 => "This code expired or was already used. Check the code on your TV.",
+        404 => "This code expired or was already used. Check the code on your other device.",
         429 => "Too many attempts. Try again later.",
         401 | 403 => "Sign in again to approve this device.",
         _ => "Could not check the sign-in request. Try again.",
@@ -47,7 +47,7 @@ fn lookup(s: &mut AppState) {
             .chars()
             .all(|c| "ACDEFGHJKMNPQRTUVWXY34679".contains(c))
     {
-        tv.error = Some("Enter the eight characters shown on your TV.");
+        tv.error = Some("Enter the eight characters shown on your other device.".into());
         return;
     }
     tv.error = None;
@@ -81,7 +81,7 @@ fn lookup(s: &mut AppState) {
             {
                 tv.device = Some(device);
             } else {
-                tv.error = Some(failure(status));
+                tv.error = Some(failure(status).into());
             }
         },
     );
@@ -122,7 +122,7 @@ fn approve(s: &mut AppState) {
                 }
             } else {
                 Tv {
-                    error: Some(failure(status)),
+                    error: Some(failure(status).into()),
                     ..Default::default()
                 }
             };
@@ -148,6 +148,15 @@ impl Profile {
         }
     }
 
+    #[cfg(target_os = "android")]
+    pub(crate) fn open_tv_error(s: &mut AppState, message: String) {
+        s.route.device = Some(String::new());
+        s.account.tv = Tv {
+            error: Some(message),
+            ..Default::default()
+        };
+    }
+
     pub(crate) fn close_tv(s: &mut AppState) {
         s.route.device = None;
         s.account.tv = Tv::default();
@@ -157,11 +166,11 @@ impl Profile {
         let k = &cx.kit();
         let tv = &s.account.tv;
         let title = if tv.approved {
-            "Your TV is signed in"
+            "Your device is signed in"
         } else if tv.device.is_some() {
-            "Sign in your TV?"
+            "Sign in this device?"
         } else {
-            "Sign in a TV"
+            "Sign in a device"
         };
         let mut form = col()
             .w_full()
@@ -189,7 +198,7 @@ impl Profile {
 }
 
 pub(super) fn view(s: &AppState, k: &Kit) -> El {
-    section(s, Section::Tv, "Sign in a TV", "", controls(s, k))
+    section(s, Section::Tv, "Sign in a device", "", controls(s, k))
 }
 
 fn controls(s: &AppState, k: &Kit) -> El {
@@ -200,7 +209,7 @@ fn controls(s: &AppState, k: &Kit) -> El {
             muted(if s.demo {
                 "Sample approval complete. No device was signed in."
             } else {
-                "TV approved. You can return to your TV."
+                "Device approved. You can return to it now."
             })
             .wrap(),
         );
@@ -213,7 +222,7 @@ fn controls(s: &AppState, k: &Kit) -> El {
         body = body
             .child(
                 muted(&format!(
-                    "{} will use your account, {user}. Only approve if this code matches your TV.",
+                    "{} will use your account, {user}. Only approve if this code matches your other device.",
                     device.device
                 ))
                 .wrap(),
@@ -226,7 +235,7 @@ fn controls(s: &AppState, k: &Kit) -> El {
                         Button::new(if tv.pending {
                             "Signing in…"
                         } else {
-                            "Sign in TV"
+                            "Sign in device"
                         })
                         .control_size(ControlSize::ExtraLarge)
                         .variant(ButtonVariant::Submit)
@@ -250,7 +259,7 @@ fn controls(s: &AppState, k: &Kit) -> El {
                     ),
             );
     } else {
-        body = body.child(muted("Code on your TV")).child(
+        body = body.child(muted("Code on your other device")).child(
             row()
                 .w_full()
                 .center_y()
@@ -258,7 +267,7 @@ fn controls(s: &AppState, k: &Kit) -> El {
                 .child(
                     el().grow(1.).min_w(0.).shrink().child(
                         TextInput::new("tv-code", &tv.code)
-                            .label("Code on your TV")
+                            .label("Code on your other device")
                             .placeholder("ACDE-FGHJ")
                             .width(None)
                             .height(38.)
@@ -281,7 +290,7 @@ fn controls(s: &AppState, k: &Kit) -> El {
                 ),
         );
     }
-    if let Some(msg) = tv.error {
+    if let Some(msg) = &tv.error {
         body = body.child(error(msg).wrap());
     }
     body
