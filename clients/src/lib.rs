@@ -32,22 +32,12 @@ impl nako_rune_ui::modal::ModalHost for AppState {
 }
 
 fn brand() -> El {
+    let font = TextStyle::new(26., 900.).family(rune::Family::Named("Noto Sans JP Black"));
     row()
-        .w(104.)
         .h(32.)
         .center_y()
-        .child(
-            text("な")
-                .font(
-                    TextStyle::new(29., 800.).family(rune::Family::Named("Noto Sans JP ExtraBold")),
-                )
-                .color(rgb(0xec4899)),
-        )
-        .child(
-            text("nime")
-                .font(TextStyle::new(23., 750.))
-                .color(rgb(0xfafafa)),
-        )
+        .child(text("ナ").font(font.clone()).color(rgb(0xec4899)))
+        .child(text("ニメ").font(font).color(rgb(0xfafafa)))
 }
 
 #[cfg(any(target_os = "android", target_arch = "wasm32"))]
@@ -206,7 +196,7 @@ pub fn start() {
     let initial = route::initial();
     rune::text::add_font(&include_bytes!("../assets/geist.ttf")[..]);
     rune::text::add_font(&include_bytes!("../assets/bricolage-grotesque.ttf")[..]);
-    rune::text::add_font(&include_bytes!("../assets/noto-na.ttf")[..]);
+    rune::text::add_font(&include_bytes!("../assets/noto-nanime.ttf")[..]);
     rune::text::choose_families("Geist", "ui-monospace");
     let spec = AppSpec::<AppState> {
         scenes: &[
