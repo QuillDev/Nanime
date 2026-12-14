@@ -3,6 +3,7 @@ import type { AniListPlaybackTarget } from "./anilistAccountTypes.ts";
 import { isPlaybackComplete, playbackWatchedState } from "../shared/playback.ts";
 import {
   mutatePlayback,
+  mutatePlaybackIdempotent,
   playbackAuditEvent,
   playbackAuditForUser,
   playbackProgressForUser,
@@ -25,6 +26,7 @@ interface PlaybackUpdate {
   readonly totalEpisodes?: unknown;
   readonly event?: unknown;
   readonly sessionSeconds?: unknown;
+  readonly playbackEventId?: unknown;
 }
 
 type PlaybackSaveEvent = "completed" | "heartbeat" | "seeked" | "started" | "stopped";
@@ -203,17 +205,21 @@ export async function updatePlaybackProgress(
   const position = duration > 0 ? Math.min(body.position, duration) : body.position;
   const saveEvent = playbackSaveEvent(body.event, completed);
   const sessionSeconds = validNumber(body.sessionSeconds) ? body.sessionSeconds : null;
-  const progress = await admittedPlaybackMutation(playbackCandidatePaths(requestedRel), async () => {
+  const playbackEventId = typeof body.playbackEventId === "string" && body.playbackEventId !== ""
+    ? body.playbackEventId
+    : null;
+  const outcome = await admittedPlaybackMutation(playbackCandidatePaths(requestedRel), async () => {
     const rel = await existingMediaPath({ rel: requestedRel, mediaIdentity: body.mediaIdentity }, options);
     if (rel === null) {
       return new Response("Media not found", { status: 404 });
     }
-    return mutatePlayback({
+    return mutatePlaybackIdempotent({
       userId: actor.id,
       actor,
       rel,
       action: playbackAuditAction(saveEvent),
       origin: "player",
+      playbackEventId,
       anilistTarget: playbackTargetIdentity(body),
       sessionSeconds,
       recordAudit: saveEvent === "started" || saveEvent === "completed" ||
@@ -226,14 +232,16 @@ export async function updatePlaybackProgress(
       }),
     });
   });
-  if (progress instanceof Response) {
-    return progress;
+  if (outcome instanceof Response) {
+    return outcome;
   }
-  if (progress === null) {
+  if (outcome.progress === null) {
     return new Response("Could not save playback progress", { status: 500 });
   }
-  await syncPlayback(options, playbackSyncTarget(body, progress.completed, false));
-  return Response.json(progress);
+  if (!outcome.deduplicated) {
+    await syncPlayback(options, playbackSyncTarget(body, outcome.progress.completed, false));
+  }
+  return Response.json(outcome.progress);
 }
 
 function playbackSaveEvent(value: unknown, completed: boolean): PlaybackSaveEvent {

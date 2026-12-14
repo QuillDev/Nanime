@@ -5,7 +5,7 @@ import type {
   PlaybackProgress,
 } from "../shared/types.ts";
 import { z } from "zod";
-import { CountRowSchema, database, db, execute, type PlaybackAuditRow, PlaybackAuditRowSchema, PlaybackProgressRowSchema, queryOne, queryRows, sql } from "./database.ts";
+import { CountRowSchema, database, db, execute, type PlaybackAuditRow, PlaybackAuditRowSchema, PlaybackEventReceiptRowSchema, PlaybackProgressRowSchema, queryOne, queryRows, sql } from "./database.ts";
 import { hasInternalSegment } from "./libraryPaths.ts";
 import { mediaAuditWindows } from "./mediaPathHistory.ts";
 
@@ -19,6 +19,7 @@ type PlaybackRow = z.infer<typeof PlaybackRowSchema>;
 type AuditRow = PlaybackAuditRow;
 const SnapshotRowSchema = PlaybackProgressRowSchema.extend({ username: z.string() });
 const OwnerRowSchema = PlaybackProgressRowSchema.pick({ user_id: true, rel: true });
+const ReceiptResponseRowSchema = PlaybackEventReceiptRowSchema.pick({ response: true });
 const PLAYBACK_COLUMNS = ["rel", "position", "duration", "completed", "updated_at", "dismissed_at"] as const;
 
 interface PlaybackMutation {
@@ -27,6 +28,7 @@ interface PlaybackMutation {
   readonly rel: string;
   readonly action: PlaybackAuditAction;
   readonly origin: PlaybackAuditOrigin;
+  readonly playbackEventId?: string | null;
   readonly revertsEventId?: number | null;
   readonly sessionSeconds?: number | null;
   readonly recordAudit?: boolean;
@@ -36,6 +38,11 @@ interface PlaybackMutation {
     readonly totalEpisodes: number | null;
   } | null;
   readonly next: (previous: PlaybackProgress | null) => PlaybackProgress | null;
+}
+
+export interface PlaybackMutationOutcome {
+  readonly progress: PlaybackProgress | null;
+  readonly deduplicated: boolean;
 }
 
 function auditRows() {
@@ -97,32 +104,68 @@ function writeState(userId: number, rel: string, next: PlaybackProgress | null):
     .onConflict((conflict) => conflict.columns(["user_id", "rel"]).doUpdateSet(state)));
 }
 
-const commitMutation = database.transaction((mutation: PlaybackMutation) => {
+function existingReceipt(userId: number, eventId: string | null | undefined): PlaybackProgress | null {
+  if (eventId === undefined || eventId === null || eventId === "") {
+    return null;
+  }
+  const row = queryOne(db.selectFrom("playback_event_receipts").select(["response"])
+    .where("user_id", "=", userId).where("event_id", "=", eventId), ReceiptResponseRowSchema);
+  return row === null ? null : parsedState(row.response);
+}
+
+function storeReceipt(mutation: PlaybackMutation, next: PlaybackProgress | null, createdAt: number): void {
+  const eventId = mutation.playbackEventId;
+  if (eventId === undefined || eventId === null || eventId === "" || next === null) {
+    return;
+  }
+  execute(db.insertInto("playback_event_receipts").values({
+    user_id: mutation.userId,
+    event_id: eventId,
+    response: JSON.stringify(next),
+    created_at: createdAt,
+  }).onConflict((conflict) => conflict.columns(["user_id", "event_id"]).doNothing()));
+}
+
+function recordAuditEntry(
+  mutation: PlaybackMutation,
+  states: { readonly previous: PlaybackProgress | null; readonly next: PlaybackProgress | null },
+  createdAt: number,
+): void {
+  if (mutation.recordAudit === false) {
+    return;
+  }
+  execute(db.insertInto("playback_audit_log").values({
+    user_id: mutation.userId,
+    actor_user_id: mutation.actor?.id ?? null,
+    actor_username: mutation.actor?.username ?? "System",
+    rel: mutation.rel,
+    action: mutation.action,
+    origin: mutation.origin,
+    previous_state: storedState(states.previous),
+    next_state: storedState(states.next),
+    anilist_media_id: mutation.anilistTarget?.mediaId ?? null,
+    episode: mutation.anilistTarget?.episode ?? null,
+    total_episodes: mutation.anilistTarget?.totalEpisodes ?? null,
+    session_seconds: mutation.sessionSeconds ?? null,
+    reverts_event_id: mutation.revertsEventId ?? null,
+    created_at: createdAt,
+  }));
+}
+
+const commitMutation = database.transaction((mutation: PlaybackMutation): PlaybackMutationOutcome => {
+  const cached = existingReceipt(mutation.userId, mutation.playbackEventId);
+  if (cached !== null) {
+    return { progress: cached, deduplicated: true };
+  }
   const row = queryOne(db.selectFrom("playback_progress").select(PLAYBACK_COLUMNS)
     .where("user_id", "=", mutation.userId).where("rel", "=", mutation.rel), PlaybackRowSchema);
   const previous = row === null ? null : playbackFromRow(row);
   const next = mutation.next(previous);
   writeState(mutation.userId, mutation.rel, next);
   const createdAt = Date.now();
-  if (mutation.recordAudit !== false) {
-    execute(db.insertInto("playback_audit_log").values({
-      user_id: mutation.userId,
-      actor_user_id: mutation.actor?.id ?? null,
-      actor_username: mutation.actor?.username ?? "System",
-      rel: mutation.rel,
-      action: mutation.action,
-      origin: mutation.origin,
-      previous_state: storedState(previous),
-      next_state: storedState(next),
-      anilist_media_id: mutation.anilistTarget?.mediaId ?? null,
-      episode: mutation.anilistTarget?.episode ?? null,
-      total_episodes: mutation.anilistTarget?.totalEpisodes ?? null,
-      session_seconds: mutation.sessionSeconds ?? null,
-      reverts_event_id: mutation.revertsEventId ?? null,
-      created_at: createdAt,
-    }));
-  }
-  return next;
+  recordAuditEntry(mutation, { previous, next }, createdAt);
+  storeReceipt(mutation, next, createdAt);
+  return { progress: next, deduplicated: false };
 });
 
 const importExistingSnapshots = database.transaction(() => {
@@ -159,6 +202,10 @@ const importExistingSnapshots = database.transaction(() => {
 importExistingSnapshots();
 
 export function mutatePlayback(mutation: PlaybackMutation): PlaybackProgress | null {
+  return commitMutation(mutation).progress;
+}
+
+export function mutatePlaybackIdempotent(mutation: PlaybackMutation): PlaybackMutationOutcome {
   return commitMutation(mutation);
 }
 

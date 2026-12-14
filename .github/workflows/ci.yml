@@ -35,5 +35,27 @@ jobs:
         env:
           NANIME_ADMIN_SETUP_TOKEN: nanime-ci-test-token-with-thirty-two-characters
           NANIME_DATABASE: /tmp/nanime-ci-tests.sqlite
+      - name: Install Rust wasm target
+        run: rustup target add wasm32-unknown-unknown
+      - name: Cache Cargo and wasm-bindgen
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/bin/wasm-bindgen
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            clients/target
+          key: ${{ runner.os }}-rune-${{ hashFiles('clients/Cargo.lock') }}-wb-0.2.130
+          restore-keys: |
+            ${{ runner.os }}-rune-
+      - name: Install wasm-bindgen-cli 0.2.130
+        run: |
+          if ! command -v wasm-bindgen >/dev/null 2>&1 || [[ "$(wasm-bindgen --version)" != "wasm-bindgen 0.2.130" ]]; then
+            cargo install wasm-bindgen-cli --version 0.2.130 --locked --force
+          fi
+      - name: Check Rust formatting
+        working-directory: clients
+        run: cargo fmt --check
       - name: Build production bundle
         run: bun run build

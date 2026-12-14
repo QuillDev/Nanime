@@ -10,7 +10,9 @@ The current Linux deployment uses `nanime.service` as user `quill`, with
 `WorkingDirectory=/home/quill/projects/nanime-linux-host` and the persistent
 runtime `/home/quill/.local/share/nanime-runtime/1.4.0/bun`. Its private environment
 files are `~/.config/nanime/host.env` and `~/.config/nanime/qbittorrent.env`; do not
-print their contents. The public origin is `https://tv.nakode.moe`.
+print their contents. The public origin is `https://tv.nako.bot`. Building `dist/`
+also requires `cargo` with the `wasm32-unknown-unknown` target and
+`wasm-bindgen-cli` 0.2.130 on `PATH`.
 
 Before a release, verify these values with `systemctl show nanime.service` and
 inspect only the required non-secret path settings. Use the same isolated-test,
@@ -134,7 +136,7 @@ changed. Do not use another package manager.
 bun run check
 ```
 
-TypeScript and Oxlint must have no findings, and React Doctor must score 100/100.
+TypeScript and Oxlint must have no findings (`bun run check`), and Rust formatting must pass (`cd clients && cargo fmt --check`).
 Run relevant unit suites. For the full suite, use an isolated database:
 
 ```bash

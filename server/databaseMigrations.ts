@@ -172,6 +172,10 @@ function migratePlayback(database: Database): void {
       SELECT RAISE(ABORT, 'playback audit entries are immutable');
     END
   `);
+  database.run(`CREATE TABLE IF NOT EXISTS playback_event_receipts (
+    user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE, event_id TEXT NOT NULL,
+    response TEXT NOT NULL, created_at INTEGER NOT NULL, PRIMARY KEY (user_id, event_id)
+  )`);
   database.run(`
     CREATE TABLE IF NOT EXISTS library_activity_log (
       id INTEGER PRIMARY KEY AUTOINCREMENT,

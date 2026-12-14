@@ -70,7 +70,6 @@ claiming that a rollback succeeded.
 Run only one Nanime writer process per library. Journaled filesystem mutations
 require Linux/glibc, `/proc`, and a filesystem supporting `renameat2`; unsupported
 platforms, volumes, and case-only renames on case-insensitive volumes fail closed.
-The React file-manager package itself has no backend or platform dependency.
 
 Private journal staging is kept in the library parent's owner-only
 `.nanime-journal/<library-root-hash>` directory, **outside** the downloader's shared
@@ -92,10 +91,9 @@ files as well.
 ## Android app
 
 `android/` is a thin native shell around this web client: a WebView that loads
-your server, so the app always shows the UI the server is running, including
-offline downloads. The first launch asks for the server address; sign-in is the
-normal web sign-in. Server-side links stay in the app, and other links open in a
-browser tab.
+your server, so the app always shows the UI the server is running. The first
+launch asks for the server address; sign-in is the normal web sign-in.
+Server-side links stay in the app, and other links open in a browser tab.
 
 APKs are only built for releases. Publish a GitHub release tagged
 `android-v<version>` (e.g. `gh release create android-v0.2.0 --generate-notes`)

@@ -256,7 +256,6 @@ async function refreshMetadata(): Promise<void> {
   for (const entry of entries) {
     try {
       // One match at a time: AniList rate-limits, and refreshBase paces each fetch.
-      // eslint-disable-next-line no-await-in-loop, react-doctor/async-await-in-loop
       const media = await resolveMatch(entry.match, { base });
       storeCachedMetadata(entry.ref, media);
       failedUntil.delete(entry.ref);
