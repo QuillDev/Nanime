@@ -244,8 +244,10 @@ pub(crate) fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
         .scroll(ScrollSpec {
             stick_bottom: false,
         })
+        .scroll_margin(8.)
         .gap(14.)
-        .px(10.);
+        .px(10.)
+        .py(4.);
     let mut content = if p.active() {
         let status = if s.demo {
             "Sample party · No live invites"

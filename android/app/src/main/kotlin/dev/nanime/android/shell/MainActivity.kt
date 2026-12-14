@@ -47,7 +47,6 @@ class MainActivity : RuneActivity() {
     }
 
     private lateinit var video: SurfaceView
-    private lateinit var frost: Frost
     private var aspect = 16f / 9f
     private var session: Session? = null
     private var playback: Playback? = null
@@ -63,10 +62,7 @@ class MainActivity : RuneActivity() {
         video = SurfaceView(this).apply { visibility = View.GONE }
         val root = findViewById<FrameLayout>(android.R.id.content)
         root.addView(video, 0, FrameLayout.LayoutParams(1, 1, Gravity.CENTER))
-        // Both SurfaceViews normally sit behind the window. Keep only video below
-        // the window so the blurred copy never covers Rune's translucent controls.
-        frost = Frost(video)
-        root.addView(frost, 1)
+        // Keep the video SurfaceView behind the window so Rune's translucent overlay renders above it.
         runeView.setZOrderOnTop(true)
         runeView.setSurfaceTranslucent(true)
         runeView.addOnLayoutChangeListener { _, _, _, _, _, _, _, _, _ -> fitVideo(aspect) }
@@ -206,7 +202,6 @@ class MainActivity : RuneActivity() {
         val id = message.optLong("id")
         when (op) {
             "ready" -> startup?.ready = true
-            "frost" -> frost.fraction = message.optDouble("fraction", 0.0).toFloat().coerceIn(0f, 1f)
             "copyInvite" -> {
                 val url = message.optString("url")
                 val copied = url.isNotBlank() && RuneClipboard.getOrCreate(this).writeText(url, sensitive = true) == null
@@ -263,7 +258,7 @@ class MainActivity : RuneActivity() {
                 event(JSONObject().put("id", id).put("fullscreen", fullscreen).toString())
                 video.visibility = View.VISIBLE
                 val source = if (sample) null else server
-                playback = Playback(source, video, frost, message, ::fitVideo, ::event).also {
+                playback = Playback(source, video, message, ::fitVideo, ::event).also {
                     if (!stopped) it.start()
                 }
             }
@@ -353,7 +348,6 @@ class MainActivity : RuneActivity() {
     }
 
     private fun close() {
-        frost.fraction = 0f
         playback?.close()
         playback = null
         video.visibility = View.GONE
