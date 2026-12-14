@@ -6,7 +6,7 @@
   "type": "module",
   "scripts": {
     "dev": "vite",
-    "build": "bun run typecheck && ./clients/web/build.sh",
+    "build": "./clients/web/build.sh && bun run typecheck",
     "preview": "vite preview",
     "typecheck": "tsc --noEmit -p tsconfig.json && tsc --noEmit -p tsconfig.server.json",
     "lint": "bun run lint:plugins && oxlint --deny-warnings server shared clients/web vite.config.ts",
