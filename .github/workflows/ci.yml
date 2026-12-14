@@ -36,6 +36,7 @@ jobs:
           NANIME_ADMIN_SETUP_TOKEN: nanime-ci-test-token-with-thirty-two-characters
           NANIME_DATABASE: /tmp/nanime-ci-tests.sqlite
       - name: Install Rust wasm target
+        working-directory: clients
         run: rustup target add wasm32-unknown-unknown
       - name: Cache Cargo and wasm-bindgen
         uses: actions/cache@v4
