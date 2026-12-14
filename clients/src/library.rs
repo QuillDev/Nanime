@@ -179,6 +179,18 @@ fn action(symbol: &'static Icon, label: &str) -> El {
     )
     .key(label)
 }
+fn text_button(label: &str) -> El {
+    button(
+        row()
+            .h(36.)
+            .px(12.)
+            .center()
+            .radius(8.)
+            .hover_fill(WHITE.alpha(0.1))
+            .child(caption(label)),
+        label,
+    )
+}
 fn caption(label: &str) -> El {
     text(label).font(TextStyle::new(14., 550.)).color(WHITE)
 }
@@ -198,16 +210,27 @@ impl Layout {
     }
 }
 
-fn header(s: &AppState, cx: &mut Cx<AppState>, layout: &Layout) -> El {
+fn header(s: &AppState, cx: &mut Cx<AppState>, layout: &Layout, scroll_key: &'static str) -> El {
     let lib = &s.library;
+    let searching = lib.search && lib.selected.is_none();
     let mut bar = row()
         .w_full()
-        .px(layout.edge)
+        .pl(if searching {
+            layout.edge
+        } else {
+            layout.edge - 8.
+        })
+        .pr(layout.edge)
         .pt(layout.top)
         .h(70. + layout.top)
         .center_y()
-        .gap(if layout.width < 380. { 1. } else { 6. });
-    if lib.search && lib.selected.is_none() {
+        .gap(if layout.width < 380. { 1. } else { 6. })
+        .on_focus_within_change(move |_: &mut AppState, within, tx| {
+            if within && tx.focus_visible() {
+                tx.scroll_to(scroll_key, 0., 0.);
+            }
+        });
+    if searching {
         let search = TextInput::new("lib-query", &lib.query)
             .leading_icon(&icons::SEARCH)
             .width(None)
@@ -234,21 +257,28 @@ fn header(s: &AppState, cx: &mut Cx<AppState>, layout: &Layout) -> El {
     }
     bar = bar
         .child(
-            button(crate::brand(), "Go to library")
-                .key("library-home")
-                .on_mount(|s: &mut AppState, tx| {
-                    if s.library.shows.is_empty() {
-                        tx.focus("library-home", false);
-                    }
-                })
-                .on_press(|s: &mut AppState, tx: &mut rune::Tx| {
-                    s.library.selected = None;
-                    s.library.search = false;
-                    s.library.query = TextEdit::default();
-                    s.library.page = 0;
-                    s.library.expanded = false;
-                    tx.scroll_to_instant("library", 0., 0.);
-                }),
+            button(
+                crate::brand()
+                    .h(40.)
+                    .px(8.)
+                    .radius(8.)
+                    .hover_fill(WHITE.alpha(0.1)),
+                "Go to library",
+            )
+            .key("library-home")
+            .on_mount(|s: &mut AppState, tx| {
+                if s.library.shows.is_empty() {
+                    tx.focus("library-home", false);
+                }
+            })
+            .on_press(|s: &mut AppState, tx: &mut rune::Tx| {
+                s.library.selected = None;
+                s.library.search = false;
+                s.library.query = TextEdit::default();
+                s.library.page = 0;
+                s.library.expanded = false;
+                tx.scroll_to_instant("library", 0., 0.);
+            }),
         )
         .child(el().grow(1.))
         .child(
@@ -281,14 +311,21 @@ pub(crate) fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
         top,
     };
     let lib = &s.library;
+    let key = if lib.selected.is_some() {
+        "show"
+    } else if lib.search {
+        "search"
+    } else {
+        "library"
+    };
     let mut layer = Vec::new();
     let mut body = col().w_full().pb(40. + bottom.max(cx.keyboard_inset()));
     if lib.selected.is_some() || (!lib.shows.is_empty() && !lib.search) {
         body = body
             .child(browse::content(s, &layout, &cx.kit(), &mut layer))
-            .child(header(s, cx, &layout).absolute(0., 0.));
+            .child(header(s, cx, &layout, key).absolute(0., 0.));
     } else {
-        body = body.child(header(s, cx, &layout));
+        body = body.child(header(s, cx, &layout, key));
         if lib.pending.is_some() {
             body = body.child(
                 el().pt(100.)
@@ -302,8 +339,8 @@ pub(crate) fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
                     .pt(80.)
                     .gap(20.)
                     .child(caption(reason))
-                    .child(button(caption("Try again"), "Try again").on_press(load))
-                    .child(button(caption("Sign out"), "Sign out").on_press(crate::sign_out)),
+                    .child(text_button("Try again").on_press(load))
+                    .child(text_button("Sign out").on_press(crate::sign_out)),
             );
         } else if lib.shows.is_empty() {
             body = body.child(
@@ -319,13 +356,6 @@ pub(crate) fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
             body = body.child(browse::content(s, &layout, &cx.kit(), &mut layer));
         }
     }
-    let key = if lib.selected.is_some() {
-        "show"
-    } else if lib.search {
-        "search"
-    } else {
-        "library"
-    };
     let page = col()
         .w_full()
         .h_full()
@@ -333,6 +363,7 @@ pub(crate) fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
         .directional_focus()
         .key(key)
         .scroll(ScrollSpec::default())
+        .scroll_margin(20.)
         .child(body);
     el().w_full().h_full().child(page).children(layer)
 }

@@ -341,27 +341,32 @@ fn hero(s: &AppState, l: &Layout, item: &Feature<'_>) -> El {
         .child(heading(media.name(), size).w_full().max_lines(3));
     if detail {
         hero = hero.child(
-            row().pt(l.top + 76.).px(l.edge).child(
-                button(
-                    row()
-                        .h(36.)
-                        .px(if l.narrow() { 12. } else { 0. })
-                        .radius(18.)
-                        .fill(if l.narrow() {
-                            BLACK.alpha(0.6)
-                        } else {
-                            Color::TRANSPARENT
-                        })
-                        .center_y()
-                        .gap(8.)
-                        .child(icon(&icons::ARROW_LEFT, 16.).color(WHITE))
-                        .child(caption("All titles")),
-                    "All titles",
-                )
-                .on_press(|s: &mut AppState| {
-                    back(s);
-                }),
-            ),
+            row()
+                .pt(l.top + 76.)
+                .pl(if l.narrow() { l.edge } else { l.edge - 10. })
+                .pr(l.edge)
+                .child(
+                    button(
+                        row()
+                            .h(36.)
+                            .px(if l.narrow() { 12. } else { 10. })
+                            .radius(18.)
+                            .fill(if l.narrow() {
+                                BLACK.alpha(0.6)
+                            } else {
+                                Color::TRANSPARENT
+                            })
+                            .hover_fill(WHITE.alpha(0.1))
+                            .center_y()
+                            .gap(8.)
+                            .child(icon(&icons::ARROW_LEFT, 16.).color(WHITE))
+                            .child(caption("All titles")),
+                        "All titles",
+                    )
+                    .on_press(|s: &mut AppState| {
+                        back(s);
+                    }),
+                ),
         );
         copy = copy.child(caption(&facts(show, true)).color(muted()));
         if !l.narrow() {
@@ -443,7 +448,7 @@ fn about(s: &AppState, show: &Show) -> El {
         if long {
             let label = if expanded { "Less" } else { "More" };
             about = about.child(
-                button(caption(label), label)
+                text_button(label)
                     .self_start()
                     .on_press(move |s: &mut AppState| s.library.expanded = !expanded),
             );
@@ -573,13 +578,16 @@ fn tab(label: &str, active: bool) -> El {
     button(
         col()
             .gap(6.)
+            .px(8.)
             .pt(8.)
+            .pb(4.)
+            .radius(8.)
             .child(content)
-            .child(
-                el().h(2.)
-                    .w_full()
-                    .fill(if active { pink() } else { Color::TRANSPARENT }),
-            ),
+            .child(el().h(2.).w_full().radius(1.).fill(if active {
+                pink()
+            } else {
+                Color::TRANSPARENT
+            })),
         label,
     )
     .key(label)
@@ -589,38 +597,57 @@ fn tab(label: &str, active: bool) -> El {
 fn filter_button(lib: &Library, filter: Filter, label: &str) -> El {
     let active = filter == lib.filter;
     let hovered = lib.hovered_filter == Some(filter);
-    let text = heading(label, 17.)
-        .color(if active || hovered { WHITE } else { muted() })
-        .origin(0., 0.5)
-        .scale(if active || hovered { 20. / 17. } else { 1. })
-        .scale_motion(rune::Curve::ease_in_out(0.15));
-    button(row().h(40.).center_y().radius(4.).child(text), label)
-        .key(label)
-        .self_start()
-        .on_hover_change(move |s: &mut AppState, over, _| {
-            if over {
-                s.library.hovered_filter = Some(filter);
-            } else if s.library.hovered_filter == Some(filter) {
-                s.library.hovered_filter = None;
-            }
-        })
-        .on_press(move |s: &mut AppState| {
-            s.library.filter = filter;
-            s.library.page = 0;
-        })
+    let text = heading(label, if active { 20. } else { 17. }).color(if active || hovered {
+        WHITE
+    } else {
+        muted()
+    });
+    button(
+        row()
+            .h(40.)
+            .px(10.)
+            .center_y()
+            .radius(8.)
+            .hover_fill(WHITE.alpha(0.06))
+            .child(text),
+        label,
+    )
+    .key(label)
+    .self_start()
+    .on_hover_change(move |s: &mut AppState, over, _| {
+        if over {
+            s.library.hovered_filter = Some(filter);
+        } else if s.library.hovered_filter == Some(filter) {
+            s.library.hovered_filter = None;
+        }
+    })
+    .on_press(move |s: &mut AppState| {
+        s.library.filter = filter;
+        s.library.page = 0;
+    })
 }
 
 fn wall(s: &AppState, l: &Layout) -> El {
     let lib = &s.library;
     let wide = l.width >= 1024. && !lib.search;
-    let mut wall = if wide { row().gap(40.) } else { col().gap(20.) };
-    wall = wall.px(l.edge).w_full();
+    let mut wall = if wide {
+        row().gap(40.).pl(l.edge - 10.).pr(l.edge)
+    } else {
+        col().gap(14.)
+    }
+    .w_full();
     let mut title = "Results";
     if !lib.search {
         let mut filters = if wide {
-            col().w(168.).gap(2.).self_start().sticky_top(l.top + 92.)
+            col().w(178.).gap(6.).self_start().sticky_top(l.top + 92.)
         } else {
-            row().w_full().scroll_x().gap(24.)
+            row()
+                .w_full()
+                .scroll_x()
+                .scroll_margin(8.)
+                .gap(8.)
+                .px(l.edge - 10.)
+                .py(6.)
         };
         for (filter, label) in FILTERS {
             if filter == lib.filter {
@@ -638,7 +665,7 @@ fn wall(s: &AppState, l: &Layout) -> El {
     };
     header = header.child(heading(title, 25.));
     if lib.search || lib.filter != Filter::Watching {
-        let mut sorts = row().gap(if width < 400. { 12. } else { 20. }).flex_wrap();
+        let mut sorts = row().gap(if width < 400. { 4. } else { 8. }).flex_wrap();
         for (sort, label) in SORTS {
             sorts = sorts.child(
                 tab(label, lib.sort == sort).on_press(move |s: &mut AppState| {
@@ -708,12 +735,12 @@ fn wall(s: &AppState, l: &Layout) -> El {
     }
     if shows.len() > limit {
         grid = grid.child(
-            button(caption("Show more"), "Show more")
+            text_button("Show more")
                 .self_center()
                 .on_press(|s: &mut AppState| s.library.page += 1),
         );
     }
-    wall.child(grid)
+    wall.child(if wide { grid } else { grid.w_full().px(l.edge) })
 }
 
 fn checkmark() -> El {
@@ -725,7 +752,7 @@ fn checkmark() -> El {
         .child(icon(&icons::CHECK, 16.).color(WHITE))
 }
 
-fn season_rail(s: &AppState, show: &Show, selected: usize, wide: bool) -> El {
+fn season_rail(s: &AppState, show: &Show, selected: usize, wide: bool, edge: f32) -> El {
     let width = if wide { 230. } else { 156. };
     let cover = if wide { 44. } else { 36. };
     let mut rail = if wide {
@@ -735,12 +762,14 @@ fn season_rail(s: &AppState, show: &Show, selected: usize, wide: bool) -> El {
             .key("season-rail")
             .w_full()
             .scroll_x()
+            .scroll_margin(8.)
+            .px(edge)
             .on_mount(move |_: &mut AppState, tx| {
                 tx.scroll_into_view_in("season-rail", format!("season-{selected}"))
             })
     }
-    .gap(8.)
-    .py(4.);
+    .gap(10.)
+    .py(6.);
     for (i, season) in show.seasons.iter().enumerate() {
         let episodes = &show.episodes[season.range.clone()];
         let watched = episodes.iter().filter(|e| !unfinished(s, e)).count();
@@ -1063,15 +1092,17 @@ fn episodes(s: &AppState, l: &Layout, mut menus: Menus<'_>) -> El {
     let show = menus.show;
     let selected = menus.selected;
     let season = &show.seasons[selected];
-    let mut section = col().w_full().px(l.edge).pt(16.).gap(20.);
-    if l.narrow() {
-        section = section.child(about(s, show));
-    }
     let wide = l.width >= 1024.;
-    let mut body = if wide { row().gap(32.) } else { col().gap(16.) }.w_full();
+    let mut section = col().w_full().pt(16.).gap(20.);
+    if wide {
+        section = section.px(l.edge);
+    } else if l.narrow() {
+        section = section.child(about(s, show).px(l.edge));
+    }
+    let mut body = if wide { row().gap(32.) } else { col().gap(10.) }.w_full();
     let mut list = col().gap(14.);
     let title = if show.seasons.len() > 1 {
-        body = body.child(season_rail(s, show, selected, wide));
+        body = body.child(season_rail(s, show, selected, wide, l.edge));
         &season.title
     } else if show.media.movie() {
         "Movie"
@@ -1081,7 +1112,7 @@ fn episodes(s: &AppState, l: &Layout, mut menus: Menus<'_>) -> El {
     list = if wide {
         list.grow(1.).shrink().min_w(0.)
     } else {
-        list.w_full()
+        list.w_full().px(l.edge)
     };
     list = list.child(
         row()
@@ -1119,13 +1150,11 @@ fn episodes(s: &AppState, l: &Layout, mut menus: Menus<'_>) -> El {
                 .gap(10.)
                 .flex_wrap()
                 .child(caption("Could not update watched status.").color(crate::rgb(0xfbbf24)))
-                .child(
-                    button(caption("Retry"), "Retry").on_press(|s: &mut AppState| {
-                        if let Some(batch) = s.library.watched.retry.take() {
-                            send_next(s, batch);
-                        }
-                    }),
-                ),
+                .child(text_button("Retry").on_press(|s: &mut AppState| {
+                    if let Some(batch) = s.library.watched.retry.take() {
+                        send_next(s, batch);
+                    }
+                })),
         );
     }
     let width = (l.inner() * 0.32).clamp(100., 176.);

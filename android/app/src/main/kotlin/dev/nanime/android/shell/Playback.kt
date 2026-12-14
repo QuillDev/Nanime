@@ -40,7 +40,6 @@ internal class Playback(
     // The sample deliberately receives no client, even when already signed in.
     private val server: Session?,
     private val video: SurfaceView,
-    private val frost: Frost,
     open: JSONObject,
     private val resize: (Float) -> Unit,
     private val event: (String) -> Unit,
@@ -216,8 +215,6 @@ internal class Playback(
 
     override fun onEvents(current: Player, events: Player.Events) {
         if (current !== player || current.playerError != null) return
-        if (player?.videoFormat?.drmInitData != null) frost.clear()
-        else frost.frame(current.isPlaying, events.contains(Player.EVENT_RENDERED_FIRST_FRAME))
         playing = current.playWhenReady
         if (current.playbackState == Player.STATE_ENDED) {
             position = offset + current.currentPosition
@@ -283,7 +280,6 @@ internal class Playback(
     private fun emit(status: JSONObject) = event(status.put("id", id).toString())
 
     private fun detach() {
-        frost.clear()
         main.removeCallbacks(tick)
         main.removeCallbacks(reload)
         manifest?.cancel()

@@ -55,6 +55,7 @@ pub(crate) struct Player {
     tracks: tracks::Tracks,
     playing: bool,
     follow_play: bool,
+    #[cfg(not(target_os = "android"))]
     frosted: bool,
     buffering: bool,
     ended: bool,
@@ -332,6 +333,7 @@ fn load_episode(s: &mut AppState, rel: &str) {
         .player
         .as_ref()
         .map_or((1., 1., false), |p| (p.rate, p.volume, p.muted));
+    #[cfg(not(target_os = "android"))]
     if s.player.as_ref().is_some_and(|p| p.frosted) {
         send(json!({"op":"frost","fraction":0}));
     }
@@ -400,6 +402,7 @@ pub(crate) fn poll(s: &mut AppState, _now: f64, tx: &mut Tx) -> bool {
     let Some(p) = &mut s.player else {
         return false;
     };
+    #[cfg(not(target_os = "android"))]
     if p.frosted && p.panel.is_none() && !s.party.open {
         p.frosted = false;
         send(json!({"op":"frost","fraction":0}));

@@ -228,21 +228,34 @@ pub(crate) fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
             )
             .child(divider());
     }
-    let header = row().h(68.).w_full().center_y().gap(12.).child(
-        pressable(
-            row()
-                .gap(10.)
-                .center_y()
-                .child(icon(&icons::ARROW_LEFT, 20.).color(Color::WHITE))
-                .child(crate::brand()),
-            "Back to library",
-        )
-        .on_press(|s: &mut AppState| {
-            if !s.auth.pending {
-                s.profile = false;
+    let header = row()
+        .h(68.)
+        .w_full()
+        .center_y()
+        .gap(12.)
+        .on_focus_within_change(|_: &mut AppState, within, tx| {
+            if within && tx.focus_visible() {
+                tx.scroll_to("profile", 0., 0.);
             }
-        }),
-    );
+        })
+        .child(
+            pressable(
+                row()
+                    .h(40.)
+                    .px(8.)
+                    .radius(8.)
+                    .gap(10.)
+                    .center_y()
+                    .child(icon(&icons::ARROW_LEFT, 20.).color(Color::WHITE))
+                    .child(crate::brand()),
+                "Back to library",
+            )
+            .on_press(|s: &mut AppState| {
+                if !s.auth.pending {
+                    s.profile = false;
+                }
+            }),
+        );
     col()
         .key("profile")
         .w_full()
@@ -250,6 +263,7 @@ pub(crate) fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
         .fill(Color::BLACK)
         .directional_focus()
         .scroll(ScrollSpec::default())
+        .scroll_margin(20.)
         .child(media::banner(
             s,
             &recent,

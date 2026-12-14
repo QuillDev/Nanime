@@ -135,8 +135,10 @@ fn season_tabs(p: &Player) -> El {
         .key("episode-seasons")
         .w_full()
         .scroll_x()
-        .gap(16.)
-        .px(6.);
+        .scroll_margin(8.)
+        .gap(8.)
+        .px(6.)
+        .py(4.);
     for (i, season) in p.seasons.iter().enumerate() {
         let color = if i == p.picked_season {
             rgb(0xec4899)
@@ -144,11 +146,14 @@ fn season_tabs(p: &Player) -> El {
             Color::TRANSPARENT
         };
         let tab = button(&format!("panel-season-{i}"), &season.title)
+            .h(36.)
+            .px(10.)
+            .radius(8.)
             .child(
                 col()
                     .gap(6.)
                     .child(label(&season.title, 14.).max_w(190.).truncate())
-                    .child(row().w_full().h(2.).fill(color)),
+                    .child(row().w_full().h(2.).radius(1.).fill(color)),
             )
             .on_press(move |s: &mut AppState, tx: &mut rune::Tx| {
                 if let Some(p) = &mut s.player {
@@ -247,6 +252,7 @@ pub(super) fn view(s: &AppState, p: &Player, panel: Panel, width: f32, safe: [f3
             .scroll(ScrollSpec {
                 stick_bottom: false,
             })
+            .scroll_margin(8.)
             .child(content.padding(4.)),
     )
 }
@@ -263,13 +269,19 @@ pub(super) fn sheet_width(width: f32) -> f32 {
 
 pub(crate) fn sheet(title: &str, width: f32, safe: [f32; 4], dismiss: fn(&mut AppState)) -> El {
     let w = sheet_width(width);
-    col()
+    let panel = col()
         .key("player-panel")
         .absolute(width - w, 0.)
         .w(w)
         .h_full()
+        .fill(Color::BLACK.alpha(if cfg!(target_os = "android") {
+            0.92
+        } else {
+            0.5
+        }));
+    #[cfg(not(target_os = "android"))]
+    let panel = panel
         .backdrop_blur(24.)
-        .fill(Color::BLACK.alpha(0.5))
         // Video sits below the Rune surface. Give that layer the same glass bounds.
         .on_layout(|s: &mut AppState, [x, _, w, _]| {
             if let Some(p) = &mut s.player
@@ -279,7 +291,8 @@ pub(crate) fn sheet(title: &str, width: f32, safe: [f32; 4], dismiss: fn(&mut Ap
                 p.frosted = true;
                 crate::send(serde_json::json!({"op":"frost","fraction":(w/(x+w)).clamp(0.,1.)}));
             }
-        })
+        });
+    panel
         .hit()
         .pt(safe[0] + 12.)
         .pb(safe[2] + 12.)

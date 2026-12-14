@@ -82,7 +82,7 @@ qBittorrent. AniList and TVmaze supply metadata.
 `android/` hosts the shared Rust/Rune UI (`clients/src/`) over a native Media3
 ExoPlayer surface for both Android phones and Android TV in one APK
 (`dev.nanime.android`). Keep platform code in `android/` limited to native glue:
-video playback and frost overlay, persistent server/session storage, startup
+video playback, persistent server/session storage, startup
 sign, TV remote key mapping, `nanime://link` deep links, and self-updates.
 
 On Android TV the native session adds `NanimeTV/<version>` alongside
