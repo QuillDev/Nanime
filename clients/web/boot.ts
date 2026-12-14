@@ -53,10 +53,16 @@ async function retireLegacyWorker(): Promise<void> {
 
 globalThis.addEventListener("wheel", wheel, { capture: true, passive: false });
 
+function visibility(): void {
+  mediaEvent(JSON.stringify({ hidden: document.hidden }));
+}
+
 const fail = startup();
 try {
   await init();
   bindMedia(mediaHost(mediaEvent));
+  document.addEventListener("visibilitychange", visibility);
+  visibility();
   await retireLegacyWorker();
 } catch {
   fail();

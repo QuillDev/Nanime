@@ -2,9 +2,13 @@ mod art;
 mod browse;
 mod catalog;
 mod preview;
+mod refresh;
 
 pub(crate) use catalog::{SeasonGroup, playlist};
 pub(crate) use preview::{scene, season_two, watching_scene};
+pub(crate) use refresh::poll;
+#[cfg(any(target_os = "android", target_arch = "wasm32"))]
+pub(crate) use refresh::visibility;
 
 use crate::{AppState, Entry, Progress, request};
 use catalog::{Metadata, Show};
@@ -20,6 +24,7 @@ use std::sync::atomic::{AtomicU32, Ordering};
 pub(crate) struct Library {
     generation: u32,
     watched: browse::Watched,
+    refresh: refresh::Refresh,
     pending: Option<Loading>,
     error: Option<&'static str>,
     shows: Vec<Show>,

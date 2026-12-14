@@ -366,7 +366,13 @@ class MainActivity : RuneActivity() {
 
     override fun onResume() {
         super.onResume()
+        event(JSONObject().put("hidden", false).toString())
         checkForUpdate()
+    }
+
+    override fun onPause() {
+        event(JSONObject().put("hidden", true).toString())
+        super.onPause()
     }
 
     override fun onStop() {

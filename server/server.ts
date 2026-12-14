@@ -37,6 +37,7 @@ import { adminLibraryRoutes } from "./adminLibraryRoutes.ts";
 import { mediaAdminResponse } from "./mediaAdmin.ts";
 import {
   isLibraryMediaPath,
+  libraryCatalogResponse,
   libraryStatusResponse,
   libraryActivityResponse,
   listMedia,
@@ -261,6 +262,9 @@ interface RouteContext {
   readonly user: AuthUser;
 }
 async function libraryRoute(context: RouteContext): Promise<Response | null> {
+  if (context.pathname === "/api/library/catalog" && context.req.method === "GET") {
+    return libraryCatalogResponse(OFFLINE_MEDIA_OPTIONS, context.url.searchParams.get("since"), context.user.id);
+  }
   if (context.pathname === "/api/art" && context.req.method === "GET") {
     return artResponse(context.url);
   }
