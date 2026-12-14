@@ -38,5 +38,8 @@
     "oxlint-plugin-anti-slop": "github:dmmulroy/anti-slop#6d53855",
     "typescript": "^7.0.2",
     "vite": "^8.3.8"
+  },
+  "overrides": {
+    "css-what": "^8.1.0"
   }
 }
