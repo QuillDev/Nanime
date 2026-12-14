@@ -78,6 +78,7 @@ impl Media {
 
 #[derive(Clone)]
 pub(crate) struct SeasonGroup {
+    pub(super) key: String,
     pub provider: String,
     pub site_url: Option<String>,
     pub anilist_id: Option<i64>,
@@ -89,6 +90,7 @@ pub(crate) struct SeasonGroup {
 }
 
 pub(super) struct Show {
+    pub key: String,
     pub seasons: Vec<SeasonGroup>,
     pub media: Media,
     pub episodes: Vec<Episode>,
@@ -378,10 +380,10 @@ fn season_episodes(season: Season<'_>, primary: &Media) -> Vec<Episode> {
 
 pub(super) fn index(entries: &[Entry], metadata: &Metadata) -> Vec<Show> {
     let mut shows = Vec::new();
-    for seasons in group(entries, metadata).into_values() {
-        let mut seasons: Vec<_> = seasons.into_values().collect();
-        seasons.sort_by_key(|s| s.order.unwrap_or(i64::MAX));
-        let first = &seasons[0];
+    for (key, seasons) in group(entries, metadata) {
+        let mut seasons: Vec<_> = seasons.into_iter().collect();
+        seasons.sort_by_key(|(_, s)| s.order.unwrap_or(i64::MAX));
+        let first = &seasons[0].1;
         let main = metadata.get(&format!("show:{}", first.show));
         let own = first
             .media
@@ -396,14 +398,14 @@ pub(super) fn index(entries: &[Entry], metadata: &Metadata) -> Vec<Show> {
             primary.title.native.as_deref().unwrap_or_default()
         );
         let mut added = 0;
-        for file in seasons.iter().flat_map(|s| &s.entries) {
+        for file in seasons.iter().flat_map(|(_, s)| &s.entries) {
             search.push('\n');
             search.push_str(&file.rel);
             added = added.max(file.added_at.unwrap_or_default());
         }
         let mut episodes = Vec::new();
         let mut groups = Vec::new();
-        for season in seasons {
+        for (key, season) in seasons {
             let title = season_title(&season, primary);
             let cover = season
                 .media
@@ -414,6 +416,7 @@ pub(super) fn index(entries: &[Entry], metadata: &Metadata) -> Vec<Show> {
             let media = season.media.unwrap_or(primary);
             episodes.extend(season_episodes(season, primary));
             groups.push(SeasonGroup {
+                key,
                 provider: media.provider.clone(),
                 site_url: media.site_url.clone(),
                 anilist_id: media.anilist_id,
@@ -425,6 +428,7 @@ pub(super) fn index(entries: &[Entry], metadata: &Metadata) -> Vec<Show> {
             });
         }
         shows.push(Show {
+            key,
             seasons: groups,
             media: Media {
                 id: primary.id,

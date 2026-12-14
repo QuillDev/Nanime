@@ -155,7 +155,7 @@ async function mediaFor(
  * and hand edits show up without any re-keying. Folders that share a key
  * resolve to the first one's match.
  */
-async function metadata(): Promise<MetadataStore> {
+export async function metadata(): Promise<MetadataStore> {
   const placed = await placedMatches(await librarySlots());
   const cachedByRef = cachedMetadataBatch(placed.map(({ slot, match }) => matchRef(slot.role, match)));
   const resolved = await Promise.all(

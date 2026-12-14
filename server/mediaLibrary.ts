@@ -3,6 +3,8 @@ import type { z } from "zod";
 import { dirname, extname, join, relative, sep } from "node:path";
 import type { LibraryStatus, MediaEntry } from "../shared/types.ts";
 import { database, db, execute, type MediaLibraryRow, MediaLibraryRowSchema, MediaLibraryStateRowSchema, queryOne, queryRows, sql } from "./database.ts";
+import { metadata } from "./anilist.ts";
+import { playbackProgressForUser } from "./playbackAudit.ts";
 import { entryId, hasInternalSegment, pathSegments, resolveExisting } from "./libraryPaths.ts";
 
 export { libraryActivityResponse } from "./libraryActivity.ts";
@@ -30,24 +32,35 @@ const WALK_CONCURRENCY = 32;
 function libraryState(): z.infer<typeof LibraryStateRowSchema> | null {
   return queryOne(db.selectFrom("media_library_state").select(["last_scanned_at", "entry_count"]).where("id", "=", 1), LibraryStateRowSchema);
 }
-const replaceLibrary = database.transaction((entries: readonly MediaEntry[], scannedAt: number) => {
+function replaceEntries(entries: readonly MediaEntry[]): void {
   execute(db.deleteFrom("media_library"));
   for (const entry of entries) {
     execute(db.insertInto("media_library").values({
       rel: entry.rel, name: entry.name, folder: entry.folder, size: entry.size, direct: entry.direct ? 1 : 0, added_at: entry.addedAt ?? 0,
     }));
   }
-  const state = { last_scanned_at: scannedAt, entry_count: entries.length };
+}
+let lastFileRevision: string | undefined = undefined;
+const saveScan = database.transaction((entries: readonly MediaEntry[], revision: string) => {
+  if (revision !== lastFileRevision) {
+    replaceEntries(entries);
+  }
+  const state = { last_scanned_at: Date.now(), entry_count: entries.length };
   execute(db.insertInto("media_library_state").values({ id: 1, ...state })
     .onConflict((conflict) => conflict.column("id").doUpdateSet(state)));
 });
-let scanPromise: Promise<readonly MediaEntry[]> | undefined = undefined;
+interface Scan {
+  readonly entries: readonly MediaEntry[];
+  readonly revision: string;
+}
+let scanPromise: Promise<Scan> | undefined = undefined;
 let mutationGeneration = 0;
 let mutationsInFlight = 0;
 let mutationsSettled = Promise.withResolvers<undefined>();
 
 /** Marks scans that started before a library file operation as stale. */
 export function noteLibraryMutation(): void {
+  lastFileRevision = undefined;
   mutationGeneration += 1;
 }
 
@@ -57,7 +70,7 @@ export function noteLibraryMutation(): void {
  * wait and rescan, so the cached library never stores a half-moved state.
  */
 export function beginLibraryMutation(): () => void {
-  mutationGeneration += 1;
+  noteLibraryMutation();
   mutationsInFlight += 1;
   return () => {
     mutationGeneration += 1;
@@ -207,23 +220,43 @@ async function settledScan(options: LibraryOptions): Promise<readonly MediaEntry
   return generation === mutationGeneration && mutationsInFlight === 0 ? entries : null;
 }
 
-async function runScan(options: LibraryOptions): Promise<readonly MediaEntry[]> {
+async function runScan(options: LibraryOptions): Promise<Scan> {
   try {
     let entries = await settledScan(options);
     // A file operation ran mid-walk; rescan rather than store a mix of both.
     while (entries === null) {
       entries = await settledScan(options);
     }
-    replaceLibrary(entries, Date.now());
-    return entries;
+    const revision = Bun.CryptoHasher.hash("sha256", JSON.stringify(entries), "hex");
+    saveScan(entries, revision);
+    lastFileRevision = revision;
+    return { entries, revision };
   } finally {
     scanPromise = undefined;
   }
 }
 
-export function refreshMediaLibrary(options: LibraryOptions): Promise<readonly MediaEntry[]> {
+function scan(options: LibraryOptions): Promise<Scan> {
   scanPromise ??= runScan(options);
   return scanPromise;
+}
+
+export async function refreshMediaLibrary(options: LibraryOptions): Promise<readonly MediaEntry[]> {
+  const { entries } = await scan(options);
+  return entries;
+}
+
+export async function libraryCatalogResponse(options: LibraryOptions, since: string | null, userId: number): Promise<Response> {
+  const { entries, revision: files } = await scan(options);
+  const matches = await metadata();
+  if (files !== lastFileRevision) {
+    // A move overlapped metadata resolution. Don't serve the old paths with new matches.
+    return new Response(null, { status: 503 });
+  }
+  const revision = Bun.CryptoHasher.hash("sha256", JSON.stringify([files, matches]), "hex");
+  return Response.json(since === revision ? { revision } : {
+    revision, entries, metadata: matches, userId, progress: playbackProgressForUser(userId),
+  });
 }
 
 export async function refreshInBackground(options: LibraryOptions): Promise<void> {

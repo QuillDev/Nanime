@@ -48,6 +48,10 @@ fn event(json: &str) {
     }
     let json = json.to_owned();
     if let Ok(value) = serde_json::from_str::<serde_json::Value>(&json) {
+        if let Some(hidden) = value["hidden"].as_bool() {
+            update(move |s| library::visibility(s, hidden));
+            return;
+        }
         #[cfg(target_os = "android")]
         if let Some(init) = value.get("androidInit") {
             let origin = init["origin"].as_str().map(str::to_owned);
@@ -314,6 +318,7 @@ pub fn start() {
         ],
         on_key: Some(key),
         poll: Some(|s, now, tx| {
+            library::poll(s, now, tx);
             admin::poll(s, now, tx);
             player::progress::poll(s, tx);
             let changed = party::poll(s, tx);

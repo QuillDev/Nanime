@@ -1,7 +1,7 @@
 import { afterEach, expect, test } from "bun:test";
-import { mkdir, readFile, writeFile } from "node:fs/promises";
+import { mkdir, readFile, rename, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
-import { fixtureMapping, getJson, startLibraryTestServer, statusOf, type LibraryTestServer } from "./libraryFilesTestServer.ts";
+import { fixtureMapping, getJson, startLibraryTestServer, statusOf, viewerCookie, type LibraryTestServer } from "./libraryFilesTestServer.ts";
 import { withFakeUpstream } from "./testFetch.ts";
 import { fetchTvmaze } from "./tvmaze.ts";
 
@@ -26,6 +26,44 @@ async function fileText(target: LibraryTestServer, path: string): Promise<string
 }
 
 type Metadata = Readonly<Record<string, { readonly id: number; readonly title: { readonly english: string | null } }>>;
+
+test("viewers see renames, new episodes and mapping changes on the next catalog check", async () => {
+  server = await startLibraryTestServer((media) => writeTree(media, { "Fixture/Old.mkv": "one" }));
+  const target = server;
+  const cookie = await viewerCookie(target);
+  const path = "/api/library/catalog";
+  const check = (since = "") => getJson<{
+    readonly revision: string;
+    readonly entries?: readonly { readonly rel: string }[];
+    readonly metadata?: Metadata;
+    readonly progress?: readonly { readonly rel: string }[];
+  }>(target, `${path}?since=${since}`, cookie);
+  expect(await statusOf(target.request(path, { cookie: null }))).toBe(401);
+  const first = await check();
+  expect(first.entries?.map((entry) => entry.rel)).toEqual(["Fixture/Old.mkv"]);
+  expect(await check(first.revision)).toEqual({ revision: first.revision });
+
+  await rename(join(target.media, "Fixture/Old.mkv"), join(target.media, "Fixture/New.mkv"));
+  const renamed = await check(first.revision);
+  expect(renamed.entries?.map((entry) => entry.rel)).toEqual(["Fixture/New.mkv"]);
+  await writeTree(target.media, {
+    "Fixture/Next.mkv": "two",
+    "New Show/Pilot.mp4": "pilot",
+    "New Show/nanime.json": JSON.stringify({ version: 1, show: { provider: "anilist", id: 42, title: "New Show" } }),
+  });
+  const added = await check(renamed.revision);
+  expect(added.entries?.map((entry) => entry.rel)).toEqual(["Fixture/New.mkv", "Fixture/Next.mkv", "New Show/Pilot.mp4"]);
+  expect(added.metadata?.["show:New Show"]?.id).toBe(42);
+  const watched = "/api/progress/watched";
+  expect(await statusOf(target.request(watched, { method: "POST", json: { rel: "Fixture/New.mkv", watched: true } }))).toBe(200);
+  expect(await statusOf(target.request(watched, { method: "POST", cookie, json: { rel: "Fixture/Next.mkv", watched: true } }))).toBe(200);
+  await writeTree(target.media, {
+    "New Show/nanime.json": JSON.stringify({ version: 1, show: { provider: "anilist", id: 43, title: "Corrected" } }),
+  });
+  const corrected = await check(added.revision);
+  expect(corrected.metadata?.["show:New Show"]?.title.english).toBe("Corrected");
+  expect(corrected.progress?.map((item) => item.rel)).toEqual(["Fixture/Next.mkv"]);
+});
 
 test("stored mappings move into the folders' nanime.json once, and the files decide from then on", async () => {
   const keptFile = `${JSON.stringify({ version: 1, show: { provider: "anilist", id: 99, title: "Kept by file" } }, null, 2)}\n`;

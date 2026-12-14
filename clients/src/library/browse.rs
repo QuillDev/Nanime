@@ -153,7 +153,7 @@ fn open_show(s: &mut AppState, index: usize) {
     s.library.picked_season = None;
 }
 
-fn current_season(s: &AppState, show: &Show) -> usize {
+pub(super) fn current_season(s: &AppState, show: &Show) -> usize {
     if let Some(index) = s.library.picked_season {
         return index;
     }
@@ -565,7 +565,7 @@ fn filtered(s: &AppState) -> Vec<usize> {
 
 pub(super) fn focus_results(s: &mut AppState, tx: &mut rune::Tx) {
     if let Some(i) = filtered(s).first() {
-        tx.focus(format!("show-{i}"), true);
+        tx.focus(format!("show-{}", s.library.shows[*i].key), true);
     } else {
         tx.focus("Close search", true);
     }
@@ -726,7 +726,7 @@ fn wall(s: &AppState, l: &Layout) -> El {
                 );
             line = line.child(
                 button(content, title)
-                    .key(format!("show-{i}"))
+                    .key(format!("show-{}", show.key))
                     .hover_fill(WHITE.alpha(0.06))
                     .on_press(move |s: &mut AppState| open_show(s, i)),
             );
@@ -755,6 +755,7 @@ fn checkmark() -> El {
 fn season_rail(s: &AppState, show: &Show, selected: usize, wide: bool, edge: f32) -> El {
     let width = if wide { 230. } else { 156. };
     let cover = if wide { 44. } else { 36. };
+    let selected_key = format!("season-{}", show.seasons[selected].key);
     let mut rail = if wide {
         col().w(width)
     } else {
@@ -765,7 +766,7 @@ fn season_rail(s: &AppState, show: &Show, selected: usize, wide: bool, edge: f32
             .scroll_margin(8.)
             .px(edge)
             .on_mount(move |_: &mut AppState, tx| {
-                tx.scroll_into_view_in("season-rail", format!("season-{selected}"))
+                tx.scroll_into_view_in("season-rail", selected_key.clone())
             })
     }
     .gap(10.)
@@ -810,7 +811,7 @@ fn season_rail(s: &AppState, show: &Show, selected: usize, wide: bool, edge: f32
         }
         rail = rail.child(
             button(item, &season.title)
-                .key(format!("season-{i}"))
+                .key(format!("season-{}", season.key))
                 .hover_fill(WHITE.alpha(0.1))
                 .on_press(move |s: &mut AppState, tx: &mut rune::Tx| {
                     tx.instant();

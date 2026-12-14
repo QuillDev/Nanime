@@ -37,6 +37,7 @@ pub struct AppState {
     pub origin: String,
     pub auth: auth::Auth,
     pub route: crate::route::Route,
+    pub hidden: bool,
     pub library: library::Library,
     pub entries: Vec<Entry>,
     pub progress: HashMap<String, Progress>,
