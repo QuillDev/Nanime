@@ -1,10 +1,11 @@
-package dev.nanime.rune.preview
+package dev.nanime.android.shell
 
 import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.Paint
 import android.graphics.Rect
+import androidx.core.graphics.createBitmap
 import android.os.Handler
 import android.os.Looper
 import android.view.PixelCopy
@@ -82,7 +83,7 @@ internal class Frost(private val video: SurfaceView) : View(video.context) {
         // On older Android versions even the request can block on the decoder.
         ForkJoinPool.commonPool().execute {
             if (token != generation) return@execute
-            val image = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+            val image = createBitmap(w, h)
             try {
                 PixelCopy.request(surface, image, { result ->
                     if (token == generation) copied(image, result, token)

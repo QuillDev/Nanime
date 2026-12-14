@@ -8,17 +8,14 @@ thread_local! {
 }
 
 #[unsafe(no_mangle)]
-extern "system" fn Java_dev_nanime_rune_preview_PreviewActivity_bind(
-    env: JNIEnv,
-    activity: JObject,
-) {
+extern "system" fn Java_dev_nanime_android_shell_MainActivity_bind(env: JNIEnv, activity: JObject) {
     if let (Ok(vm), Ok(host)) = (env.get_java_vm(), env.new_global_ref(activity)) {
         HOST.set(Some((vm, host)));
     }
 }
 
 #[unsafe(no_mangle)]
-extern "system" fn Java_dev_nanime_rune_preview_PreviewActivity_unbind(
+extern "system" fn Java_dev_nanime_android_shell_MainActivity_unbind(
     env: JNIEnv,
     activity: JObject,
 ) {
@@ -49,7 +46,7 @@ pub(crate) fn send(json: &str) {
 }
 
 #[unsafe(no_mangle)]
-extern "system" fn Java_dev_nanime_rune_preview_PreviewActivity_event(
+extern "system" fn Java_dev_nanime_android_shell_MainActivity_event(
     mut env: JNIEnv,
     _: JObject,
     json: JString,
@@ -60,7 +57,7 @@ extern "system" fn Java_dev_nanime_rune_preview_PreviewActivity_event(
 }
 
 #[unsafe(no_mangle)]
-extern "system" fn Java_dev_nanime_rune_preview_PreviewActivity_response(
+extern "system" fn Java_dev_nanime_android_shell_MainActivity_response(
     env: JNIEnv,
     _: JObject,
     id: i32,

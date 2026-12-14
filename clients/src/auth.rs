@@ -101,12 +101,59 @@ pub(crate) fn restore(s: &mut AppState) {
         }
     });
 }
+#[cfg(target_os = "android")]
+pub(crate) fn init(
+    s: &mut AppState,
+    origin: Option<String>,
+    has_session: bool,
+    device_code: Option<String>,
+) {
+    if let Some(origin) = origin {
+        s.auth.origin = TextEdit::new(&origin);
+    }
+    if let Some(code) = device_code {
+        s.route.device = Some(code);
+    }
+    if !has_session || s.demo || s.user.is_some() || s.auth.pending {
+        return;
+    }
+    s.auth.pending = true;
+    request("GET", "/api/auth/me", None, |s, status, bytes| {
+        s.auth.pending = false;
+        if status == 200 {
+            if let Ok(user) = serde_json::from_slice::<User>(&bytes) {
+                enter(s, user);
+            } else if serde_json::from_slice::<serde_json::Value>(&bytes)
+                .is_ok_and(|value| value.is_null())
+            {
+                crate::send(json!({"op": "clearSession"}));
+            }
+        } else if status == 401 || status == 403 {
+            crate::send(json!({"op": "clearSession"}));
+        } else {
+            s.auth.error = "Could not reach your server. Check your connection.".into();
+        }
+    });
+}
+#[cfg(target_os = "android")]
+pub(crate) fn device_link(s: &mut AppState, code: String) {
+    if s.user.is_some() && !s.demo {
+        crate::player::close(s);
+        crate::profile::Profile::open_tv(s, &code);
+    } else {
+        s.route.device = Some(code);
+    }
+}
 fn enter(s: &mut AppState, user: User) {
     s.origin = s.auth.origin.text.clone();
     s.auth = Auth::default();
     s.user = Some(user);
     library::load(s);
     crate::party::enter(s);
+    #[cfg(target_os = "android")]
+    if let Some(code) = s.route.device.clone() {
+        crate::profile::Profile::open_tv(s, &code);
+    }
 }
 pub(crate) fn sign_out(s: &mut AppState) {
     if s.auth.pending {
@@ -130,11 +177,24 @@ pub(crate) fn sign_out(s: &mut AppState) {
     });
 }
 fn logged_out(s: &mut AppState) {
+    #[cfg(target_os = "android")]
+    let previous_origin = if s.origin.is_empty() {
+        s.auth.origin.text.clone()
+    } else {
+        s.origin.clone()
+    };
     platform::clear();
     *s = AppState {
         next_id: s.next_id,
         ..Default::default()
     };
+    #[cfg(target_os = "android")]
+    {
+        if !previous_origin.is_empty() {
+            s.auth.origin = TextEdit::new(&previous_origin);
+        }
+        crate::send(json!({"op": "clearSession"}));
+    }
     #[cfg(target_arch = "wasm32")]
     {
         crate::route::login(s);
@@ -150,14 +210,17 @@ fn begin(s: &mut AppState) -> bool {
     a.error.clear();
     #[cfg(target_os = "android")]
     {
-        let Ok(url) = url::Url::parse(a.origin.text.trim()) else {
-            a.error = "Enter the full server address, including https://".into();
+        let raw = a.origin.text.trim().trim_end_matches('/');
+        let with_scheme = if raw.is_empty() || raw.contains("://") {
+            raw.to_owned()
+        } else {
+            format!("https://{raw}")
+        };
+        let Ok(url) = url::Url::parse(&with_scheme) else {
+            a.error = "Enter a server address like https://anime.example.com".into();
             return false;
         };
-        let local = cfg!(debug_assertions)
-            && url.scheme() == "http"
-            && matches!(url.host_str(), Some("localhost" | "127.0.0.1" | "10.0.2.2"));
-        if (url.scheme() != "https" && !local)
+        if !matches!(url.scheme(), "http" | "https")
             || url.host_str().is_none()
             || url.path() != "/"
             || url.query().is_some()
@@ -165,7 +228,7 @@ fn begin(s: &mut AppState) -> bool {
             || url.password().is_some()
             || !url.username().is_empty()
         {
-            a.error = "Use the HTTPS server address without a path.".into();
+            a.error = "Enter a server address without a path.".into();
             return false;
         }
         let origin = url.origin().ascii_serialization();
@@ -523,7 +586,7 @@ fn credentials(s: &AppState, mut form: El, k: &Kit) -> El {
     if setup {
         return form.child(action("Back to sign in", false, toggle_setup, k));
     }
-    if a.anilist {
+    if a.anilist && !cfg!(target_os = "android") {
         form = form.child(
             Button::new("Sign in with AniList")
                 .control_size(ControlSize::ExtraLarge)
@@ -547,7 +610,7 @@ fn credentials(s: &AppState, mut form: El, k: &Kit) -> El {
             toggle_setup,
             k,
         ));
-    if cfg!(any(debug_assertions, target_os = "android")) || s.route.sample {
+    if cfg!(debug_assertions) || s.route.sample {
         form = form.child(action("Try the sample library", false, crate::sample, k));
     }
     form

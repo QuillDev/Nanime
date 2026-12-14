@@ -77,24 +77,23 @@ qBittorrent. AniList and TVmaze supply metadata.
   avoid private data beyond the selected media path already shown to the user,
   and stay out of the normal viewing experience when disabled.
 
-## Android shell
+## Android app
 
-`android/` is a native WebView host for this web client, not a second UI. Build
-features and screens in the web client. Keep the shell limited to platform glue:
-server selection, navigation policy, fullscreen video, file pickers, insets and
-self-updates.
+`android/` hosts the shared Rust/Rune UI (`clients/src/`) over a native Media3
+ExoPlayer surface for both Android phones and Android TV in one APK
+(`dev.nanime.android`). Keep platform code in `android/` limited to native glue:
+video playback and frost overlay, persistent server/session storage, startup
+sign, TV remote key mapping, `nanime://link` deep links, and self-updates.
 
-On Android TV the shell adds `NanimeTV/<version>` to the user agent and the web
-client turns on remote support (`src/lib/tvRemote.ts`, `data-tv` on `<html>`).
-Focus movement is Chromium's spatial navigation, which WebView enables on devices
-without a touchscreen, so anything clickable must be a real button or link. Mark
-a page's main action with `data-tv-primary`; it takes focus on the first arrow
-press. Back calls `globalThis.nanimeTv.back()` before navigating. TV sign-in is
-a device flow (`server/deviceLogins.ts`, `src/components/DeviceSignIn.tsx`): the
-TV polls a secret device code while a signed-in phone approves the short user
-code at `/link?code=…`; agent keys can't approve. Check remote
-navigation in the preview with a TV user agent and `--enable-spatial-navigation`
-at 960x540 (a 1080p TV's CSS viewport).
+On Android TV the native session adds `NanimeTV/<version>` alongside
+`NanimeAndroid/<version>` to the user agent, and `MainActivity` maps
+`KEYCODE_DPAD_CENTER` to `KEYCODE_ENTER` while `RuneActivity` forwards Back to
+Rune as `Key::Escape`. TV sign-in uses the device flow
+(`server/deviceLogins.ts`, `clients/src/auth.rs`, `clients/src/profile/tv.rs`):
+the TV polls a secret device code while a signed-in phone approves the short
+user code at `/link?code=…` or via `nanime://link?code=…`; agent keys can't
+approve. Build native Android libraries and APKs with `android/build.sh` (both
+`arm64-v8a` and `armeabi-v7a` for release APKs).
 
 ## Client and design
 

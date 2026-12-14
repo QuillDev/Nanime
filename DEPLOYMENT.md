@@ -39,10 +39,13 @@ configurations fail closed instead of attempting ordinary overwriting renames.
 
 ### Android app updates
 
-Web deploys update the Android app's UI immediately. Only the native shell needs
-an APK. To ship one, publish a release tagged `android-v<version>` from `main`
-(`gh release create android-v0.2.0 --target main --generate-notes`); CI builds,
-signs and attaches `nanime.apk` and `android-release.json` to it. CI signs release APKs with the key in the `NANIME_ANDROID_KEYSTORE_BASE64`
+The Android phone and Android TV app ships the shared Rune UI natively over
+Media3 ExoPlayer (both `arm64-v8a` and `armeabi-v7a`), so Android UI and native
+changes go out through a signed APK release. To ship one, publish a release
+tagged `android-v<version>` from `main`
+(`gh release create android-v0.4.0 --target main --generate-notes`); CI builds
+the native Rust libraries and signed APK, and attaches `nanime.apk` and
+`android-release.json` to it. CI signs release APKs with the key in the `NANIME_ANDROID_KEYSTORE_BASE64`
 and `NANIME_ANDROID_KEYSTORE_PASSWORD` repository secrets. Its private backup is
 `~/.config/nanime/android-release.jks`, with its password in
 `android-release.password` beside it (do not print it). Never replace the key, because installed

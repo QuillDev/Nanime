@@ -9,6 +9,24 @@ val releaseVersionCode = providers.environmentVariable("NANIME_ANDROID_VERSION_C
 // The release tag (android-v1.2.3) names the version; local builds are 0.0.0.
 val releaseVersionName = providers.environmentVariable("NANIME_ANDROID_VERSION_NAME").orElse("0.0.0").get()
 val keystorePath = providers.environmentVariable("NANIME_ANDROID_KEYSTORE").orNull
+val requestedAbi = providers.gradleProperty("abi").orNull
+
+// Resolve Rune's locked Android Kotlin host from Cargo metadata when -PruneSources is not passed.
+val runeSources = providers.gradleProperty("runeSources").orElse(
+    providers.exec {
+        workingDir = rootProject.projectDir.resolve("../clients")
+        commandLine("cargo", "metadata", "--locked", "--format-version", "1")
+    }.standardOutput.asText.map { metadata ->
+        val root = groovy.json.JsonSlurper().parseText(metadata) as Map<*, *>
+        val packages = root["packages"] as List<*>
+        val manifest = packages
+            .filterIsInstance<Map<*, *>>()
+            .firstOrNull { it["name"] == "rune" }
+            ?.get("manifest_path") as? String
+            ?: error("Could not locate the locked rune crate in clients/Cargo.lock. Pass -PruneSources=<path>.")
+        file(manifest).parentFile.resolve("android/src/main/java").absolutePath
+    },
+).get()
 
 android {
     namespace = "dev.nanime.android"
@@ -20,6 +38,13 @@ android {
         targetSdk = 37
         versionCode = releaseVersionCode
         versionName = releaseVersionName
+        if (!requestedAbi.isNullOrBlank()) {
+            ndk { abiFilters += requestedAbi }
+        }
+    }
+
+    buildFeatures {
+        buildConfig = true
     }
 
     signingConfigs {
@@ -45,6 +70,20 @@ android {
         }
     }
 
+    sourceSets {
+        named("main") {
+            kotlin.directories.add(runeSources)
+            assets.directories.add("../../clients/assets/startup")
+        }
+        named("debug") {
+            jniLibs.directories.add("build/native/debug")
+            assets.directories.add("build/sample")
+        }
+        named("release") {
+            jniLibs.directories.add("build/native/release")
+        }
+    }
+
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_17
         targetCompatibility = JavaVersion.VERSION_17
@@ -57,9 +96,10 @@ kotlin {
 
 dependencies {
     implementation(libs.androidx.core.ktx)
-    implementation(libs.androidx.activity)
-    implementation(libs.androidx.webkit)
-    implementation(libs.androidx.browser)
+    implementation(libs.androidx.media3.exoplayer)
+    implementation(libs.androidx.media3.exoplayer.hls)
+    implementation(libs.androidx.media3.datasource.okhttp)
+    implementation(libs.okhttp)
     implementation(libs.kotlinx.coroutines.android)
     implementation(libs.kotlinx.serialization.json)
 

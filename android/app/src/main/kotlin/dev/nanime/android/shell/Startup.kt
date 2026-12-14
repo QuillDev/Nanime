@@ -1,9 +1,10 @@
-package dev.nanime.rune.preview
+package dev.nanime.android.shell
 
 import android.app.Activity
 import android.app.Dialog
 import android.graphics.BitmapFactory
 import android.graphics.Canvas
+import android.graphics.Color
 import android.graphics.Paint
 import android.graphics.Rect
 import android.media.AudioAttributes
@@ -15,7 +16,7 @@ import android.view.WindowManager
 import kotlin.math.roundToInt
 
 // A separate window keeps the sign above Rune's on-top SurfaceView, including on TV.
-class Startup(activity: Activity, private val finished: () -> Unit) :
+internal class Startup(activity: Activity, private val finished: () -> Unit) :
     Dialog(activity, android.R.style.Theme_Translucent_NoTitleBar_Fullscreen) {
     var ready = false
     private val atlas = activity.assets.open("sign.webp").use { BitmapFactory.decodeStream(it) }
@@ -58,8 +59,8 @@ class Startup(activity: Activity, private val finished: () -> Unit) :
 
     init {
         setCancelable(false)
-        sign.setBackgroundColor(android.graphics.Color.BLACK)
-        sign.contentDescription = "Loading nanime"
+        sign.setBackgroundColor(Color.BLACK)
+        sign.contentDescription = "Loading Nanime"
         setContentView(sign)
         window?.setLayout(WindowManager.LayoutParams.MATCH_PARENT, WindowManager.LayoutParams.MATCH_PARENT)
     }
@@ -90,8 +91,10 @@ class Startup(activity: Activity, private val finished: () -> Unit) :
         val bytes = wav.size - 44
         val track = AudioTrack.Builder()
             .setAudioAttributes(AudioAttributes.Builder().setUsage(AudioAttributes.USAGE_MEDIA).build())
-            .setAudioFormat(AudioFormat.Builder().setSampleRate(24000)
-                .setChannelMask(AudioFormat.CHANNEL_OUT_STEREO).setEncoding(AudioFormat.ENCODING_PCM_16BIT).build())
+            .setAudioFormat(
+                AudioFormat.Builder().setSampleRate(24000)
+                    .setChannelMask(AudioFormat.CHANNEL_OUT_STEREO).setEncoding(AudioFormat.ENCODING_PCM_16BIT).build(),
+            )
             .setTransferMode(AudioTrack.MODE_STATIC).setBufferSizeInBytes(bytes).build()
         if (track.write(wav, 44, bytes) != bytes || track.setLoopPoints(48000, 96000, -1) != AudioTrack.SUCCESS) {
             track.release()

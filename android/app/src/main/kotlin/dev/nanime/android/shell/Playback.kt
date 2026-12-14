@@ -1,4 +1,4 @@
-package dev.nanime.rune.preview
+package dev.nanime.android.shell
 
 import android.media.MediaCodecList
 import android.net.Uri
@@ -162,8 +162,10 @@ internal class Playback(
     private fun attach(path: String) {
         val uri = if (server == null) path else server.base.resolve(path).toString()
         val item = MediaItem.Builder().setUri(uri)
-            .setLiveConfiguration(MediaItem.LiveConfiguration.Builder()
-                .setMinPlaybackSpeed(1f).setMaxPlaybackSpeed(1f).build()).build()
+            .setLiveConfiguration(
+                MediaItem.LiveConfiguration.Builder()
+                    .setMinPlaybackSpeed(1f).setMaxPlaybackSpeed(1f).build(),
+            ).build()
         val source = if (server == null) {
             ProgressiveMediaSource.Factory { AssetDataSource(video.context) }.createMediaSource(item)
         } else {
@@ -246,11 +248,16 @@ internal class Playback(
             playing = false
             active = false
             report()
-            emit(JSONObject().put("error", when (status) {
-                401, 403 -> "Sign in again to play this video."
-                429 -> "All streams are busy. Try again shortly."
-                else -> "Could not play this video."
-            }))
+            emit(
+                JSONObject().put(
+                    "error",
+                    when (status) {
+                        401, 403 -> "Sign in again to play this video."
+                        429 -> "All streams are busy. Try again shortly."
+                        else -> "Could not play this video."
+                    },
+                ),
+            )
         }
     }
 

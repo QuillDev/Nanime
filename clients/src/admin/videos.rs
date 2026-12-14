@@ -374,7 +374,7 @@ pub(super) fn bulk(a: &Admin, k: &Kit, compact: bool) -> Option<El> {
             .control_size(ControlSize::Large)
             .disabled(busy)
     };
-    let first = row()
+    let mut first = row()
         .center_y()
         .gap(3.)
         .child(btn("Scan").on_press(scan).build(k))
@@ -385,8 +385,9 @@ pub(super) fn bulk(a: &Admin, k: &Kit, compact: bool) -> Option<El> {
                     tx.request_poll();
                 })
                 .build(k),
-        )
-        .child(
+        );
+    if !cfg!(target_os = "android") {
+        first = first.child(
             btn("Add subtitles")
                 .disabled(count != 1 || busy)
                 .on_press(|s: &mut AppState, tx: &mut rune::Tx| {
@@ -398,6 +399,7 @@ pub(super) fn bulk(a: &Admin, k: &Kit, compact: bool) -> Option<El> {
                 })
                 .build(k),
         );
+    }
     let last = row()
         .center_y()
         .gap(3.)
@@ -629,7 +631,7 @@ fn pick(s: &mut AppState) {
     }
 }
 
-#[cfg(any(target_arch = "wasm32", target_os = "android"))]
+#[cfg(target_arch = "wasm32")]
 pub(crate) fn handle_upload_event(s: &mut AppState, event: &Value) {
     if event["kind"] != "subtitle" || !files::allowed(s) {
         return;

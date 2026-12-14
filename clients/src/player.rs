@@ -283,7 +283,7 @@ fn stop_progress(s: &mut AppState) {
     }
 }
 
-fn close(s: &mut AppState) {
+pub(crate) fn close(s: &mut AppState) {
     stop_progress(s);
     if let Some(p) = s.player.take()
         && !p.demo

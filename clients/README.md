@@ -24,8 +24,10 @@ from `clients/` and visit `/?sample`.
 
 ## Android phone and TV
 
-Follow [the Android instructions](android/README.md) to build and install the
-native Rune Android APK.
+From `android/`, run `./build.sh` (with `ANDROID_HOME`, the Android NDK, JDK 21,
+and Rust targets `aarch64-linux-android` / `armv7-linux-androideabi` installed)
+to build the native Rune Android APK (`./build.sh --release` builds both
+`arm64-v8a` and `armeabi-v7a` without the debug sample clip).
 
 ## Layout previews
 

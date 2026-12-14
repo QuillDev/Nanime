@@ -7,30 +7,18 @@ import java.net.URI
 value class ServerOrigin private constructor(val value: String) {
     val url: String get() = "$value/"
 
-    /** Pages that belong inside the app: the server itself and AniList's OAuth hop back to it. */
-    fun opensInApp(link: String): Boolean {
-        val uri = runCatching { URI(link) }.getOrNull() ?: return false
-        if (originOf(uri) == value) {
-            return true
-        }
-        return uri.scheme == "https" && uri.host == "anilist.co" && uri.rawPath.orEmpty().startsWith("/api/v2/oauth/")
-    }
-
-    /**
-     * The approval page for a TV sign-in code the web page handed to the app
-     * (`nanime://link?code=…`, see src/components/LoginScreen.tsx); null for anything else.
-     */
-    fun deviceLinkPage(link: String): String? {
-        val uri = runCatching { URI(link) }.getOrNull() ?: return null
-        if (uri.scheme != "nanime" || uri.host != "link") {
-            return null
-        }
-        val code = uri.rawQuery.orEmpty().split('&').firstOrNull { it.startsWith("code=") }?.removePrefix("code=")
-        return code?.takeIf { DEVICE_CODE.matches(it) }?.let { "$value/link?code=$it" }
-    }
-
     companion object {
         private val DEVICE_CODE = Regex("[A-Za-z0-9-]{4,20}")
+
+        /** Extracts a validated TV sign-in code from `nanime://link?code=…`; null for anything else. */
+        fun deviceLinkCode(link: String): String? {
+            val uri = runCatching { URI(link) }.getOrNull() ?: return null
+            if (uri.scheme != "nanime" || uri.host != "link") {
+                return null
+            }
+            val code = uri.rawQuery.orEmpty().split('&').firstOrNull { it.startsWith("code=") }?.removePrefix("code=")
+            return code?.takeIf { DEVICE_CODE.matches(it) }
+        }
 
         /** Accepts `anime.example.com`, `https://anime.example.com/` or `http://10.0.0.5:8096`; null otherwise. */
         fun parse(input: String): ServerOrigin? {
