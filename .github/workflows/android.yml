@@ -1,10 +1,10 @@
 name: Android
 
-# PRs only test and lint the shell. APKs are built when a GitHub release tagged
-# android-v<version> is published (see DEPLOYMENT.md).
+# PRs check Rust Android cross-compilation and run Android unit tests and lint.
+# Signed APKs are built when a GitHub release tagged android-v<version> is published (see DEPLOYMENT.md).
 on:
   pull_request:
-    paths: [android/**, .github/workflows/android.yml]
+    paths: [android/**, clients/**, .github/workflows/android.yml]
   release:
     types: [published]
 
@@ -26,6 +26,22 @@ jobs:
     steps:
       - name: Check out source
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Install Rust Android targets
+        working-directory: clients
+        run: rustup target add aarch64-linux-android armv7-linux-androideabi
+      - name: Cache Cargo
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            clients/target
+          key: ${{ runner.os }}-android-rune-${{ hashFiles('clients/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-android-rune-
+      - name: Check Rust Android targets
+        run: ./build.sh --check-only
       - name: Install JDK
         uses: actions/setup-java@b843ebf9b913146b38da2eaa7aeddf76074ae1ad # v6.1.0
         with:
@@ -60,6 +76,23 @@ jobs:
             exit 1
           fi
           echo "NANIME_ANDROID_VERSION_NAME=$version" >> "$GITHUB_ENV"
+      - name: Install Rust Android targets
+        working-directory: clients
+        run: rustup target add aarch64-linux-android armv7-linux-androideabi
+      - name: Cache Cargo
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            clients/target
+          key: ${{ runner.os }}-android-rune-release-${{ hashFiles('clients/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-android-rune-release-
+            ${{ runner.os }}-android-rune-
+      - name: Build native Rune Android libraries
+        run: ./build.sh --release --native-only
       - name: Install JDK
         uses: actions/setup-java@b843ebf9b913146b38da2eaa7aeddf76074ae1ad # v6.1.0
         with:

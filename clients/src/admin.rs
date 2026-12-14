@@ -9,7 +9,7 @@ mod system;
 pub(crate) mod videos;
 
 use crate::{AppState, profile::timestamp, request};
-#[cfg(any(target_arch = "wasm32", target_os = "android"))]
+#[cfg(target_arch = "wasm32")]
 pub(crate) use activity::{UploadEvent, handle_upload_event};
 use nako_rune_ui::{icons, theme::rgb};
 pub(crate) use preview::{

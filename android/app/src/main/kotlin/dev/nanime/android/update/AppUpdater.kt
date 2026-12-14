@@ -9,7 +9,7 @@ import android.content.pm.PackageInstaller
 import android.os.Build
 import android.provider.Settings
 import android.util.Log
-import android.webkit.CookieManager
+import android.widget.Toast
 import androidx.core.net.toUri
 import dev.nanime.android.shell.ServerOrigin
 import kotlinx.coroutines.Dispatchers
@@ -17,27 +17,24 @@ import kotlinx.coroutines.withContext
 import java.io.File
 
 /**
- * Updates the shell from the signed-in Nanime server, reusing the WebView's
- * session cookie. Android 12+ installs without a prompt once this app is its
- * own installer of record; otherwise the system confirmation appears.
+ * Updates the app from the signed-in Nanime server, reusing the active session
+ * cookie. Android 12+ installs without a prompt once this app is its own
+ * installer of record; otherwise the system confirmation appears.
  */
 class AppUpdater(private val context: Context) {
     private val packageInfo get() = context.packageManager.getPackageInfo(context.packageName, 0)
     private var lastCheck = 0L
     private var askedForPermission = false
 
-    val installedVersionName: String get() = packageInfo.versionName.orEmpty()
-
     // Debug builds use a separate application id and never update themselves.
     private val enabled get() = context.packageName == RELEASE_PACKAGE
 
-    suspend fun checkAndInstall(origin: ServerOrigin, activity: Activity) {
+    suspend fun checkAndInstall(origin: ServerOrigin, cookie: String?, activity: Activity) {
         val now = System.currentTimeMillis()
-        if (!enabled || now - lastCheck < CHECK_INTERVAL_MS) {
+        if (!enabled || cookie.isNullOrBlank() || now - lastCheck < CHECK_INTERVAL_MS) {
             return
         }
         lastCheck = now
-        val cookie = CookieManager.getInstance().getCookie(origin.url)
         val release = withContext(Dispatchers.IO) { runCatching { fetchRelease(origin.value, cookie) }.getOrNull() }
         if (release == null || !isUpgrade(packageInfo.longVersionCode, release)) {
             return
@@ -66,9 +63,13 @@ class AppUpdater(private val context: Context) {
             .setMessage("Allow Nanime to install its own updates.")
             .setPositiveButton("Allow") { _, _ ->
                 lastCheck = 0
-                activity.startActivity(
-                    Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES, "package:${context.packageName}".toUri()),
-                )
+                runCatching {
+                    activity.startActivity(
+                        Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES, "package:${context.packageName}".toUri()),
+                    )
+                }.onFailure {
+                    Toast.makeText(activity, "Enable install unknown apps in system settings.", Toast.LENGTH_LONG).show()
+                }
             }
             .setNegativeButton("Not now", null)
             .show()

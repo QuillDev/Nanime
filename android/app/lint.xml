@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<lint>
+    <!-- Ignore upstream Rune host sources pulled from Cargo's checkout; lint all Nanime code strictly. -->
+    <issue id="all">
+        <ignore regexp="[/\\]crates[/\\]rune[/\\]android[/\\]src[/\\]main[/\\]java[/\\]dev[/\\]rune[/\\]" />
+    </issue>
+</lint>

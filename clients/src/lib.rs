@@ -57,17 +57,37 @@ fn event(json: &str) {
         return;
     }
     let json = json.to_owned();
-    if let Ok(value) = serde_json::from_str::<serde_json::Value>(&json)
-        && value["uploadEvent"]["kind"] == "subtitle"
-    {
-        update(move |s| admin::videos::handle_upload_event(s, &value["uploadEvent"]));
-    } else if let Ok(reply) = serde_json::from_str::<party_ui::CopyResult>(&json) {
+    if let Ok(value) = serde_json::from_str::<serde_json::Value>(&json) {
+        #[cfg(target_os = "android")]
+        if let Some(init) = value.get("androidInit") {
+            let origin = init["origin"].as_str().map(str::to_owned);
+            let has_session = init["hasSession"].as_bool().unwrap_or(false);
+            let device_code = init["deviceCode"].as_str().map(str::to_owned);
+            update(move |s| auth::init(s, origin, has_session, device_code));
+            return;
+        }
+        #[cfg(target_os = "android")]
+        if let Some(code) = value["deviceLink"].as_str() {
+            let code = code.to_owned();
+            update(move |s| auth::device_link(s, code));
+            return;
+        }
+        #[cfg(target_arch = "wasm32")]
+        if value["uploadEvent"]["kind"] == "subtitle" {
+            update(move |s| admin::videos::handle_upload_event(s, &value["uploadEvent"]));
+            return;
+        }
+    }
+    if let Ok(reply) = serde_json::from_str::<party_ui::CopyResult>(&json) {
         update(move |s| party_ui::copied(s, reply));
-    } else if let Ok(event) = serde_json::from_str::<admin::UploadEvent>(&json) {
-        update(move |s| admin::handle_upload_event(s, event));
     } else if let Ok(reply) = serde_json::from_str::<admin::accounts::CopyResult>(&json) {
         update(move |s| admin::accounts::copied(s, reply));
     } else {
+        #[cfg(target_arch = "wasm32")]
+        if let Ok(event) = serde_json::from_str::<admin::UploadEvent>(&json) {
+            update(move |s| admin::handle_upload_event(s, event));
+            return;
+        }
         update(move |s| player::event(s, &json));
     }
 }
@@ -286,7 +306,7 @@ pub fn start() {
             let changed = route::poll(s) || changed;
             changed || redraw
         }),
-        ..AppSpec::new("nanime preview", (1280., 800.), AppState::default, view)
+        ..AppSpec::new("Nanime", (1280., 800.), AppState::default, view)
     };
     let app = nako_rune_ui::input_app(spec).media_keys().window_options(
         rune::WindowOptions::default()

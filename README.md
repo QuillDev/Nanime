@@ -90,19 +90,20 @@ files as well.
 
 ## Android app
 
-`android/` is a thin native shell around this web client: a WebView that loads
-your server, so the app always shows the UI the server is running. The first
-launch asks for the server address; sign-in is the normal web sign-in.
-Server-side links stay in the app, and other links open in a browser tab.
+`android/` builds the shared Rust/Rune UI (`clients/src/`) natively over Media3
+ExoPlayer for both Android phones and Android TV in a single APK (`arm64-v8a`
+and `armeabi-v7a`). Enter your server address on the sign-in screen once; the
+app remembers your server and session across restarts.
 
 APKs are only built for releases. Publish a GitHub release tagged
-`android-v<version>` (e.g. `gh release create android-v0.2.0 --generate-notes`)
-and CI attaches the signed `nanime.apk` to it. PRs that touch `android/` run
-its tests and lint only. When the server publishes that APK (see
+`android-v<version>` (e.g. `gh release create android-v0.4.0 --generate-notes`)
+and CI builds the native Rune libraries and attaches the signed `nanime.apk` to
+it. PRs that touch `android/` or `clients/` verify Rust cross-compilation, unit
+tests, and lint. When the server publishes that APK (see
 [DEPLOYMENT.md](DEPLOYMENT.md)), installed apps download and install it
 themselves after the user allows Nanime to install updates once. Build locally
-with `cd android && ./gradlew testDebugUnitTest assembleDebug` (JDK 21 and the
-Android SDK required).
+with `cd android && ./build.sh` (JDK 21, the Android SDK/NDK, and the Rust
+Android targets required).
 
 The same APK runs on Android TV, where it shows up in the launcher row and is
 driven by the remote: arrows move between items, OK opens them, and Back closes

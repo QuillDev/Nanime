@@ -150,14 +150,14 @@ pub(crate) fn poll(s: &mut AppState, now: f64, tx: &mut rune::Tx) {
     }
 }
 
-#[cfg(any(target_arch = "wasm32", target_os = "android"))]
+#[cfg(target_arch = "wasm32")]
 #[derive(Deserialize)]
 pub(crate) struct UploadEvent {
     #[serde(rename = "uploadEvent")]
     event: MediaEvent,
 }
 
-#[cfg(any(target_arch = "wasm32", target_os = "android"))]
+#[cfg(target_arch = "wasm32")]
 #[derive(Deserialize)]
 #[serde(tag = "kind")]
 enum MediaEvent {
@@ -170,7 +170,7 @@ enum MediaEvent {
     },
 }
 
-#[cfg(any(target_arch = "wasm32", target_os = "android"))]
+#[cfg(target_arch = "wasm32")]
 pub(crate) fn handle_upload_event(s: &mut AppState, UploadEvent { event }: UploadEvent) {
     if !enabled(s) {
         return;
@@ -238,6 +238,7 @@ fn add(s: &mut AppState) {
     post(s, "/api/downloads", body, Some(magnet));
 }
 
+#[cfg(not(target_os = "android"))]
 fn upload(s: &mut AppState) {
     if !enabled(s) {
         return;
@@ -267,14 +268,19 @@ fn add_bar(s: &AppState, k: &Kit, width: f32, layer: &mut Vec<El>) -> El {
     let destination = m
         .destination
         .view(s, k, layer, |s| &mut s.management.media.destination);
-    let files = Button::new("Upload files")
-        .icon(&icons::PAPERCLIP)
-        .variant(ButtonVariant::Outline)
-        .press_on_return(true)
-        .control_size(ControlSize::Large)
-        .disabled(m.fraction.is_some())
-        .on_press(upload)
-        .build(k);
+    #[cfg(not(target_os = "android"))]
+    let files = Some(
+        Button::new("Upload files")
+            .icon(&icons::PAPERCLIP)
+            .variant(ButtonVariant::Outline)
+            .press_on_return(true)
+            .control_size(ControlSize::Large)
+            .disabled(m.fraction.is_some())
+            .on_press(upload)
+            .build(k),
+    );
+    #[cfg(target_os = "android")]
+    let files: Option<El> = None;
     let mut bar = col().w_full().gap(10.);
     let entry = row()
         .w_full()
@@ -283,21 +289,22 @@ fn add_bar(s: &AppState, k: &Kit, width: f32, layer: &mut Vec<El>) -> El {
         .child(el().grow(1.).shrink().min_w(0.).child(input))
         .child(add_button);
     if width < 440. && !m.destination.folder.is_empty() {
-        bar = bar
-            .child(entry)
-            .child(destination.self_start())
-            .child(files.self_start());
+        bar = bar.child(entry).child(destination.self_start());
+        if let Some(files) = files {
+            bar = bar.child(files.self_start());
+        }
     } else if width < 680. {
-        bar = bar.child(entry).child(
-            row()
-                .w_full()
-                .center_y()
-                .gap(10.)
-                .child(destination)
-                .child(files),
-        );
+        let mut actions = row().w_full().center_y().gap(10.).child(destination);
+        if let Some(files) = files {
+            actions = actions.child(files);
+        }
+        bar = bar.child(entry).child(actions);
     } else {
-        bar = bar.child(entry.child(destination).child(files));
+        let mut line = entry.child(destination);
+        if let Some(files) = files {
+            line = line.child(files);
+        }
+        bar = bar.child(line);
     }
     if let Some(status) = &m.upload {
         bar = bar.child(feedback(status));
