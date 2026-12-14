@@ -1,10 +1,9 @@
 # Nanime agent guide
 
-Nanime is a self-hosted, local-first anime library and streaming PWA for desktop
-and mobile browsers. Bun/Elysia serves a React/Vite client, local media, and
-SQLite state. The browser client and installed PWA support resumable offline
-episode downloads through IndexedDB and a service worker. Optional integrations
-include AniList and qBittorrent. AniList and TVmaze supply metadata.
+Nanime is a self-hosted, local-first anime library and streaming app for desktop,
+mobile browsers, and Android. Bun/Elysia serves a Rune (Rust/WebAssembly) web
+client, local media, and SQLite state. Optional integrations include AniList and
+qBittorrent. AniList and TVmaze supply metadata.
 
 ## Project invariants
 
@@ -18,17 +17,18 @@ include AniList and qBittorrent. AniList and TVmaze supply metadata.
   do not introduce another package manager or test framework.
 - `ffmpeg` and `ffprobe` remain external executables discovered on `PATH`.
   Production code must not depend on a machine-specific executable location.
-- Treat `dist/` as generated output and never edit or commit it. Edit PWA assets
-  and service-worker sources in `public/`; `bun run build` produces `dist/`.
+- Treat `dist/` as generated output and never edit or commit it. Edit static PWA
+  assets and the migrating service worker in `public/`; `bun run build` compiles
+  the Rune WebAssembly client and Vite bundle into `dist/`.
 - Keep the server loopback-bound by default. Public deployments require a TLS
   reverse proxy, an exact `NANIME_PUBLIC_ORIGIN`, secure cookies, and explicitly
   trusted proxy handling.
 
 ## Architecture and state
 
-- Fetch server data through TanStack Query hooks in `src/hooks/`, not React
-  effects. Keep query keys, invalidation, and offline fallbacks coherent, and
-  preserve Eden's end-to-end route types.
+- The web and native clients share Rust/Rune UI in `clients/src/`, with browser
+  media/HLS/upload glue in `clients/web/`. Keep shared server/client contracts in
+  `shared/`.
 - SQLite is the canonical server-side state. Put schema creation and compatible
   migrations in `server/database.ts`; existing installations must survive a
   normal process restart and upgrade without losing user state.
@@ -54,14 +54,9 @@ include AniList and qBittorrent. AniList and TVmaze supply metadata.
   completed episodes to the next unwatched episode. Fully watched shows belong
   in the separate Watched section. Finishing a mapped series should retain the
   AniList score prompt for connected accounts that do not already have a score.
-- Offline media lives in browser IndexedDB and is served through `public/sw.js`,
-  `public/swCore.js`, and `public/swStorage.js`. Preserve resumable chunk
-  downloads, exact byte-range responses, missing-chunk repair, per-user offline
-  identity, queued playback synchronization, and playback without a network.
-  Do not make completed downloads visible until their full chunk inventory is
-  present. Keep the shared eight-request pool global so simultaneous episode
-  downloads divide available request slots instead of multiplying concurrency
-  per episode.
+- `public/sw.js` is a migrating service worker that clears legacy `nanime-app-*`
+  app-shell caches and unregisters itself without touching IndexedDB user data.
+  Server-side offline media endpoints remain intact.
 - Keep admin-only library operations—uploads, mappings, torrents, transcodes,
   track pruning, deletion, offline artifact preparation, and user provisioning—
   behind the existing authorization boundary.
@@ -103,24 +98,14 @@ at 960x540 (a 1080p TV's CSS viewport).
 
 ## Client and design
 
-- Use Tailwind CSS v4 and the existing shadcn/ui patterns. Surfaces are solid
-  black with the `#ec4899` accent; amber (`warning`) marks video that needs a
-  transcode. Panels and menus stay opaque; scrims are only for legibility over
-  artwork (hero banners, episode thumbnails). Headings use Bricolage Grotesque
-  (`font-display`), everything else Geist.
-- Review UI states with the design preview, not a live server: `bun run dev`
-  serves `/preview/?state=loading|needs|partial|transcoding|ready` (show page) and
-  `?state=home-watching|home-fresh` (library home), the real pages
-  rendered from fictional fixtures in `src/preview/` with API calls stubbed.
-  Add a state there when a new UI state needs review; it is not part of the
-  production build. `server/capturePreviewSnapshot.ts` swaps the fictional
-  fixtures for a real show's stored metadata and frames in the gitignored
-  `src/preview/snapshot/`; never commit that directory.
-- Preserve route-level lazy loading and avoid pulling admin, profile, player, or
-  HLS-only code into the initial library bundle without a concrete reason.
-- Prefer accessible native semantics, keyboard operation, visible focus, and
-  existing three-dot action-menu patterns. Avoid adding one-off context-menu
-  behavior for actions that fit those menus.
+- Surfaces are solid black with the `#ec4899` accent; amber (`#fbbf24`) marks
+  warnings. Use shared `QuillDev/nako-rune-ui` controls (`Modal`, `dropdown`,
+  `TextInput`, `slide_to_confirm`). Headings use Bricolage Grotesque, everything
+  else Geist.
+- Review UI states with headless Rune renders, not a live server: from `clients/`,
+  run `cargo run --locked -- --scene <name> --size 1280x800 --snap /tmp/<name>.png`
+  (and `--size 390x844` for phones). All fixture data and art under
+  `clients/assets/preview/` must remain strictly fictional.
 
 ## Client capabilities
 
@@ -153,9 +138,10 @@ hover and pointer capability.
 - Cyclomatic complexity is an error above 15 across the codebase. Extract
   cohesive helpers instead of suppressing the rule or translating branches into
   harder-to-read expressions.
-- Oxlint, React Doctor, and the anti-slop plugin are required gates. Fix root
-  causes; do not weaken rules, add blanket suppressions, or generate abstraction
-  layers that obscure straightforward domain behavior.
+- Oxlint and the anti-slop plugin are required gates for server, shared, and web
+  bridge TypeScript; `cargo fmt --check` and `cargo check --locked` gate Rust.
+  Fix root causes; do not weaken rules, add blanket suppressions, or generate
+  abstraction layers that obscure straightforward domain behavior.
 - Keep browser-only code out of server modules and Node/Bun-only code out of the
   client. Shared contracts and pure playback rules belong in `shared/` when both
   sides genuinely consume them.
@@ -177,8 +163,8 @@ service, pinned runtime, verification steps, backups, restart, health checks, an
 rollback. The current systemd runtime override is temporary and disappears on
 reboot; verify the running executable rather than assuming the shell's Bun is used.
 
-Run `bun run check` before every commit. It must have no TypeScript or Oxlint
-findings and React Doctor must score 100/100. Run relevant targeted `bun test`
+Run `bun run check` and `cd clients && cargo fmt --check` before every commit.
+TypeScript and Oxlint must have no findings. Run relevant targeted `bun test`
 suites for behavior changes and `bun run build` before release. Tests must be
 deterministic, use isolated temporary state, and never depend on an operator's
 library, database, network services, or credentials.
@@ -186,7 +172,7 @@ library, database, network services, or credentials.
 Common commands: `bun install`, `bun run dev`, `bun run start`, `bun run check`,
 `bun test`, and `bun run build`.
 
-No frontend tests: nothing under `src/`, `public/` or `preview/` gets a test,
+No frontend tests: nothing under `clients/` or `public/` gets a test,
 and no browser or UI-driven suites. Cover behavior with `bun test` in
 `server/` and `shared/`, through real routes and real state where possible.
 Test-only helpers live in `server/test*.ts` (`testProcess.ts`, `testFetch.ts`,

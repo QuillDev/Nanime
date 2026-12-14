@@ -190,3 +190,31 @@ test("identified queued edits reach A while explicit replacement writes reach B 
   expect(current.status).toBe(200);
   expect(await current.json()).toMatchObject({ rel: "old.mkv", position: 42 });
 });
+
+test("replaying a playback event with the same playbackEventId deduplicates audit and state writes per user", async () => {
+  const target = await start();
+  const viewer = await viewerCookie(target);
+  const eventId = crypto.randomUUID();
+  const body = {
+    rel: "old.mkv",
+    position: 120,
+    duration: 240,
+    completed: true,
+    event: "completed",
+    sessionSeconds: 118,
+    playbackEventId: eventId,
+  };
+  const first = await target.request("/api/progress", { method: "PUT", json: body });
+  expect(first.status).toBe(200);
+  const firstSaved = await first.json();
+  const historyAfterFirst = await getJson<readonly { readonly id: number }[]>(target, "/api/progress/history");
+  const retry = await target.request("/api/progress", { method: "PUT", json: body });
+  expect(retry.status).toBe(200);
+  expect(await retry.json()).toEqual(firstSaved);
+  const historyAfterRetry = await getJson<readonly { readonly id: number }[]>(target, "/api/progress/history");
+  expect(historyAfterRetry).toEqual(historyAfterFirst);
+  const otherUser = await target.request("/api/progress", { method: "PUT", json: body, cookie: viewer });
+  expect(otherUser.status).toBe(200);
+  const otherHistory = await getJson<readonly { readonly id: number }[]>(target, "/api/progress/history", viewer);
+  expect(otherHistory.length).toBe(1);
+});

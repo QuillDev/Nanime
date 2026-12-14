@@ -108,6 +108,7 @@ const playbackUpdateSchema = schema.object({
   totalEpisodes: optionalEpisodeCountSchema,
   event: schema.optional(playbackEventSchema),
   sessionSeconds: schema.optional(schema.number({ minimum: 0 })),
+  playbackEventId: schema.optional(schema.string({ minLength: 1, maxLength: 128 })),
 });
 const playbackDismissSchema = schema.object({ rel: schema.string({ minLength: 1 }) });
 const playbackWatchedSchema = schema.object({

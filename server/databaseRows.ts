@@ -72,6 +72,13 @@ export const UserShowPreferenceRowSchema = z.object({
   updated_at: z.number(),
 });
 export type UserShowPreferenceRow = z.infer<typeof UserShowPreferenceRowSchema>;
+export const PlaybackEventReceiptRowSchema = z.object({
+  user_id: z.number(),
+  event_id: z.string(),
+  response: z.string(),
+  created_at: z.number(),
+});
+export type PlaybackEventReceiptRow = z.infer<typeof PlaybackEventReceiptRowSchema>;
 export const PlaybackAuditRowSchema = z.object({
   id: z.number(),
   user_id: z.number(),
@@ -315,6 +322,7 @@ export interface Database {
   readonly device_logins: DeviceLoginRow;
   readonly agent_keys: Table<AgentKeyRow, "id">;
   readonly playback_progress: PlaybackProgressRow;
+  readonly playback_event_receipts: PlaybackEventReceiptRow;
   readonly user_show_preferences: UserShowPreferenceRow;
   readonly playback_audit_log: Table<PlaybackAuditRow, "id">;
   readonly library_activity_log: Table<LibraryActivityRow, "id">;
