@@ -28,4 +28,28 @@ class ServerOriginTest {
         assertNull(ServerOrigin.deviceLinkCode("nanime://other?code=KD7MWQ4R"))
         assertNull(ServerOrigin.deviceLinkCode("https://evil.test/link?code=KD7MWQ4R"))
     }
+
+    @Test
+    fun validatesLocalPairingTargets() {
+        val token = "AbCdEfGhIjKlMnOpQrStUv"
+        assertEquals(
+            PairingTarget("http://192.168.1.50:43210/pair", token),
+            ServerOrigin.pairingTarget("nanime://pair?tv=http%3A%2F%2F192.168.1.50%3A43210%2Fpair&token=$token"),
+        )
+        assertEquals(
+            PairingTarget("http://10.0.0.59:51234/pair", token),
+            ServerOrigin.pairingTarget("nanime://pair?tv=http%3A%2F%2F10.0.0.59%3A51234%2Fpair&token=$token"),
+        )
+        assertEquals(
+            PairingTarget("http://172.16.0.2:8080/pair", token),
+            ServerOrigin.pairingTarget("nanime://pair?tv=http%3A%2F%2F172.16.0.2%3A8080%2Fpair&token=$token"),
+        )
+        assertNull(ServerOrigin.pairingTarget("nanime://pair?tv=http%3A%2F%2F8.8.8.8%3A43210%2Fpair&token=$token"))
+        assertNull(ServerOrigin.pairingTarget("nanime://pair?tv=http%3A%2F%2Fevil.test%3A43210%2Fpair&token=$token"))
+        assertNull(ServerOrigin.pairingTarget("nanime://pair?tv=http%3A%2F%2F127.0.0.1%3A43210%2Fpair&token=$token"))
+        assertNull(ServerOrigin.pairingTarget("nanime://pair?tv=http%3A%2F%2F169.254.169.254%3A80%2Fpair&token=$token"))
+        assertNull(ServerOrigin.pairingTarget("nanime://pair?tv=https%3A%2F%2F192.168.1.50%3A43210%2Fpair&token=$token"))
+        assertNull(ServerOrigin.pairingTarget("nanime://pair?tv=http%3A%2F%2F192.168.1.50%3A43210%2Fother&token=$token"))
+        assertNull(ServerOrigin.pairingTarget("nanime://pair?tv=http%3A%2F%2F192.168.1.50%3A43210%2Fpair&token=short"))
+    }
 }

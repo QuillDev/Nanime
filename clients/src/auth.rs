@@ -1,7 +1,9 @@
 use crate::{AppState, User, brand, library, platform, request};
 use nako_rune_ui::TextInput;
 use nako_rune_ui::theme::rgb;
-use rune::{Autofill, Cx, El, Pixels, ScrollSpec, TextEdit, TextStyle, Tx, col, el, text};
+use rune::{
+    Autofill, Cx, El, Family, Pixels, ScrollSpec, TextEdit, TextStyle, Tx, col, el, row, text,
+};
 use rune_kit::{Button, ButtonVariant, ControlSize, Kit, KitCx};
 use serde::Deserialize;
 use serde_json::json;
@@ -18,6 +20,7 @@ pub(crate) struct Auth {
     pub(crate) pending: bool,
     pub(crate) error: String,
     link: Option<Link>,
+    pairing: Option<Pairing>,
 }
 #[derive(Default, PartialEq)]
 enum Mode {
@@ -52,6 +55,29 @@ pub(crate) fn setup_scene(s: &mut AppState, reset: bool) {
     s.auth.invite("Mika", "", reset);
 }
 
+pub(crate) fn qr_scene(s: &mut AppState, local: bool) {
+    s.demo = true;
+    s.television = true;
+    if local {
+        s.auth.pairing = Some(Pairing {
+            qr: qr("http://192.168.1.50:43210/pair?token=sample-token-123456"),
+        });
+    } else {
+        let origin = "https://anime.example.com";
+        let code = "ACDEFGHJ";
+        s.auth.origin = TextEdit::new(origin);
+        s.auth.link = Some(Link {
+            codes: Codes {
+                device_code: String::new(),
+                user_code: code.into(),
+                interval: 2.,
+            },
+            qr: qr(&format!("{origin}/link?code={code}")),
+            next: 0.,
+        });
+    }
+}
+
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct Codes {
@@ -63,6 +89,9 @@ struct Link {
     codes: Codes,
     qr: Option<Pixels>,
     next: f64,
+}
+struct Pairing {
+    qr: Option<Pixels>,
 }
 
 #[cfg(target_arch = "wasm32")]
@@ -107,14 +136,22 @@ pub(crate) fn init(
     origin: Option<String>,
     has_session: bool,
     device_code: Option<String>,
+    television: bool,
 ) {
+    s.television = television;
     if let Some(origin) = origin {
         s.auth.origin = TextEdit::new(&origin);
     }
     if let Some(code) = device_code {
         s.route.device = Some(code);
     }
-    if !has_session || s.demo || s.user.is_some() || s.auth.pending {
+    if s.demo || s.user.is_some() || s.auth.pending {
+        return;
+    }
+    if !has_session {
+        if television && s.route.device.is_none() {
+            device(s);
+        }
         return;
     }
     s.auth.pending = true;
@@ -127,9 +164,15 @@ pub(crate) fn init(
                 .is_ok_and(|value| value.is_null())
             {
                 crate::send(json!({"op": "clearSession"}));
+                if s.television && s.route.device.is_none() {
+                    device(s);
+                }
             }
         } else if status == 401 || status == 403 {
             crate::send(json!({"op": "clearSession"}));
+            if s.television && s.route.device.is_none() {
+                device(s);
+            }
         } else {
             s.auth.error = "Could not reach your server. Check your connection.".into();
         }
@@ -144,7 +187,57 @@ pub(crate) fn device_link(s: &mut AppState, code: String) {
         s.route.device = Some(code);
     }
 }
+#[cfg(target_os = "android")]
+pub(crate) fn pairing_ready(s: &mut AppState, url: String) {
+    if s.user.is_some() || s.demo || s.auth.pairing.is_none() {
+        return;
+    }
+    s.auth.pairing = Some(Pairing { qr: qr(&url) });
+}
+#[cfg(target_os = "android")]
+pub(crate) fn pairing_complete(
+    s: &mut AppState,
+    origin: String,
+    device_code: String,
+    user_code: String,
+    interval: f64,
+) {
+    if s.user.is_some() || s.demo {
+        return;
+    }
+    s.auth.origin = TextEdit::new(&origin);
+    s.auth.pairing = None;
+    s.auth.pending = false;
+    s.auth.error.clear();
+    let url = format!("{origin}/link?code={user_code}");
+    s.auth.link = Some(Link {
+        codes: Codes {
+            device_code,
+            user_code,
+            interval,
+        },
+        qr: qr(&url),
+        next: 0.,
+    });
+}
+#[cfg(target_os = "android")]
+pub(crate) fn pairing_error(s: &mut AppState, message: String) {
+    if s.user.is_some() && !s.demo {
+        crate::player::close(s);
+        crate::profile::Profile::open_tv_error(s, message);
+    } else {
+        s.auth.pairing = None;
+        s.auth.error = message;
+    }
+}
+fn stop_pairing(s: &mut AppState) {
+    if s.auth.pairing.take().is_some() {
+        #[cfg(target_os = "android")]
+        crate::send(json!({"op": "stopPairing"}));
+    }
+}
 fn enter(s: &mut AppState, user: User) {
+    stop_pairing(s);
     s.origin = s.auth.origin.text.clone();
     s.auth = Auth::default();
     s.user = Some(user);
@@ -177,6 +270,8 @@ pub(crate) fn sign_out(s: &mut AppState) {
     });
 }
 fn logged_out(s: &mut AppState) {
+    stop_pairing(s);
+    let television = s.television;
     #[cfg(target_os = "android")]
     let previous_origin = if s.origin.is_empty() {
         s.auth.origin.text.clone()
@@ -186,6 +281,7 @@ fn logged_out(s: &mut AppState) {
     platform::clear();
     *s = AppState {
         next_id: s.next_id,
+        television,
         ..Default::default()
     };
     #[cfg(target_os = "android")]
@@ -194,6 +290,9 @@ fn logged_out(s: &mut AppState) {
             s.auth.origin = TextEdit::new(&previous_origin);
         }
         crate::send(json!({"op": "clearSession"}));
+        if s.television {
+            device(s);
+        }
     }
     #[cfg(target_arch = "wasm32")]
     {
@@ -204,7 +303,7 @@ fn logged_out(s: &mut AppState) {
 
 fn begin(s: &mut AppState) -> bool {
     let a = &mut s.auth;
-    if a.pending || s.demo || a.link.is_some() || s.user.is_some() {
+    if a.pending || s.demo || a.link.is_some() || a.pairing.is_some() || s.user.is_some() {
         return false;
     }
     a.error.clear();
@@ -240,7 +339,7 @@ fn begin(s: &mut AppState) -> bool {
 }
 fn submit(s: &mut AppState) {
     let a = &mut s.auth;
-    if a.pending || s.demo || a.link.is_some() || s.user.is_some() {
+    if a.pending || s.demo || a.link.is_some() || a.pairing.is_some() || s.user.is_some() {
         return;
     }
     let setup = a.mode != Mode::Login;
@@ -318,14 +417,15 @@ fn toggle_setup(s: &mut AppState) {
 fn qr(url: &str) -> Option<Pixels> {
     let code = qrcode::QrCode::new(url).ok()?;
     let width = code.width();
-    let side = (width + 8) * 4;
+    let scale = 8;
+    let side = (width + 8) * scale;
     let mut bytes = vec![255; side * side * 4];
     for (i, color) in code.to_colors().iter().enumerate() {
         if *color == qrcode::Color::Dark {
-            let x = (4 + i % width) * 4;
-            let y = (4 + i / width) * 4;
-            for row in y..y + 4 {
-                for col in x..x + 4 {
+            let x = (4 + i % width) * scale;
+            let y = (4 + i / width) * scale;
+            for row in y..y + scale {
+                for col in x..x + scale {
                     let offset = (row * side + col) * 4;
                     bytes[offset..offset + 3].fill(0);
                 }
@@ -334,7 +434,26 @@ fn qr(url: &str) -> Option<Pixels> {
     }
     Some(Pixels::from_rgba(side as u32, side as u32, bytes))
 }
+fn format_code(code: &str) -> String {
+    if code.len() == 8 && code.is_ascii() {
+        format!("{}-{}", &code[..4], &code[4..])
+    } else {
+        code.to_owned()
+    }
+}
 fn device(s: &mut AppState) {
+    #[cfg(target_os = "android")]
+    if s.auth.origin.text.trim().is_empty() {
+        let a = &mut s.auth;
+        if a.pending || s.demo || a.link.is_some() || a.pairing.is_some() || s.user.is_some() {
+            return;
+        }
+        a.error.clear();
+        a.password = TextEdit::default().secure();
+        a.pairing = Some(Pairing { qr: None });
+        crate::send(json!({"op": "startPairing"}));
+        return;
+    }
     if !begin(s) {
         return;
     }
@@ -359,7 +478,7 @@ pub(crate) fn poll(s: &mut AppState, now: f64, tx: &mut Tx) -> bool {
     let Some(link) = s.auth.link.as_mut() else {
         return false;
     };
-    if s.auth.pending {
+    if s.demo || s.auth.pending {
         return false;
     }
     if now < link.next {
@@ -375,6 +494,9 @@ pub(crate) fn poll(s: &mut AppState, now: f64, tx: &mut Tx) -> bool {
         Some(body),
         |s, _, bytes| {
             s.auth.pending = false;
+            if s.auth.link.is_none() {
+                return;
+            }
             let reply = serde_json::from_slice::<serde_json::Value>(&bytes).unwrap_or_default();
             match reply["status"].as_str() {
                 Some("approved") => {
@@ -397,12 +519,14 @@ pub(crate) fn back(s: &mut AppState) -> bool {
         toggle_setup(s);
         return true;
     }
+    if s.auth.pairing.is_some() {
+        stop_pairing(s);
+        return true;
+    }
     if s.auth.link.is_none() {
         return false;
     }
-    if !s.auth.pending {
-        s.auth.link = None;
-    }
+    s.auth.link = None;
     true
 }
 fn field(
@@ -464,31 +588,108 @@ pub(crate) fn screen(form: El, cx: &Cx<AppState>) -> El {
 pub(crate) fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
     let k = &cx.kit();
     let a = &s.auth;
-    let mut form = col().w_full().max_w(344.).gap(14.).child(brand());
-    if let Some(link) = &a.link {
-        if let Some(qr) = &link.qr {
-            form = form.child(el().pixels(qr).w(176.).h(176.).self_center());
-        }
-        form = form
-            .child(text(format!("Scan or go to {}/link", a.origin.text)).color(rgb(0xd4d4d8)))
-            .child(
-                text(&link.codes.user_code)
-                    .font(TextStyle::new(28., 700.))
-                    .color(rgb(0xfafafa)),
-            )
-            .child(action(
-                "Use password",
-                false,
-                |s| {
-                    back(s);
-                },
-                k,
-            ));
+    let wide = cx.window_size().0 >= 600.;
+    let use_password = Button::new("Use password")
+        .control_size(ControlSize::ExtraLarge)
+        .variant(ButtonVariant::GhostMuted)
+        .on_press(|s: &mut AppState| {
+            back(s);
+        })
+        .build(k);
+    let use_password = if wide {
+        row().child(use_password)
     } else {
-        form = credentials(s, form, k);
+        use_password.w_full()
+    };
+    if let Some(link) = &a.link {
+        let host = a
+            .origin
+            .text
+            .trim_start_matches("https://")
+            .trim_start_matches("http://");
+        let details = col()
+            .gap(12.)
+            .max_w(380.)
+            .child(
+                text("Sign in with QR code")
+                    .font(
+                        TextStyle::new(28., 800.)
+                            .family(Family::Named("Bricolage Grotesque 96pt ExtraBold"))
+                            .tracking(-0.8),
+                    )
+                    .color(rgb(0xfafafa))
+                    .wrap(),
+            )
+            .child(
+                text(format!(
+                    "Scan with your phone, or go to {host}/link and enter"
+                ))
+                .color(rgb(0xadadb7))
+                .wrap(),
+            )
+            .child(
+                text(format_code(&link.codes.user_code))
+                    .font(TextStyle::new(30., 700.).tracking(2.))
+                    .color(rgb(0xec4899)),
+            )
+            .child(use_password);
+        return qr_screen(link.qr.as_ref(), details, &a.error, cx);
     }
+    if let Some(pairing) = &a.pairing {
+        let details = col()
+            .gap(12.)
+            .max_w(380.)
+            .child(
+                text("Sign in with QR code")
+                    .font(
+                        TextStyle::new(28., 800.)
+                            .family(Family::Named("Bricolage Grotesque 96pt ExtraBold"))
+                            .tracking(-0.8),
+                    )
+                    .color(rgb(0xfafafa))
+                    .wrap(),
+            )
+            .child(
+                text(if pairing.qr.is_some() {
+                    "Scan with a signed-in phone on the same Wi-Fi to send your server and sign in."
+                } else {
+                    "Preparing QR code…"
+                })
+                .color(rgb(0xadadb7))
+                .wrap(),
+            )
+            .child(use_password);
+        return qr_screen(pairing.qr.as_ref(), details, &a.error, cx);
+    }
+    let mut form = col().w_full().max_w(344.).gap(14.).child(brand());
+    form = credentials(s, form, k);
     if !a.error.is_empty() {
         form = form.child(text(&a.error).color(rgb(0xfb7185)).wrap());
+    }
+    screen(form, cx)
+}
+
+fn qr_screen(qr: Option<&Pixels>, details: El, error: &str, cx: &Cx<AppState>) -> El {
+    let wide = cx.window_size().0 >= 600.;
+    let side = if wide { 208. } else { 196. };
+    let code_box = match qr {
+        Some(pixels) => el().pixels(pixels).w(side).h(side).radius(12.),
+        None => el().w(side).h(side).radius(12.).fill(rgb(0x18181b)),
+    };
+    let mut form = col().gap(20.).child(brand());
+    if wide {
+        form = form
+            .max_w(680.)
+            .child(row().gap(32.).center_y().child(code_box).child(details));
+    } else {
+        form = form
+            .w_full()
+            .max_w(344.)
+            .child(code_box.self_center())
+            .child(details);
+    }
+    if !error.is_empty() {
+        form = form.child(text(error).color(rgb(0xfb7185)).wrap());
     }
     screen(form, cx)
 }
@@ -497,7 +698,7 @@ fn credentials(s: &AppState, mut form: El, k: &Kit) -> El {
     let a = &s.auth;
     let setup = a.mode != Mode::Login;
     let prompt = match a.mode {
-        Mode::Login if s.route.device.is_some() => "Sign in to connect your TV",
+        Mode::Login if s.route.device.is_some() => "Sign in to connect your device",
         Mode::Login => "Sign in to continue",
         Mode::Reset => "Choose a new password for your account.",
         _ => "Set a password to activate your account.",
@@ -603,7 +804,7 @@ fn credentials(s: &AppState, mut form: El, k: &Kit) -> El {
         );
     }
     form = form
-        .child(action("Sign in with your phone", false, device, k))
+        .child(action("Sign in with QR code", false, device, k))
         .child(action(
             "Activate a provisioned account",
             false,
