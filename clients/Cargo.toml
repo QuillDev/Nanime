@@ -8,9 +8,9 @@ publish = false
 crate-type = ["rlib", "cdylib"]
 
 [dependencies]
-nako-rune-ui = { git = "https://github.com/QuillDev/nako-rune-ui", rev = "25b54d02a594291bbda79e697d27026ae65276bb" }
-rune = { git = "https://github.com/anomalyco/rune", rev = "22445327ae9442eab686aac7df4db9ac9d7ccf3b", default-features = false, features = ["accessibility", "embedded-fonts", "jpeg", "svg", "png", "webp"] }
-rune-kit = { git = "https://github.com/anomalyco/rune", rev = "22445327ae9442eab686aac7df4db9ac9d7ccf3b", default-features = false }
+nako-rune-ui = { git = "https://github.com/QuillDev/nako-rune-ui", rev = "2aa853147083759f16d3ba8074abbaaa2d072325" }
+rune = { git = "https://github.com/anomalyco/rune", rev = "a23d90fb8ea63b7c7b34aad2699e696b57797a29", default-features = false, features = ["accessibility", "embedded-fonts", "jpeg", "svg", "png", "webp", "uber-shaders", "layer-effects", "retained-paint", "partial-damage", "cpu-boot", "desktop-shell", "text-edit", "text-selection", "virtual-list", "animated", "svg-raster", "wgsl-compiler", "metal-wgsl-compiler", "macos-standard-menus", "spellcheck", "devtools"] }
+rune-kit = { git = "https://github.com/anomalyco/rune", rev = "a23d90fb8ea63b7c7b34aad2699e696b57797a29", default-features = false }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 regex-lite = "0.1"
@@ -22,24 +22,17 @@ uuid = "1"
 base64 = "=0.22.1"
 
 [target.'cfg(target_os = "linux")'.dependencies]
-rune = { git = "https://github.com/anomalyco/rune", rev = "22445327ae9442eab686aac7df4db9ac9d7ccf3b", default-features = false, features = ["x11", "wayland-csd-frame"] }
+rune = { git = "https://github.com/anomalyco/rune", rev = "a23d90fb8ea63b7c7b34aad2699e696b57797a29", default-features = false, features = ["x11", "wayland-csd-frame"] }
 
 [target.'cfg(target_os = "android")'.dependencies]
 jni = "=0.21.1"
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
-rune = { git = "https://github.com/anomalyco/rune", rev = "22445327ae9442eab686aac7df4db9ac9d7ccf3b", default-features = false, features = ["webgl"] }
+rune = { git = "https://github.com/anomalyco/rune", rev = "a23d90fb8ea63b7c7b34aad2699e696b57797a29", default-features = false, features = ["webgl", "web-browser"] }
 js-sys = "0.3"
 wasm-bindgen = "=0.2.130"
 wasm-bindgen-futures = "0.4"
 web-sys = { version = "0.3", features = ["Document", "Element", "Headers", "History", "HtmlMediaElement", "HtmlVideoElement", "Location", "Request", "RequestInit", "RequestCache", "RequestMode", "RequestRedirect", "Response", "Storage", "Window"] }
-
-[patch.crates-io]
-winit = { git = "https://github.com/anomalyco/rune", rev = "22445327ae9442eab686aac7df4db9ac9d7ccf3b" }
-sctk-adwaita = { git = "https://github.com/anomalyco/rune", rev = "22445327ae9442eab686aac7df4db9ac9d7ccf3b" }
-parley_engine = { git = "https://github.com/anomalyco/rune", rev = "22445327ae9442eab686aac7df4db9ac9d7ccf3b" }
-wgpu-hal = { git = "https://github.com/anomalyco/rune", rev = "22445327ae9442eab686aac7df4db9ac9d7ccf3b" }
-naga = { git = "https://github.com/anomalyco/rune", rev = "22445327ae9442eab686aac7df4db9ac9d7ccf3b" }
 
 [profile.dev]
 debug = "line-tables-only"
