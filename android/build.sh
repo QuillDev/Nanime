@@ -90,6 +90,9 @@ if [[ ! -d "$NDK_BIN" ]]; then
     exit 1
 fi
 
+if [[ $mode == debug && -z ${CI:-} && -z ${RUSTC_WRAPPER+x} ]] && command -v kache >/dev/null; then
+    export RUSTC_WRAPPER=kache
+fi
 RUNE_ROOT="$(
     cd "$CLIENTS_DIR" && cargo metadata --locked --format-version 1 | python3 -c '
 import json, pathlib, sys
