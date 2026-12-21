@@ -157,6 +157,40 @@ fn navigate_back(s: &mut AppState) -> bool {
     }
     true
 }
+fn remote_key(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
+    if !s.television || !ev.mods.is_empty() {
+        return false;
+    }
+    let forward = match ev.key {
+        Key::Down | Key::Right => true,
+        Key::Up | Key::Left => false,
+        _ => return false,
+    };
+    let horizontal = matches!(ev.key, Key::Left | Key::Right);
+    let input = tx.focused() == Some("input");
+    // Search owns its result navigation. Leave caret motion and the score grid
+    // to their controls, including the grid's exits into the header and footer.
+    if tx.focus_within("search") || (horizontal && input) || tx.focus_within("score-grid") {
+        return false;
+    }
+    // Rune isolates {key}-dialog panels from the page's directional focus.
+    // Scoped tab stops reveal each target and clamp at the ends without wrapping.
+    let field = !horizontal && (input || tx.focus_within("audio-language"));
+    let Some(scope) = tx.focused_path().and_then(|path| {
+        path.rsplit('/').find(|key| {
+            key.ends_with("-dialog")
+                || (field && matches!(*key, "auth" | "show" | "profile" | "admin" | "party-list"))
+        })
+    }) else {
+        return false;
+    };
+    if forward {
+        tx.focus_next_in(scope.to_owned(), true);
+    } else {
+        tx.focus_previous_in(scope.to_owned(), true);
+    }
+    true
+}
 fn key(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
     if matches!(ev.key, Key::Escape | Key::BrowserBack) {
         return navigate_back(s);
@@ -164,6 +198,9 @@ fn key(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
     !anilist::prompt_open(s) && !s.party.open && s.player.is_some() && player::key(s, ev, tx)
 }
 fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
+    if s.television {
+        cx.press_on_return();
+    }
     thread_local! { static KIT:rune_kit::KitTheme=nako_theme(ThemePref::Dark); }
     KIT.with(|kit| {
         cx.with_kit(kit, |cx| {
@@ -213,6 +250,7 @@ fn sample(s: &mut AppState) {
     }
     *s = AppState {
         sample: true,
+        television: s.television,
         next_id: s.next_id,
         ..Default::default()
     };
@@ -333,10 +371,13 @@ pub fn start() {
         }),
         ..AppSpec::new("Nanime", (1280., 800.), AppState::default, view)
     };
-    let app = nako_rune_ui::input_app(spec).media_keys().window_options(
-        rune::WindowOptions::default()
-            .transparent(cfg!(any(target_arch = "wasm32", target_os = "android"))),
-    );
+    let app = nako_rune_ui::input_app(spec)
+        .on_key_capture(remote_key)
+        .media_keys()
+        .window_options(
+            rune::WindowOptions::default()
+                .transparent(cfg!(any(target_arch = "wasm32", target_os = "android"))),
+        );
     #[cfg(any(target_arch = "wasm32", target_os = "android"))]
     let app = {
         let mut starting = true;

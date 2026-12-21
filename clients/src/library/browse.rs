@@ -565,7 +565,9 @@ fn filtered(s: &AppState) -> Vec<usize> {
 
 pub(super) fn focus_results(s: &mut AppState, tx: &mut rune::Tx) {
     if let Some(i) = filtered(s).first() {
-        tx.focus(format!("show-{}", s.library.shows[*i].key), true);
+        let key = format!("show-{}", s.library.shows[*i].key);
+        tx.focus(&key, true);
+        tx.scroll_into_view_in("search", key);
     } else {
         tx.focus("Close search", true);
     }

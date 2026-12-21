@@ -100,6 +100,7 @@ fn entry(content: El, title: &str) -> El {
             .child(icon(&icons::CHEVRON_RIGHT, 16.).color(muted())),
         title,
     )
+    .focus_ring(2., -2., pink())
 }
 
 fn download(job: &Download) -> El {
