@@ -206,6 +206,7 @@ fn result(item: &Media, busy: bool) -> El {
     }
     button(entry, &format!("Match {name}"))
         .key(format!("match-{id}"))
+        .focus_ring(2., -2., pink())
         .on_press(move |s: &mut AppState| link(s, id, false))
 }
 
@@ -356,6 +357,7 @@ pub(super) fn modal(s: &AppState, cx: &Cx<AppState>, k: &Kit) -> Option<Modal<Ap
                 .key("metadata-results")
                 .max_h(cx.window_size().1 * if m.manual && !m.tv { 0.32 } else { 0.45 })
                 .scroll(ScrollSpec::default())
+                .scroll_margin(8.)
                 .child(results),
         );
     } else if m.error.is_none() && !m.linking {

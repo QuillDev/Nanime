@@ -510,9 +510,10 @@ fn navigation(a: &Admin, wide: bool, bottom: f32) -> El {
             .h(54.)
             .scroll_x()
             .scroll_x_wheel(true)
+            .scroll_margin(8.)
             .child(links);
     }
-    let mut links = col().w_full().gap(12.).px(12.).pt(14.);
+    let mut links = col().w_full().gap(12.).px(12.).pt(14.).pb(8.);
     for (title, tabs) in [
         ("Activity", &[Tab::Find, Tab::Downloads, Tab::History][..]),
         ("Library", &[Tab::Files, Tab::Videos]),
@@ -529,6 +530,7 @@ fn navigation(a: &Admin, wide: bool, bottom: f32) -> El {
             .grow(1.)
             .min_h(0.)
             .key("admin-rail")
+            .scroll_margin(8.)
             .scroll(ScrollSpec::default())
             .child(links),
     );
@@ -610,6 +612,7 @@ pub(crate) fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
         .grow(1.)
         .min_h(0.)
         .shrink()
+        .scroll_margin(8.)
         .scroll(ScrollSpec::default())
         .child(
             col()
@@ -643,6 +646,7 @@ pub(crate) fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
     };
     let nav = navigation(a, wide, bottom);
     let root = col()
+        .key("admin")
         .w_full()
         .h_full()
         .fill(Color::BLACK)

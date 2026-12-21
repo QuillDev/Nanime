@@ -569,6 +569,8 @@ fn action(label: &str, primary: bool, press: fn(&mut AppState), k: &Kit) -> El {
 pub(crate) fn screen(form: El, cx: &Cx<AppState>) -> El {
     let [top, _, bottom, _] = cx.safe_area();
     col()
+        .key("auth")
+        .scroll_margin(12.)
         .w_full()
         .h_full()
         .scroll(ScrollSpec::default())

@@ -157,6 +157,12 @@ fn members(s: &AppState) -> El {
                     .child(icon(&icons::CLOSE, 17.).color(Color::WHITE.alpha(0.78)))
                     .on_press(move |s: &mut AppState| party::remove(s, &id)),
             );
+        } else if s.television && !s.party.leading() {
+            line = line
+                .key(format!("member-{}", member.id))
+                .role("listitem")
+                .focusable(true)
+                .focus_fill(Color::WHITE.alpha(0.15));
         }
         list = list.child(line);
     }

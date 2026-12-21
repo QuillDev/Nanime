@@ -27,7 +27,13 @@ pub(super) fn show(p: &mut Player, panel: Panel, tx: &mut Tx) {
         Panel::Speed => RATES.iter().position(|r| *r == p.rate).unwrap_or(0),
         Panel::Tracks => 0,
     };
-    tx.focus(format!("choice-{initial}"), tx.press_point().is_none());
+    focus_choice(tx, initial);
+}
+
+fn focus_choice(tx: &mut Tx, index: usize) {
+    let key = format!("choice-{index}");
+    tx.focus(&key, tx.press_point().is_none());
+    tx.scroll_into_view_in("player-choices", key);
 }
 
 fn episode_range(p: &Player) -> std::ops::Range<usize> {
@@ -39,8 +45,7 @@ fn episode_range(p: &Player) -> std::ops::Range<usize> {
 fn pick_season(p: &mut Player, index: usize, tx: &mut Tx) {
     p.picked_season = index;
     tx.scroll_into_view_in("episode-seasons", format!("panel-season-{index}"));
-    tx.focus("choice-0", tx.press_point().is_none());
-    tx.scroll_into_view_in("player-choices", "choice-0");
+    focus_choice(tx, 0);
 }
 
 pub(super) fn navigate(p: &mut Player, ev: &KeyEvent, tx: &mut Tx) {
@@ -76,7 +81,7 @@ pub(super) fn navigate(p: &mut Player, ev: &KeyEvent, tx: &mut Tx) {
     if next == 0 {
         tx.focus("close-panel", true);
     } else {
-        tx.focus(format!("choice-{}", next - 1), true);
+        focus_choice(tx, next - 1);
     }
 }
 

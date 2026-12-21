@@ -230,6 +230,12 @@ fn event_row(s: &AppState, k: &Kit, event: &Event, time: &str, narrow: bool) -> 
             .build(k)
             .key(format!("undo:{id}")),
         );
+    } else if s.television {
+        line = line
+            .key(format!("event:{}", event.id))
+            .role("listitem")
+            .focusable(true)
+            .focus_fill(Color::WHITE.alpha(0.15));
     }
     line
 }

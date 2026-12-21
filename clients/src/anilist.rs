@@ -487,7 +487,17 @@ pub(crate) fn prompt(s: &AppState, cx: &mut Cx<AppState>, page: El) -> El {
                 score.hover_fill(rgb(0x27272a))
             });
         }
-        grid = grid.child(line);
+        grid = grid.child(line.on_key_preview(move |s: &mut AppState, ev, tx| {
+            if !s.television || !ev.mods.is_empty() {
+                return false;
+            }
+            match (start, &ev.key) {
+                (1, rune::Key::Up) => tx.focus_in("complete-dialog", "close", true),
+                (6, rune::Key::Down) => tx.focus_in("complete-dialog", "footer", true),
+                _ => return false,
+            }
+            true
+        }));
     }
     if p.error {
         grid = grid.child(label("Could not save that score. Try again.").color(rgb(0xfbbf24)));
@@ -520,7 +530,7 @@ pub(crate) fn prompt(s: &AppState, cx: &mut Cx<AppState>, page: El) -> El {
             "You finished {}. What score would you give it?",
             p.title
         ))
-        .child(grid.directional_focus())
+        .child(grid.key("score-grid").directional_focus())
         .footer(footer)
         .on_close(|s: &mut AppState| {
             back(s);
