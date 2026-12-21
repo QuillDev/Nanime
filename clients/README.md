@@ -32,12 +32,14 @@ to build the native Rune Android APK (`./build.sh --release` builds both
 ## Layout previews
 
 The Linux binary renders fictional fixture scenes for visual verification, not a
-desktop network client. From `clients/`, with a Vulkan device or software driver:
+desktop network client. Use [nako-cargo](https://github.com/QuillDev/nako/blob/develop/clients/README.md#run-locally) on `PATH` for Cranelift and Kache on x86-64 Linux, or replace `nako-cargo` with `cargo` for stable Rust. Android debug builds use Kache when installed, without switching compilers.
+
+From `clients/`, with a Vulkan device or software driver:
 
 ```sh
-cargo run --locked -- --scene library --size 1280x800 --snap /tmp/library.png
-cargo run --locked -- --scene show --size 390x844 --snap /tmp/show.png
-cargo run --locked -- --scene player --size 960x540 --snap /tmp/player.png
+nako-cargo run --locked -- --scene library --size 1280x800 --snap /tmp/library.png
+nako-cargo run --locked -- --scene show --size 390x844 --snap /tmp/show.png
+nako-cargo run --locked -- --scene player --size 960x540 --snap /tmp/player.png
 ```
 
 On headless Linux with Mesa, set `NODEVICE_SELECT=1` if Vulkan device selection fails.

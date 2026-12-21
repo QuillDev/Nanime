@@ -102,8 +102,9 @@ approve. Build native Android libraries and APKs with `android/build.sh` (both
   `TextInput`, `slide_to_confirm`). Headings use Bricolage Grotesque, everything
   else Geist.
 - Review UI states with headless Rune renders, not a live server: from `clients/`,
-  run `cargo run --locked -- --scene <name> --size 1280x800 --snap /tmp/<name>.png`
-  (and `--size 390x844` for phones). All fixture data and art under
+  run `nako-cargo run --locked -- --scene <name> --size 1280x800 --snap /tmp/<name>.png`
+  (use `--size 390x844` for phones). Substitute `cargo` if [nako-cargo](clients/README.md#layout-previews)
+  is unavailable. All fixture data and art under
   `clients/assets/preview/` must remain strictly fictional.
 
 ## Client capabilities
