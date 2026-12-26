@@ -7,7 +7,7 @@ qBittorrent. AniList and TVmaze supply metadata.
 
 ## Project invariants
 
-- This repository is private. Machine-specific deployment paths and service names
+- This repository is public. Machine-specific deployment paths and service names
   belong in `DEPLOYMENT.md`. Never commit secrets, databases, media, environment
   contents, or library details. Keep application defaults and test fixtures
   portable and fictitious. Do not expose credentials or private user data from

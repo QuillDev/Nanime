@@ -32,7 +32,7 @@ to build the native Rune Android APK (`./build.sh --release` builds both
 ## Layout previews
 
 The Linux binary renders fictional fixture scenes for visual verification, not a
-desktop network client. Use [nako-cargo](https://github.com/QuillDev/nako/blob/develop/clients/README.md#run-locally) on `PATH` for Cranelift and Kache on x86-64 Linux, or replace `nako-cargo` with `cargo` for stable Rust. Android debug builds use Kache when installed, without switching compilers.
+desktop network client. Use `nako-cargo` on `PATH` for Cranelift and Kache on x86-64 Linux, or replace `nako-cargo` with `cargo` for stable Rust. Android debug builds use Kache when installed, without switching compilers.
 
 From `clients/`, with a Vulkan device or software driver:
 
