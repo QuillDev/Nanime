@@ -5,7 +5,8 @@ with Git available.
 
 ## Requirements
 
-- [Bun](https://bun.sh/) 1.3 or newer
+- [Bun](https://bun.sh/) 1.4.0 (pinned by `packageManager` and `clients/web/build.sh`)
+- [Rust](https://www.rust-lang.org/) with the `wasm32-unknown-unknown` target and `wasm-bindgen-cli` 0.2.130 (to build the web client)
 - `ffmpeg` and `ffprobe` on `PATH`
 - A directory containing your media
 
@@ -13,6 +14,8 @@ Confirm the required programs are available:
 
 ```sh
 bun --version
+cargo --version
+wasm-bindgen --version
 ffmpeg -version
 ffprobe -version
 ```
