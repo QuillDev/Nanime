@@ -109,7 +109,7 @@ a production restart.
 
 ## 2. Select the pinned runtime and tools
 
-Use the Bun version in `package.json` and `.github/workflows/ci.yml`. The verified
+Use the Bun version in `package.json`. The verified
 pin is **1.4.0**. The shell's default Bun has previously been older than the pin.
 
 ```bash
