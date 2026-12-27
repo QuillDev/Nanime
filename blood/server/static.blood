@@ -1,0 +1,39 @@
+/// The built web app.
+namespace nanime.server
+
+pub fn content_type(path: str) -> str {
+    let end = std.text.ascii_lower_str(path[(path.rfind(".") ?? path.len())..].clone())
+    match end {
+        ".html" => "text/html;charset=utf-8", ".js" | ".mjs" => "text/javascript;charset=utf-8", ".css" => "text/css;charset=utf-8",
+        ".json" | ".map" => "application/json;charset=utf-8", ".webmanifest" => "application/manifest+json", ".wasm" => "application/wasm",
+        ".svg" => "image/svg+xml", ".png" => "image/png", ".jpg" | ".jpeg" => "image/jpeg", ".webp" => "image/webp", ".ico" => "image/x-icon",
+        ".woff2" => "font/woff2", ".woff" => "font/woff", ".ttf" => "font/ttf", ".otf" => "font/otf", ".txt" => "text/plain;charset=utf-8",
+        _ => "application/octet-stream",
+    }
+}
+
+/// The file a page address names, inside the app's folder.
+pub fn static_name(path: str) -> str {
+    let name = path[std.text.skip_bytes(path, 0, { c => c == '/' })..].clone()
+    if name == "" { return "index.html" }
+    for part in name.split("/") { if part == ".." || part == "." || part.contains("\\") { return "index.html" } }
+    name
+}
+
+test "a page address never leaves the app's folder" {
+    assert static_name("/") == "index.html" && static_name("/assets/a.js") == "assets/a.js"
+    assert static_name("/../secret") == "index.html" && static_name("/a/../../b") == "index.html"
+}
+
+priv fn whole_file(path: str) -> Option<Reply> needs { std.sys.Fs } {
+    let st = std.sys.Fs.stat(path) ?? return .None
+    if !(st.kind is .File) { return .None }
+    .Some(Reply { status: 200, headers: [("content-type", content_type(path))], body: .File { path: path.clone(), from: 0, to: st.len } })
+}
+
+pub fn static_reply(r: Request, dist: str) -> Reply needs { std.sys.Fs } {
+    let name = static_name(r.path)
+    if name.starts_with("assets/") && whole_file("$dist/$name") is .Some(found) { return found.with("cache-control", "public, max-age=31536000, immutable") }
+    let page = whole_file("$dist/$name") ?? whole_file("$dist/index.html") ?? return Reply.text(404, "Not found")
+    page.with("cache-control", "no-store").with("cdn-cache-control", "no-store").with("cloudflare-cdn-cache-control", "no-store")
+}

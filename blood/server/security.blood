@@ -1,0 +1,61 @@
+/// Who may ask, and the headers every reply carries.
+namespace nanime.server
+
+pub struct Site { pub database: str, pub media: str, pub dist: str, pub origin: str, pub secure_cookies: bool, pub trust_proxy: bool, pub release_dir: str, pub dummy_hash: str, pub program: str }
+
+priv const POLICY: str = "default-src 'self'; base-uri 'none'; connect-src 'self'; form-action 'self'; frame-ancestors 'none'; img-src 'self' data: blob: https:; media-src 'self' blob:; object-src 'none'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; worker-src 'self' blob:"
+
+pub fn secured(move r: Reply, https_only: bool) -> Reply {
+    let out = r.with("content-security-policy", POLICY).with("cross-origin-opener-policy", "same-origin").with("cross-origin-resource-policy", "same-origin")
+        .with("permissions-policy", "camera=(), microphone=(), geolocation=()").with("referrer-policy", "no-referrer").with("x-content-type-options", "nosniff").with("x-frame-options", "DENY")
+    if https_only { out.with("strict-transport-security", "max-age=31536000") } else { out }
+}
+
+/// An exact http or https origin, with or without its final slash. Secure cookies need https.
+pub fn valid_origin(value: str, secure: bool) -> Option<str> {
+    let origin = if value.ends_with("/") { value[..value.len() - 1].clone() } else { value.clone() }
+    let rest = if origin.starts_with("https://") { origin[8..].clone() } else if origin.starts_with("http://") && !secure { origin[7..].clone() } else { return .None }
+    if rest == "" || rest.contains("/") || rest.contains("?") || rest.contains("#") || rest.contains("@") || rest != std.text.ascii_lower_str(rest) { return .None }
+    .Some(origin)
+}
+
+/// Another site's page can send the cookie, but not a false Origin.
+pub fn origin_allowed(r: Request, public_origin: str) -> bool {
+    if r.method is .Get | .Head | .Options { return true }
+    let .Some(origin) = r.header("origin") else {
+        // Browsers never attach an Authorization header on their own, so a keyed request can't be forged.
+        return uses_agent_key(r)
+    }
+    let expected = if public_origin == "" { "http://${r.header("host") ?? ""}" } else { public_origin.clone() }
+    origin == expected
+}
+
+pub fn client_address(r: Request, trust_proxy: bool) -> str {
+    if trust_proxy {
+        let sent = r.header("x-forwarded-for") ?? ""
+        let first = std.text.trim(sent.split(",")[0])
+        if first != "" { return first[..first.floor_char_boundary(std.num.min(first.len(), 128))].clone() }
+    }
+    r.address.clone()
+}
+
+test "a write needs this site's own origin, or a key without cookies" {
+    let ask = fn_request("POST", [("origin", "https://tv.example")])
+    assert origin_allowed(ask, "https://tv.example")
+    assert !origin_allowed(ask, "https://other.example")
+    assert !origin_allowed(fn_request("POST", []), "https://tv.example")
+    assert origin_allowed(fn_request("POST", [("authorization", "Bearer nanime_x")]), "https://tv.example")
+    assert !origin_allowed(fn_request("POST", [("authorization", "Bearer nanime_x"), ("cookie", "a=1")]), "https://tv.example")
+    assert origin_allowed(fn_request("GET", []), "https://tv.example")
+}
+
+priv fn fn_request(method: str, headers: [(str, str)]) -> Request {
+    Request { method: if method == "GET" { .Get } else { .Post }, path: "/", query: [], headers: std.slice.to_vec(headers), body: [], address: "" }
+}
+
+test "the public origin must be exact, and https with secure cookies" {
+    assert valid_origin("https://tv.example/", true) == .Some("https://tv.example")
+    assert valid_origin("http://127.0.0.1:8096", false) == .Some("http://127.0.0.1:8096")
+    assert valid_origin("http://tv.example", true).is_none()
+    assert valid_origin("https://tv.example/app", true).is_none()
+}

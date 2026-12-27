@@ -1,0 +1,213 @@
+/// Sessions, passwords and invites.
+namespace nanime.server
+
+@derive(std.Json, std.Eq)
+pub struct User { pub id: i64, pub username: str, @std.Json(rename: "isAdmin") pub is_admin: bool, @std.Json(rename: "preferredAudioLanguage") pub audio: Option<str> }
+
+@derive(sql.Row)
+pub struct UserRow { pub id: i64, pub username: str, pub password_hash: Option<str>, pub setup_token_hash: Option<str>, pub is_admin: bool, pub reset_expires_at: Option<i64>, pub preferred_audio_language: Option<str> }
+
+pub fn known_audio(language: Option<str>) -> Option<str> { if language is .Some(l) && (l == "en" || l == "ja") { language.clone() } else { .None } }
+
+pub fn UserRow.public(u: UserRow) -> User { User { id: u.id, username: u.username.clone(), is_admin: u.is_admin, audio: known_audio(u.preferred_audio_language) } }
+
+priv const SESSION_MS: i64 = 2_592_000_000
+priv const USER: str = "users.id, users.username, users.password_hash, users.setup_token_hash, users.is_admin, users.reset_expires_at, users.preferred_audio_language"
+
+priv fn user_named(name: str) -> Option<UserRow> needs { sql.Db } fails { sql.Error } {
+    sql"SELECT ${sql.frag(USER)} FROM users WHERE deactivated = 0 AND username = $name".query_opt<UserRow>()?
+}
+
+priv fn user_by_id(id: i64) -> Option<UserRow> needs { sql.Db } fails { sql.Error } {
+    sql"SELECT ${sql.frag(USER)} FROM users WHERE deactivated = 0 AND id = $id".query_opt<UserRow>()?
+}
+
+pub fn session_token(r: Request) -> Option<str> {
+    for part in (r.header("cookie") ?? "").split(";") {
+        let item = std.text.trim(part)
+        if item.starts_with("nanime_session=") { return .Some(item[15..].clone()) }
+    }
+    .None
+}
+
+/// Whoever the session cookie belongs to, or the admin an agent key acts as. A cookie of any kind rules the key out.
+pub fn signed_in(r: Request) -> Option<User> needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let .Some(token) = session_token(r) else { return if r.header("cookie").is_some() { .None } else { agent_key_user(r)? } }
+    let hash = token_hash(token)
+    let now = now_ms()
+    let row = sql"SELECT ${sql.frag(USER)} FROM sessions JOIN users ON users.id = sessions.user_id WHERE users.deactivated = 0 AND sessions.token_hash = $hash AND sessions.expires_at > $now".query_opt<UserRow>()?
+    match row { .Some(u) => .Some(u.public()), .None => .None }
+}
+
+pub fn session_cookie(token: str, seconds: i64, secure: bool) -> str {
+    "nanime_session=$token; Path=/; HttpOnly; SameSite=Strict; Max-Age=$seconds; Priority=High${if secure { "; Secure" } else { "" }}"
+}
+
+/// Starts a session and adds its cookie to `reply`.
+pub fn start_session(move reply: Reply, user: i64, secure: bool) -> Reply needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error, std.os.Errno } {
+    let token = random_token(32)?
+    let hash = token_hash(token)
+    let now = now_ms()
+    let _ = sql"INSERT INTO sessions (token_hash, user_id, expires_at, created_at) VALUES ($hash, $user, ${now + SESSION_MS}, $now)".exec()?
+    reply.with("set-cookie", session_cookie(token, SESSION_MS / 1000, secure))
+}
+
+@derive(Copy)
+pub struct Attempt { pub count: u64, pub reset_at: i64 }
+
+/// Failed tries by key, each forgotten when its window ends.
+pub struct Attempts { priv by: Map<str, Attempt> }
+
+pub fn Attempts.new() -> Attempts { Attempts { by: Map.new() } }
+pub fn Attempts.over(a: Attempts, key: str, limit: u64, now: i64) -> bool { a.by.lookup(key) is .Some(t) && t.reset_at > now && t.count >= limit }
+pub fn Attempts.add(mut a: Attempts, key: str, now: i64) {
+    let next = match a.by.lookup(key) { .Some(t) if t.reset_at > now => Attempt { count: t.count + 1, reset_at: t.reset_at }, _ => Attempt { count: 1, reset_at: now + 900_000 } }
+    a.by.insert(key.clone(), next)
+    if a.by.len() > 10_000 { let _ = a.by.shift_remove(a.by.keys_view()[0].clone()) }
+}
+pub fn Attempts.clear(mut a: Attempts, key: str) { let _ = a.by.shift_remove(key) }
+
+test "tries count per key until their window ends" {
+    let a = Attempts.new()
+    for _ in 0..5 { a.add("x", 1000) }
+    assert a.over("x", 5, 2000) && !a.over("y", 5, 2000)
+    assert !a.over("x", 5, 901_000)
+    a.add("x", 901_000)
+    assert !a.over("x", 5, 901_001)
+}
+
+/// The tries every worker counts together.
+pub shareable service Tries {
+    fn over(key: str, limit: u64, now: i64) -> bool
+    fn add(key: str, now: i64)
+    fn clear(key: str)
+}
+
+pub layer Tries.Memory: Tries {
+    let tries: std.sync.Mutex<Attempts> = std.sync.Mutex.new(Attempts.new())
+
+    fn over(key: str, limit: u64, now: i64) -> bool { tries.with { mut a => a.over(key, limit, now) } }
+    fn add(key: str, now: i64) { tries.with { mut a => a.add(key, now) } }
+    fn clear(key: str) { tries.with { mut a => a.clear(key) } }
+}
+
+priv fn account_key(address: str, name: str) -> str { "account:$address\0${std.text.lower(name)}" }
+
+priv fn failed_before(address: str, name: str) -> bool needs { Tries, std.sys.Clock } {
+    let now = now_ms()
+    Tries.over("client:$address", 50, now) || Tries.over(account_key(address, name), 5, now)
+}
+priv fn note_failure(address: str, name: str) needs { Tries, std.sys.Clock } {
+    let now = now_ms()
+    Tries.add("client:$address", now)
+    Tries.add(account_key(address, name), now)
+}
+priv fn forget_failures(address: str, name: str) needs { Tries } { Tries.clear("client:$address"); Tries.clear(account_key(address, name)) }
+
+/// Letters, digits, `_` and `-`, 2 to 32 of them.
+pub fn valid_username(name: str) -> bool {
+    let n: u64 = 0
+    for c in name.chars() { if !(std.text.is_alphanumeric(c) || c == '_' || c == '-') { return false }; n += 1 }
+    n >= 2 && n <= 32
+}
+
+/// Characters as JavaScript counts them, so limits stay the same.
+pub fn js_len(s: str) -> u64 {
+    let n: u64 = 0
+    for c in s.chars() { n += if c > 65_535 { 2 } else { 1 } }
+    n
+}
+
+pub fn valid_password(p: str) -> bool { let n = js_len(p); n >= 15 && n <= 256 }
+
+@derive(std.Json)
+priv struct Credentials { username: str, password: str }
+@derive(std.Json)
+priv struct SetupBody { username: str, password: str, @std.Json(rename: "setupToken") setup_token: str }
+@derive(std.Json)
+priv struct AudioBody { @std.Json(rename: "audioLanguage") audio: std.json.Value }
+
+pub fn body_as<T: std.Json>(r: Request) -> T fails { Refused } { std.json.decode_bytes<T>(r.body) ?? fail invalid() }
+pub struct Refused { pub status: u16, pub why: str }
+pub fn invalid() -> Refused { Refused { status: 400, why: "Invalid request" } }
+pub fn refused(status: u16, why: str) -> Refused { Refused { status, why: why.clone() } }
+
+priv fn log_in(r: Request, address: str, site: Site) -> Reply needs { Tries, sql.Db, std.sys.Clock, std.sys.Random } fails { Refused, sql.Error, std.os.Errno, std.crypto.Argon2Error } {
+    let b = body_as<Credentials>(r)?
+    let wrong = refused(401, "Invalid username or password")
+    if !valid_username(b.username) || b.password == "" || js_len(b.password) > 256 { fail wrong }
+    if failed_before(address, b.username) { fail refused(429, "Too many attempts; try again later") }
+    let found = user_named(b.username)?
+    let stored: Option<str> = match found { .Some(u) => u.password_hash.clone(), .None => .None }
+    // A made-up name takes as long to refuse as a real one.
+    let ok = password_matches(b.password, stored ?? site.dummy_hash)
+    let .Some(u) = found else { note_failure(address, b.username); fail wrong }
+    // The password may have changed while this one was checked.
+    let still: Option<str> = match user_by_id(u.id)? { .Some(now) => now.password_hash.clone(), .None => .None }
+    if !ok || stored.is_none() || still != stored { note_failure(address, b.username); fail wrong }
+    forget_failures(address, b.username)
+    start_session(Reply.json(u.public()), u.id, site.secure_cookies)?
+}
+
+pub fn sign_out_everywhere(user: i64) needs { sql.Db } fails { sql.Error } {
+    let _ = sql"DELETE FROM sessions WHERE user_id = $user".exec()?
+    let _ = sql"DELETE FROM device_logins WHERE user_id = $user".exec()?
+    let _ = sql"DELETE FROM anilist_oauth_states WHERE user_id = $user".exec()?
+}
+
+/// Uses up an invite, or a reset link that hasn't expired.
+priv fn redeem(user: i64, link: str, hash: str, now: i64) -> bool needs { sql.Db } fails { sql.Error } {
+    sql.tx_write({ tx => provide { sql.InTx(tx.id()) } {
+        let n = sql"UPDATE users SET setup_token_hash = NULL, reset_expires_at = NULL, password_hash = $hash WHERE id = $user AND deactivated = 0 AND setup_token_hash = $link AND (password_hash IS NULL OR reset_expires_at > $now)".exec()?
+        if n == 1 { sign_out_everywhere(user)? }
+        n == 1
+    } })?
+}
+
+priv fn set_up(r: Request, address: str, site: Site) -> Reply needs { Tries, sql.Db, std.sys.Clock, std.sys.Random } fails { Refused, sql.Error, std.os.Errno, std.crypto.Argon2Error } {
+    let b = body_as<SetupBody>(r)?
+    if !valid_username(b.username) || !valid_password(b.password) || js_len(b.setup_token) > 256 { fail refused(400, "Password must be 15–256 characters") }
+    if failed_before(address, b.username) { fail refused(429, "Too many attempts; try again later") }
+    let found = user_named(b.username)?
+    let hash = token_hash(b.setup_token)
+    let good = found is .Some(u) && (u.password_hash.is_none() || (u.reset_expires_at ?? 0) > now_ms()) && u.setup_token_hash is .Some(link) && std.crypto.ct_eq(link, hash)
+    let .Some(u) = found else { note_failure(address, b.username); fail refused(401, "Invalid account or setup code") }
+    if !good { note_failure(address, b.username); fail refused(401, "Invalid account or setup code") }
+    let password = hash_password(b.password, std.sys.Random.bytes(32)?)?
+    if !redeem(u.id, hash, password, now_ms())? { fail refused(409, "Password setup is no longer available") }
+    forget_failures(address, b.username)
+    start_session(Reply.json(u.public()), u.id, site.secure_cookies)?
+}
+
+priv fn log_out(r: Request, secure: bool) -> Reply needs { sql.Db } fails { sql.Error } {
+    if session_token(r) is .Some(token) { let hash = token_hash(token); let _ = sql"DELETE FROM sessions WHERE token_hash = $hash".exec()? }
+    Reply.empty(204).with("set-cookie", session_cookie("", 0, secure))
+}
+
+priv fn set_audio(r: Request) -> Reply needs { sql.Db, std.sys.Clock, std.sys.Random } fails { Refused, sql.Error, std.os.Errno, std.crypto.Argon2Error } {
+    let b = body_as<AudioBody>(r)?
+    let audio = b.audio.as_str()
+    if !b.audio.is_null() && known_audio(audio).is_none() { fail invalid() }
+    let user = signed_in(r)? ?? fail refused(401, "Unauthorized")
+    let _ = sql"UPDATE users SET preferred_audio_language = $audio WHERE id = ${user.id}".exec()?
+    Reply.json(User { audio, ..user })
+}
+
+/// Everything under `/api/auth/` but AniList.
+pub fn auth_reply(r: Request, site: Site) -> Reply needs { Tries, sql.Db, std.sys.Clock, std.sys.Random } fails { Refused, sql.Error, std.os.Errno, std.crypto.Argon2Error } {
+    let address = client_address(r, site.trust_proxy)
+    match (r.method, r.path) {
+        (.Get, "/api/auth/me") => Reply.json(signed_in(r)?),
+        (.Post, "/api/auth/setup") => set_up(r, address, site)?,
+        (.Post, "/api/auth/login") => log_in(r, address, site)?,
+        (.Post, "/api/auth/logout") => log_out(r, site.secure_cookies)?,
+        (.Put, "/api/auth/preferences") => set_audio(r)?,
+        _ => device_reply(r, address, site)? ?? Reply.text(405, "Method not allowed"),
+    }
+}
+
+/// The reply that signs a TV in as `user`.
+pub fn approved_device(user: i64, secure: bool) -> Reply needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error, std.os.Errno } {
+    let .Some(u) = user_by_id(user)? else { return Reply.json(DeviceState { status: "expired" }) }
+    start_session(Reply.json(DeviceState { status: "approved", user: .Some(u.public()) }), user, secure)?
+}

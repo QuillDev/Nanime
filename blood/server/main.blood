@@ -8,16 +8,42 @@ priv struct Missing { name: str }
 priv fn setting(name: str, otherwise: str) -> str needs { std.sys.Env } { std.sys.Env.var(name) ?? otherwise.clone() }
 
 pub fn main() -> u8 {
-    provide { std.sys.Host, std.tasks.PoolTasks, nako_sqlite.C, C } {
+    provide { std.sys.Host, std.tasks.PoolTasks, nako_sqlite.C, C, Tries.Memory } {
         try { run()?; 0 } catch {
             Missing { name } => { std.sys.Stdio.eprintln("nanime: set $name"); 2 }
             std.sys.IoError { path, kind } => { std.sys.Stdio.eprintln("nanime stopped: $kind $path"); 1 }
+            SetupTokenMissing {} => { std.sys.Stdio.eprintln("nanime: NANIME_ADMIN_SETUP_TOKEN is required for initial setup"); 2 }
+            SetupTokenShort {} => { std.sys.Stdio.eprintln("nanime: NANIME_ADMIN_SETUP_TOKEN must contain at least 32 characters"); 2 }
+            std.os.Errno { code } => { std.sys.Stdio.eprintln("nanime stopped: system error $code"); 1 }
+            std.crypto.Argon2Error.InvalidParallelism => 1,
             std.Malformed { .. } => { std.sys.Stdio.eprintln("nanime: HOST isn't an address"); 2 }
+            _ => { std.sys.Stdio.eprintln("nanime stopped: the database can't be opened or upgraded"); 1 }
         }
     }
 }
 
-priv fn run() needs { C, std.sys.Host, std.tasks.Tasks } fails { Missing, std.sys.IoError, std.Malformed } {
+priv fn read_site() -> Site needs { std.sys.Env, std.sys.Process, std.sys.Random, std.sys.Fs } fails { Missing, std.sys.IoError, std.os.Errno, std.crypto.Argon2Error } {
+    let secure = setting("NANIME_SECURE_COOKIES", "true") != "false"
+    let given = setting("NANIME_PUBLIC_ORIGIN", "")
+    let origin = if given == "" { "" } else { valid_origin(given, secure) ?? fail Missing { name: "NANIME_PUBLIC_ORIGIN to an exact origin compatible with cookie security" } }
+    let here = std.sys.Fs.resolve(".")?
+    Site {
+        database: setting("NANIME_DATABASE", "$here/.nanime.sqlite"), media: setting("MEDIA_DIR", "$here/media"), dist: setting("NANIME_DIST", "$here/dist"),
+        origin, secure_cookies: secure, trust_proxy: setting("NANIME_TRUST_PROXY", "") == "true", release_dir: setting("NANIME_ANDROID_RELEASE_DIR", ""),
+        dummy_hash: hash_password(random_token(32)?, std.sys.Random.bytes(32)?)?, program: std.sys.Process.self_path()?,
+    }
+}
+
+/// Upgrades the database before anyone is served.
+priv fn prepare(site: Site, token: str) needs { nako_sqlite.C, std.sys.Clock } fails { sql.Error, SetupTokenMissing, SetupTokenShort } {
+    provide { nako_sqlite.Open(site.database) } {
+        let now = now_ms()
+        migrate(token, now)?
+        let _ = sql"DELETE FROM sessions WHERE expires_at <= $now".exec()?
+    }
+}
+
+priv fn run() needs { C, nako_sqlite.C, Tries, std.sys.Host, std.tasks.Tasks } fails { Missing, std.sys.IoError, std.Malformed, sql.Error, SetupTokenMissing, SetupTokenShort, std.os.Errno, std.crypto.Argon2Error } {
     let port = std.num.parse_u64(setting("PORT", "8096")) ?? fail Missing { name: "PORT to a number" }
     if port > 65_535 { fail Missing { name: "PORT to a port number" } }
     // Before any thread starts, so every thread leaves these signals to the watcher.
@@ -27,6 +53,8 @@ priv fn run() needs { C, std.sys.Host, std.tasks.Tasks } fails { Missing, std.sy
     defer { std.sys.Poll.close(mut poll) ?? () }
     let waker = poll.waker(wake_token())?
     defer std.sys.Waker.release(move waker)
+    let site = read_site()?
+    prepare(site, setting("NANIME_ADMIN_SETUP_TOKEN", ""))?
     let jobs: std.sync.Channel<Job> = std.sync.Channel.unbounded()
     defer std.sync.Channel.release(move jobs)
     let done: std.sync.Channel<Done> = std.sync.Channel.unbounded()
@@ -35,17 +63,22 @@ priv fn run() needs { C, std.sys.Host, std.tasks.Tasks } fails { Missing, std.sy
         let crew: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear()
         defer Vec.drain_with(move crew, { move w => w.join_ok() })
         defer jobs.close()
-        for _ in 0..WORKERS { crew.push_linear(fork { work(jobs, done, waker) }) }
+        for _ in 0..WORKERS { crew.push_linear(fork { work(jobs, done, waker, site) }) }
         serve(setting("HOST", "127.0.0.1"), port.to_u16(), mut poll, signals, jobs, done)?
     }
 }
 
-priv fn work(jobs: std.sync.Channel<Job>, done: std.sync.Channel<Done>, waker: std.sys.Waker) {
-    while (try jobs.recv()).ok() is .Some(job) {
-        let head_only = job.request.method is .Head
-        let _ = done.send(Done { conn: job.conn, reply: answer(job.request), head_only, keep: job.keep })
-        waker.wake()
-    }
+/// Each worker has a database connection of its own, so one's transaction never blocks another's reads.
+priv fn work(jobs: std.sync.Channel<Job>, done: std.sync.Channel<Done>, waker: std.sys.Waker, site: Site)
+    needs { nako_sqlite.C, Tries, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio }
+{
+    try {
+        provide { nako_sqlite.Open(site.database) } {
+            while (try jobs.recv()).ok() is .Some(job) {
+                let head_only = job.request.method is .Head
+                let _ = done.send(Done { conn: job.conn, reply: answer(job.request, site), head_only, keep: job.keep })
+                waker.wake()
+            }
+        }
+    } catch { _ => std.sys.Stdio.eprintln("nanime: a worker couldn't open the database") }
 }
-
-pub fn answer(r: Request) -> Reply { Reply.text(404, "Not found ${r.path}") }
