@@ -6,10 +6,22 @@ pub fn form_text(fields: [(str, str)]) -> str {
     let out = ""
     for f in fields {
         if out != "" { out.push("&") }
-        std.url.push_query(mut out, f.0, f.1)
+        out.push("${form_word(f.0)}=${form_word(f.1)}")
     }
     out
 }
+
+/// What `std.url.encode_form` writes. That one keeps a test from being reused.
+priv fn form_word(text: str) -> str {
+    let out = std.bytes.Bytes.new()
+    for b in std.bytes.of_str(text) {
+        if std.text.is_ascii_alnum(b) || b == '-' || b == '.' || b == '_' || b == '*' { out.push_byte(b) }
+        else if b == ' ' { out.push_byte('+') }
+        else { out.push_byte('%'); out.push_byte(HEX[(b >> 4).to_u64()]); out.push_byte(HEX[(b & 15).to_u64()]) }
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+priv const HEX: [u8; 16] = ['0', '1', '2', '3', '4', '5', '6', '7', '8', '9', 'A', 'B', 'C', 'D', 'E', 'F']
 
 test "form fields are kept apart and escaped" { assert form_text([("a", "1|2"), ("b", "x&y")]) == "a=1%7C2&b=x%26y" }
 

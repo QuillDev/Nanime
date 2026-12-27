@@ -131,7 +131,7 @@ priv fn word_at(v: std.json.Value, key: str) -> str { member(v, key).as_str() ??
 priv fn flag_at(v: std.json.Value, key: str) -> bool { member(v, key) == .Bool(true) }
 
 /// The anime sources a repository offers in JavaScript. Dart ones need Mangayomi itself. None when it isn't an index.
-priv fn read_index(text: str, repo: str) -> Option<Vec<Indexed>> {
+priv fn read_index(text: str, repo: str, resolve: fn(str, str) -> Option<str>) -> Option<Vec<Indexed>> {
     let all = (try std.json.Value.parse(text)).ok() ?? return .None
     if !all.is_array() { return .None }
     let out: Vec<Indexed> = []
@@ -139,21 +139,25 @@ priv fn read_index(text: str, repo: str) -> Option<Vec<Indexed>> {
         let e = item(all, i)
         let anime = member(e, "itemType").as_u64() == .Some(1) || ((try e.get("itemType")).is_err() && member(e, "isManga") == .Bool(false))
         if !anime || member(e, "sourceCodeLanguage").as_u64() != .Some(1) || word_at(e, "sourceCodeUrl") == "" { continue }
-        let code = std.url.resolve(repo, word_at(e, "sourceCodeUrl")) ?? continue
+        let code = resolve(repo, word_at(e, "sourceCodeUrl")) ?? continue
         let id = if member(e, "id") == .Null { word_at(e, "name") } else { value_text(member(e, "id")) }
         let icon = word_at(e, "iconUrl")
         let info = Info { id: if member(e, "id").is_number() { member(e, "id") } else { std.json.Value.from_u64(0) }, name: word_at(e, "name"), base_url: word_at(e, "baseUrl"), api_url: word_at(e, "apiUrl"), lang: word_at(e, "lang"), full: flag_at(e, "isFullData"), cloudflare: flag_at(e, "hasCloudflare"), date_format: word_at(e, "dateFormat"), date_locale: word_at(e, "dateFormatLocale"), params: word_at(e, "additionalParams"), notes: word_at(e, "notes") }
-        out.push(Indexed { view: Offered { id: "$repo#$id", repo_url: repo.clone(), name: member(e, "name").as_str() ?? "Unnamed source", lang: word_at(e, "lang"), version: member(e, "version").as_str() ?? "0", icon_url: if icon == "" { .None } else { .Some(icon) }, nsfw: flag_at(e, "isNsfw"), installed: .None }, code_url: code.text.clone(), info: std.json.encode(info) })
+        out.push(Indexed { view: Offered { id: "$repo#$id", repo_url: repo.clone(), name: member(e, "name").as_str() ?? "Unnamed source", lang: word_at(e, "lang"), version: member(e, "version").as_str() ?? "0", icon_url: if icon == "" { .None } else { .Some(icon) }, nsfw: flag_at(e, "isNsfw"), installed: .None }, code_url: code, info: std.json.encode(info) })
     }
     .Some(out)
 }
 
+priv fn resolved(base: str, link: str) -> Option<str> { match (try std.url.resolve(base, link)) { .Ok(u) => .Some(u.text.clone()), .Err(_) => .None } }
+/// A whole link, or a file in the folder `base` is in, for the test.
+priv fn beside(base: str, link: str) -> Option<str> { if link.contains("://") { .Some(link.clone()) } else { .Some("${base[..(base.rfind("/") ?? 0)]}/$link") } }
+
 test "a repository offers its anime sources written in JavaScript" {
     let text = "[{\"id\":7,\"name\":\"A\",\"lang\":\"en\",\"version\":\"0.1\",\"itemType\":1,\"sourceCodeLanguage\":1,\"sourceCodeUrl\":\"src/a.js\",\"iconUrl\":\"\"},{\"id\":8,\"itemType\":1,\"sourceCodeLanguage\":0,\"sourceCodeUrl\":\"b.dart\"},{\"id\":9,\"itemType\":0,\"sourceCodeLanguage\":1,\"sourceCodeUrl\":\"c.js\"},{\"name\":\"Old\",\"isManga\":false,\"sourceCodeLanguage\":1,\"sourceCodeUrl\":\"https://x.example/d.js\"}]"
-    let found = read_index(text, "https://r.example/repo/index.json") ?? []
+    let found = read_index(text, "https://r.example/repo/index.json", beside) ?? []
     assert found.len() == 2 && found[0].view.id == "https://r.example/repo/index.json#7" && found[0].code_url == "https://r.example/repo/src/a.js" && found[0].view.icon_url.is_none()
     assert found[1].view.id == "https://r.example/repo/index.json#Old" && found[1].view.version == "0" && found[1].code_url == "https://x.example/d.js"
-    assert read_index("{}", "https://r.example/").is_none() && read_index("<html>", "https://r.example/").is_none()
+    assert read_index("{}", "https://r.example/", beside).is_none() && read_index("<html>", "https://r.example/", beside).is_none()
 }
 
 priv fn download_text(url: str, what: str, site: Site) -> str needs { Online } fails { Refused } {
@@ -169,7 +173,7 @@ priv fn repo_index(repo: str, fresh: bool, site: Site) -> Vec<Indexed> needs { O
     let key = "source index:$repo"
     let kept: Option<str> = if fresh { .None } else { Memory.kept(key, now) }
     let text = kept.clone() ?? download_text(repo, "the repository index", site)?
-    let found = read_index(text, repo) ?? fail refused(400, "That link isn't a Mangayomi repository index (a JSON list of sources)")
+    let found = read_index(text, repo, resolved) ?? fail refused(400, "That link isn't a Mangayomi repository index (a JSON list of sources)")
     if kept.is_none() { Memory.keep(key, text, now, now + KEEP_INDEX_MS) }
     found
 }

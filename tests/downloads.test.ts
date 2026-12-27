@@ -237,6 +237,9 @@ test("refuses taken names, non-HTTP links, non-video names, and non-admins", asy
   expect(await addStatus(target, SHOW, [twice, twice])).toBe(409);
   expect(await addStatus(target, SHOW, [{ kind: "file", url: "file:///etc/passwd", fileName: "a.mkv" }])).toBe(400);
   expect(await addStatus(target, SHOW, [fileItem(site, "/ep.mkv", "notes.txt")])).toBe(400);
+  for (const magnet of ["magnet:?dn=x", "https://example.com/?xt=urn:btih:abab"]) {
+    expect(await addStatus(target, SHOW, [{ kind: "torrent", magnet }])).toBe(400);
+  }
   expect(await addStatus(target, "", [episode])).toBe(400);
   expect(await addStatus(target, "../outside", [episode])).toBe(400);
   const viewer = await viewerCookie(target);
@@ -286,3 +289,11 @@ test("direct downloads stay listed while qBittorrent is unreachable", async () =
   expect(torrentError).toBe("Could not reach qBittorrent");
   expect(downloads.map((download) => download.name)).toEqual([`${SHOW} - 01.mkv`]);
 }, 60_000);
+
+test("pictures are only taken from the sites that supply them", async () => {
+  const { target } = await start();
+  const art = (picture: string): Promise<number> => statusOf(target.request(`/api/art?src=${encodeURIComponent(picture)}&w=320`));
+  expect(await art("https://untrusted.example/2.jpg")).toBe(400);
+  expect(await art("http://artworks.thetvdb.com/1.jpg")).toBe(400);
+  expect(await art("https://artworks.thetvdb.com@untrusted.example/1.jpg")).toBe(400);
+});

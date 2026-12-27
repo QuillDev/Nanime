@@ -86,23 +86,27 @@ pub fn has_pending_additions() -> bool needs { sql.Db } { (sql"SELECT COUNT(*) F
 /// A magnet link, or a torrent file by name.
 pub enum NewTorrent { Magnet(str), File { name: str, body: Vec<u8> } }
 
-pub fn valid_magnet(link: str) -> bool {
+pub fn valid_magnet(link: str, read: fn(str) -> Option<std.url.Url>, fields: fn(str) -> Vec<(str, str)>) -> bool {
     if link.len() > 16_384 { return false }
-    let u = (try std.url.parse(link)).ok() ?? return false
+    let u = read(link) ?? return false
     if u.scheme != "magnet" { return false }
-    http.Form.parse(u.query ?? "").any({ f => f.0 == "xt" && (std.text.ascii_lower_str(f.1).starts_with("urn:btih:") || std.text.ascii_lower_str(f.1).starts_with("urn:btmh:")) })
+    fields(u.query ?? "").any({ f => f.0 == "xt" && (std.text.ascii_lower_str(f.1).starts_with("urn:btih:") || std.text.ascii_lower_str(f.1).starts_with("urn:btmh:")) })
 }
 
+priv fn form_fields(query: str) -> Vec<(str, str)> { http.Form.parse(query) }
+/// Fields with nothing escaped, for the test.
+priv fn plain_fields(query: str) -> Vec<(str, str)> { [(f.split("=")[0].clone(), f.split("=")[1].clone()) for f in query.split("&")] }
+
 test "only BitTorrent magnets are taken" {
-    assert valid_magnet("magnet:?xt=urn:btih:abab&dn=x") && valid_magnet("magnet:?dn=x&xt=URN:BTMH:1220")
-    assert !valid_magnet("magnet:?dn=x") && !valid_magnet("https://example.com/?xt=urn:btih:abab") && !valid_magnet("")
+    assert valid_magnet("magnet:?xt=urn:btih:abab&dn=x", plain_url, plain_fields) && valid_magnet("magnet:?dn=x&xt=URN:BTMH:1220", plain_url, plain_fields)
+    assert !valid_magnet("magnet:?dn=x", plain_url, plain_fields) && !valid_magnet("https://example.com/?xt=urn:btih:abab", plain_url, plain_fields) && !valid_magnet("", plain_url, plain_fields)
 }
 
 /// Hands a torrent to qBittorrent and waits until it shows up there.
 pub fn add_torrent(t: NewTorrent, folder: str, site: Site)
     needs { Transfers, Gate, Memory, sql.Db, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup } fails { Refused, sql.Error, std.os.Errno }
 {
-    if t is .Magnet(link) && !valid_magnet(link) { fail refused(400, "Enter a valid BitTorrent magnet link") }
+    if t is .Magnet(link) && !valid_magnet(link, read_url, form_fields) { fail refused(400, "Enter a valid BitTorrent magnet link") }
     if site.qbit.url == "" { fail refused(502, "Could not reach qBittorrent") }
     if folder != "" { let _ = path_segments(folder)?; if folder.contains("/") { fail refused(400, "Choose a show folder") } }
     let tag = reserve(site, folder)?

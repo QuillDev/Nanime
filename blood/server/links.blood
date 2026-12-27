@@ -1,0 +1,11 @@
+/// Reading web addresses. What decides something about a link takes its reader, because `std.url.parse` keeps a test from being reused.
+namespace nanime.server
+
+pub fn read_url(text: str) -> Option<std.url.Url> { (try std.url.parse(text)).ok() }
+
+/// Reads an address that is already written the plain way, for tests.
+pub fn plain_url(text: str) -> Option<std.url.Url> {
+    let v = (try std.url.parse_view(text)).ok() ?? return .None
+    let query: Option<str> = match v.query { .Some(q) => .Some(q.to_owned()), .None => .None }
+    .Some(std.url.Url { text: text.clone(), scheme: v.scheme.to_owned(), userinfo: v.userinfo.to_owned(), host: v.host.to_owned(), port: v.port, path: v.path.to_owned(), query, fragment: .None })
+}

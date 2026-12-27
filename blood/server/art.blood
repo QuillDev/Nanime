@@ -35,7 +35,7 @@ priv fn make_art(source: str, width: i64, target: str) -> bool needs { Web, Memo
 pub fn art_reply(r: Request, site: Site) -> Reply needs { Web, Memory, std.sys.Fs, std.sys.Clock, std.sys.Process } fails { Refused } {
     let source = r.param("src") ?? ""
     let width = std.num.parse_i64(r.param("w") ?? "") ?? 0
-    if !is_art_url(source) || !is_art_width(width) { fail refused(400, "Unsupported image") }
+    if !is_art_url(source, read_url) || !is_art_width(width) { fail refused(400, "Unsupported image") }
     let href = match (try std.url.parse(source)) { .Ok(u) => u.text.clone(), .Err(_) => fail refused(400, "Unsupported image") }
     let target = "${site.cache}/art/${token_hash("1\0$href\0$width")[..40]}.webp"
     if whole_file(target).is_none() {

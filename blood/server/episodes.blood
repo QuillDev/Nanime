@@ -9,8 +9,8 @@ priv struct EpisodesRow { providers: str, payload: str }
 priv const ART_HOSTS: [str; 5] = ["s4.anilist.co", "static.tvmaze.com", "img1.ak.crunchyroll.com", "artworks.thetvdb.com", "image.tmdb.org"]
 
 /// Only pictures from these sites are fetched or shown.
-pub fn is_art_url(source: str) -> bool {
-    let u = (try std.url.parse(source)).ok() ?? return false
+pub fn is_art_url(source: str, read: fn(str) -> Option<std.url.Url>) -> bool {
+    let u = read(source) ?? return false
     if u.scheme != "https" || u.port.is_some() { return false }
     for h in ART_HOSTS { if h == u.host { return true } }
     false
@@ -80,7 +80,7 @@ pub fn merge_episodes(list: Vec<StreamingEpisode>, found: Vec<NamedEpisode>) -> 
 }
 
 /// ani.zip keys specials `S1`. Only numbered episodes count.
-priv fn read_anizip(body: [u8]) -> Option<Vec<NamedEpisode>> {
+priv fn read_anizip(body: [u8], read: fn(str) -> Option<std.url.Url>) -> Option<Vec<NamedEpisode>> {
     let v = (try std.json.Value.parse_bytes(body)).ok() ?? return .None
     let out: Vec<NamedEpisode> = []
     let list = v.get_view("episodes") ?? return .Some(out)
@@ -91,7 +91,7 @@ priv fn read_anizip(body: [u8]) -> Option<Vec<NamedEpisode>> {
             let named: Option<str> = match values[i].get_view("title") { .Some(t) => match t.get_view("en") { .Some(en) => en.as_str(), .None => .None }, .None => .None }
             let shown: Option<str> = match values[i].get_view("image") { .Some(p) => p.as_str(), .None => .None }
             let title = episode_title(named)
-            let thumbnail: Option<str> = match shown { .Some(p) => if is_art_url(std.text.trim(p)) { .Some(std.text.trim(p)) } else { .None }, .None => .None }
+            let thumbnail: Option<str> = match shown { .Some(p) => if is_art_url(std.text.trim(p), read) { .Some(std.text.trim(p)) } else { .None }, .None => .None }
             if title.is_some() || thumbnail.is_some() { out.push(NamedEpisode { number, title, thumbnail, source: "ani.zip" }) }
         }
     }
@@ -103,7 +103,7 @@ test "ani.zip fills what AniList lacks and never replaces it" {
     let body = """
         {"episodes":{"2":{"title":{"en":"Episode 2 - Second"},"image":"https://untrusted.example/2.jpg"},"1":{"title":{"en":"First"},"image":"https://artworks.thetvdb.com/1.jpg"},"S1":{"title":{"en":"Special"}},"3":{"title":null,"image":null}}}
         """
-    let found = read_anizip(std.bytes.of_str(body)) ?? []
+    let found = read_anizip(std.bytes.of_str(body), plain_url) ?? []
     let has: Vec<StreamingEpisode> = [StreamingEpisode { title: "Episode 1 - Kept", thumbnail: .None, site: "Crunchyroll" }, StreamingEpisode { title: "Trailer", thumbnail: .None, site: "YouTube" }]
     let all = merge_episodes(has, found)
     assert all.len() == 3 && all[0].title == "Episode 1 - Kept" && all[0].thumbnail == .Some("https://artworks.thetvdb.com/1.jpg") && all[0].site == "Crunchyroll"
@@ -130,7 +130,7 @@ priv fn ask_anizip(id: i64) -> Option<Vec<NamedEpisode>> needs { Web, Memory, sq
     let sent = Web.send(web_request(.Get, "https://api.ani.zip/mappings?anilist_id=$id", 8000))
     let now = now_ms()
     let status: u16 = match sent { .Some(r) => r.status, .None => 0 }
-    let found: Option<Vec<NamedEpisode>> = match sent { .Some(r) => if r.status == 404 { .Some([]) } else if r.is_ok() { read_anizip(r.body) } else { .None }, .None => .None }
+    let found: Option<Vec<NamedEpisode>> = match sent { .Some(r) => if r.status == 404 { .Some([]) } else if r.is_ok() { read_anizip(r.body, read_url) } else { .None }, .None => .None }
     let .Some(list) = found else {
         let retry: Option<u64> = match sent { .Some(r) => r.retry_after_secs(), .None => .None }
         let wait = cooldown(if status == 0 || status < 300 { 502 } else { status }, retry)

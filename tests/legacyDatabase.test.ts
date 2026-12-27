@@ -1,7 +1,10 @@
 import { Database } from "bun:sqlite";
 import { expect, test } from "bun:test";
 import { join } from "node:path";
-import { startLibraryTestServer, writeLibraryFixture } from "./testServer.ts";
+import { startLibraryTestServer, statusOf, writeLibraryFixture } from "./testServer.ts";
+
+/** Bun wrote this for the password "abcdefghijklmnopq". */
+const BUN_HASH = "$argon2id$v=19$m=65536,t=2,p=1$1HDTFUshf/4UztB077ASi8WfC5jAwg11UCl4JCMYxn0$pyB23doktl2RCm/pcqOeEncHVDgXwp+YBAbWAJMlgr8";
 
 /** A database file as single-user Nanime wrote it, before accounts and job progress existed. */
 async function writeLegacyDatabase(media: string): Promise<void> {
@@ -12,6 +15,7 @@ async function writeLegacyDatabase(media: string): Promise<void> {
     password_hash TEXT, is_admin INTEGER NOT NULL DEFAULT 0, created_at INTEGER NOT NULL
   )`);
   database.run("INSERT INTO users (username, is_admin, created_at) VALUES ('admin', 1, 1)");
+  database.run("INSERT INTO users (username, password_hash, created_at) VALUES ('bun-user', ?, 1)", [BUN_HASH]);
   database.run(`CREATE TABLE playback_progress (
     rel TEXT PRIMARY KEY, position REAL NOT NULL, duration REAL NOT NULL, completed INTEGER NOT NULL, updated_at INTEGER NOT NULL
   )`);
@@ -39,6 +43,18 @@ test("a database file from before accounts opens with its watch progress and tra
     expect(await transcodes.json()).toMatchObject([
       { id: "old-job", status: "failed", error: "encoder crashed", progress: 0, speed: 0, startedAt: null, originalDeleted: false },
     ]);
+  } finally {
+    await server.close();
+  }
+});
+
+test("a password hash Bun wrote still opens, and only with its password", async () => {
+  const server = await startLibraryTestServer(writeLegacyDatabase);
+  const login = (password: string): Promise<Response> =>
+    server.request("/api/auth/login", { method: "POST", json: { username: "bun-user", password }, cookie: null });
+  try {
+    expect(await statusOf(login("abcdefghijklmnopr"))).toBe(401);
+    expect(await statusOf(login("abcdefghijklmnopq"))).toBe(200);
   } finally {
     await server.close();
   }
