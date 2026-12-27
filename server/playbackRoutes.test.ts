@@ -3,7 +3,7 @@ import { copyFile, mkdir, readFile, rm, stat, utimes, writeFile } from "node:fs/
 import { join } from "node:path";
 import type { ShowTrackPreferences } from "../shared/audioLanguage.ts";
 import { startLibraryTestServer, statusOf, viewerCookie, type LibraryTestServer } from "./libraryFilesTestServer.ts";
-import { firstVideoPacket, makeClip, probeStreams } from "./testMedia.ts";
+import { firstVideoPacket, makeClip, probeStreams, run } from "./testMedia.ts";
 import { withTemporaryDirectory } from "./testProcess.ts";
 
 const H264 = "Clip Show/Clip Show - 01.mkv";
@@ -358,3 +358,47 @@ test("per-show audio and subtitle preferences persist per user and steer subsequ
   const afterRestart = await hlsAudio({ path: H264 });
   expect(afterRestart.language).toBe("jpn");
 }, 60_000);
+
+const STYLED = `[Script Info]
+ScriptType: v4.00+
+PlayResX: 640
+PlayResY: 360
+
+[V4+ Styles]
+Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding
+Style: Default,Geist,20,&H00FFFFFF,&H000000FF,&H00000000,&H00000000,0,0,0,0,100,100,0,0,1,1,0,2,10,10,10,1
+
+[Events]
+Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
+Dialogue: 0,0:00:00.50,0:00:02.00,Default,,0,0,0,,{\\pos(500,20)}Lantern Street
+`;
+
+test("styled subtitles keep their placement and come with only the attached fonts they use", async () => {
+  const directory = join(target().media, "Sign Show");
+  const episode = "Sign Show/Sign Show - 01.mkv";
+  const fonts = join(import.meta.dir, "../clients/assets");
+  await mkdir(directory);
+  await makeClip(join(directory, "plain.mkv"), { seconds: 3 });
+  await writeFile(join(directory, "signs.ass"), STYLED);
+  await run([
+    "ffmpeg", "-nostdin", "-loglevel", "error", "-i", join(directory, "plain.mkv"), "-i", join(directory, "signs.ass"),
+    "-map", "0:v", "-map", "1:s", "-c", "copy",
+    "-attach", join(fonts, "geist.ttf"), "-metadata:s:t:0", "mimetype=font/ttf",
+    "-attach", join(fonts, "noto-nanime.ttf"), "-metadata:s:t:1", "mimetype=font/ttf", join(target().media, episode),
+  ]);
+
+  const styled = await get(`/subtitle/styled?${query({ path: episode, index: "1" })}`);
+  expect(styled.status).toBe(200);
+  expect(await styled.text()).toContain(String.raw`{\pos(500,20)}Lantern Street`);
+  expect(await json<readonly number[]>(`/subtitle/fonts?${query({ path: episode, index: "1" })}`)).toEqual([2]);
+
+  const font = await get(`/subtitle/font?${query({ path: episode, index: "2" })}`);
+  const geist = await readFile(join(fonts, "geist.ttf"));
+  expect(Buffer.from(await font.arrayBuffer()).equals(geist)).toBe(true);
+  // Only fonts can be read this way, and only by someone signed in.
+  expect(await statusAt(`/subtitle/font?${query({ path: episode, index: "0" })}`)).toBe(404);
+  const signedOut = await target().request(`/subtitle/styled?${query({ path: episode, index: "1" })}`, { cookie: null });
+  expect(signedOut.status).toBe(401);
+  // Plain subtitles have no styling to send, so players keep showing them as words.
+  expect(await statusAt(`/subtitle/styled?${query({ path: H264, index: "-1" })}`)).toBe(404);
+}, 30_000);

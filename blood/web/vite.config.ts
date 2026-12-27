@@ -7,6 +7,7 @@ export default defineConfig({
   base: "/",
   publicDir: fileURLToPath(new URL("generated", import.meta.url)),
   resolve: { alias: [{ find: /^hls\.js$/u, replacement: "hls.js/light" }] },
+  worker: { format: "es" },
   build: {
     outDir: fileURLToPath(new URL("dist", import.meta.url)),
     emptyOutDir: true,
