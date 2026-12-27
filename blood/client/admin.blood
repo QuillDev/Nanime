@@ -45,7 +45,7 @@ pub struct Admin {
     users: Read<Vec<UserRow>> = .Loading
     agents: Read<Agents> = .Loading
     editor: Editor = Editor {}
-    bell: bool = false
+    bell: Option<Bell> = .None
     media: MediaDesk = MediaDesk {}
     find: Finder = Finder {}
     files: Read<FileList> = .Loading
@@ -385,15 +385,7 @@ fn App.admin_page(s: App, mut v: ui.View<Msg>) {
     v.stack("admin", ui.Box { w: .Fill, h: .Fill, style: v.style(ui.Style { bg: .Some(black(1.0)) }) }) { mut v =>
         v.key(.Escape, ui.Mods {}, .AdminBack)
         v.col("all", ui.Box { w: .Fill, h: .Fill, pad: pads(s.safe.left, s.safe.top, s.safe.right, 0.0) }) { mut v =>
-            v.row("bar", ui.Box { h: .Fixed(66.0), align: .Center, pad: ui.Insets.xy(b.edge, 0.0) }) { mut v =>
-                area(mut v, "library", "Back to library", ui.Box { w: .Hug, h: .Fixed(44.0), align: .Center, gap: 10.0 }, 8.0, .None, .LeaveAdmin) { mut v =>
-                    glyph(mut v, LEFT, 20.0, white(1.0))
-                    v.row("mark", ui.Box { w: .Hug, align: .Center }) { mut v => words(mut v, "na", "ナ", 26.0, 17, rgb(PINK)); words(mut v, "nime", "ニメ", 26.0, 17, white(1.0)) }
-                }
-                v.spacer("gap", .Fill, .Fixed(1.0))
-                s.bell(mut v)
-                s.party_button(mut v, false)
-            }
+            s.header(mut v, s.layout())
             rule(mut v, "under", s.w - s.safe.left - s.safe.right)
             if b.wide {
                 v.row("split", ui.Box { w: .Fill, h: .Fill }) { mut v =>

@@ -112,7 +112,7 @@ pub fn App.back(mut s: App) -> bool {
     if s.lib.menu is .Some(_) { s.lib.menu = .None; return true }
     if !s.admin.matcher.key.is_empty() { s.close_match(); return true }
     if s.admin.editor.step is .Some(_) { s.close_editor(); return true }
-    if s.admin.bell { s.admin.bell = false; return true }
+    if s.admin.bell is .Some(_) { s.admin.bell = .None; return true }
     if s.admin.videos.ask is .Some(_) { s.close_video(); return true }
     if s.admin.filer.act is .Some(_) { s.close_file(); return true }
     if s.party.open { s.close_party(); return true }

@@ -66,6 +66,9 @@ fn App.tend_downloads(mut s: App) {
     s.read_downloads()
 }
 
+@derive(Copy)
+struct Bell { button: ui.Id, at: Option<ui.Rect> = .None }
+
 fn App.bell(s: App, mut v: ui.View<Msg>) {
     if !s.is_admin() { return }
     let tone: Option<ui.Color> = if s.lib.unmatched.len() > 0 { .Some(rgb(AMBER)) } else { .None }
@@ -74,17 +77,32 @@ fn App.bell(s: App, mut v: ui.View<Msg>) {
         for one in d.downloads { if one.state == "failed" || one.state == "stalled" { tone = .Some(rgb(AMBER)) } }
     }
     v.stack("bell", ui.Box.fixed(40.0, 40.0)) { mut v =>
-        icon_press(mut v, "open", "Notifications", BELL, .None, .Bell)
+        let button = v.scope_id().child("open").child("hit")
+        icon_press(mut v, "open", "Notifications", BELL, .None, .Bell(button))
         if tone is .Some(ink) { v.col("mark", ui.Box { w: .Hug, pad: pads(26.0, 5.0, 0.0, 0.0) }) { mut v => v.decorative(); spot(mut v, ink) } }
     }
 }
 fn spot(mut v: ui.View<Msg>, ink: ui.Color) { v.rect("dot", ui.Box { w: .Fixed(8.0), h: .Fixed(8.0), style: v.style(ui.Style { radius: 4.0, bg: .Some(ink) }) }) }
 
-fn App.bell_dialog(s: App, mut v: ui.View<Msg>) {
-    let w = s.inside(440.0)
+fn App.bell_popup(s: App, mut v: ui.View<Msg>, at: ui.Rect) {
+    let left = s.safe.left + 8.0
+    let right = s.w - s.safe.right - 8.0
+    let wide = std.num.min(340.0, right - left)
+    let x = std.num.clamp(at.right() - wide, left, right - wide)
+    let y = at.bottom() + 6.0
+    let h = std.num.clamp(s.h - s.safe.bottom - y - 40.0, 1.0, 420.0)
+    let look = ui.Style { bg: .Some(black(1.0)), radius: 14.0, border_w: 1.0, border: .Some(white(0.08)), pad: ui.Insets.all(16.0), shadow_blur: 18.0, shadow_dy: 6.0, shadow_alpha: 0.5 }
+    nako.ui.popup(mut v, "notices", x, y, wide, true, .None, look, Msg.CloseBell) { mut v =>
+        v.scroll("body", ui.Box { max_h: h }) { mut v =>
+            s.notices(mut v, wide - 32.0)
+        }
+    }
+}
+
+fn App.notices(s: App, mut v: ui.View<Msg>, w: f32) {
     let shows = s.lib.unmatched
     let jobs: Vec<Download> = if s.admin.downloads is .Ready(d) { d.downloads.clone() } else { [] }
-    s.dialog(mut v, "notices", "Notifications", "", 440.0, .CloseBell, { mut v =>
+    v.col("items", ui.Box { w: .Fixed(w), gap: 12.0 }) { mut v =>
         if shows.len() > 0 {
             v.col("missing", ui.Box { w: .Fixed(w) }) { mut v =>
                 words(mut v, "title", "Needs a match", 19.0, HEADING, white(1.0))
@@ -118,13 +136,13 @@ fn App.bell_dialog(s: App, mut v: ui.View<Msg>) {
             }
         }
         if s.admin.jobs_failed { note(mut v, "error", "Could not update downloads.", w, AMBER) } else if shows.len() == 0 && jobs.len() == 0 { note(mut v, "none", "All caught up.", w, MUTED_INK) }
-    }, { mut v => })
+    }
 }
 
 fn App.open_match(mut s: App, key: str, title: str) {
     if !s.is_admin() { return }
     s.lib.menu = .None
-    s.admin.bell = false
+    s.admin.bell = .None
     s.admin.matcher = Matcher { key: key.clone() }
     s.admin.matcher.query.set(title)
     s.search_match()
@@ -233,6 +251,6 @@ fn App.match_dialog(s: App, mut v: ui.View<Msg>) {
 
 fn App.admin_overlays(s: App, mut v: ui.View<Msg>) {
     if !s.is_admin() || s.player is .Some(_) { return }
-    if !s.admin.matcher.key.is_empty() { s.match_dialog(mut v) } else if s.admin.editor.step is .Some(_) { s.account_dialog(mut v) } else if s.admin.bell { s.bell_dialog(mut v) } else if s.admin.media.removal is .Some(r) { s.removal_dialog(mut v, r) } else if s.admin.videos.ask is .Some(what) { s.video_dialog(mut v, what) } else if s.admin.filer.act is .Some(act) { s.file_dialog(mut v, act) } else if s.admin.find.settings is .Some(own) { s.settings_dialog(mut v, own) }
+    if !s.admin.matcher.key.is_empty() { s.match_dialog(mut v) } else if s.admin.editor.step is .Some(_) { s.account_dialog(mut v) } else if s.admin.bell is .Some(b) && b.at is .Some(at) { s.bell_popup(mut v, at) } else if s.admin.media.removal is .Some(r) { s.removal_dialog(mut v, r) } else if s.admin.videos.ask is .Some(what) { s.video_dialog(mut v, what) } else if s.admin.filer.act is .Some(act) { s.file_dialog(mut v, act) } else if s.admin.find.settings is .Some(own) { s.settings_dialog(mut v, own) }
     s.picker_panel(mut v)
 }

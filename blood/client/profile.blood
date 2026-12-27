@@ -452,17 +452,9 @@ fn App.profile_page(s: App, mut v: ui.View<Msg>) {
                     s.picture(mut v, wanted(.Some(src), 1280, "", s.w, d.top() + s.safe.top), s.w, d.top() + s.safe.top, 0.0)
                     v.col("shade", ui.Box {}) { mut v => fade(mut v, "a", (d.top() + s.safe.top) * 0.42, 0.55, 0.28); fade(mut v, "b", (d.top() + s.safe.top) * 0.54, 0.28, 1.0); fade(mut v, "c", (d.top() + s.safe.top) * 0.04, 1.0, 1.0) }
                 }
-                v.col("body", ui.Box { pad: pads(d.edge, s.safe.top, d.edge, 48.0 + s.safe.bottom) }) { mut v =>
-                    v.row("bar", ui.Box { h: .Fixed(68.0), align: .Center }) { mut v =>
-                        area(mut v, "library", "Back to library", ui.Box { w: .Hug, h: .Fixed(40.0), align: .Center, gap: 10.0, pad: ui.Insets.xy(8.0, 0.0) }, 8.0, .None, .LeaveProfile) { mut v =>
-                            glyph(mut v, LEFT, 20.0, white(1.0))
-                            v.row("mark", ui.Box { w: .Hug, align: .Center }) { mut v => words(mut v, "na", "ナ", 26.0, 17, rgb(PINK)); words(mut v, "nime", "ニメ", 26.0, 17, white(1.0)) }
-                        }
-                        v.spacer("gap", .Fill, .Fixed(1.0))
-                        s.bell(mut v)
-                        s.party_button(mut v, false)
-                    }
-                    v.col("middle", ui.Box { align: .Center, pad: pads(0.0, if d.narrow { 32.0 } else { 80.0 }, 0.0, 0.0) }) { mut v =>
+                v.col("body", ui.Box { pad: pads(0.0, 0.0, 0.0, 48.0 + s.safe.bottom) }) { mut v =>
+                    s.header(mut v, s.layout())
+                    v.col("middle", ui.Box { align: .Center, pad: pads(d.edge, if d.narrow { 32.0 } else { 80.0 }, d.edge, 0.0) }) { mut v =>
                         s.identity(mut v, d)
                         if !s.auth.error.is_empty() { note(mut v, "error", s.auth.error, d.w, RED) }
                         v.spacer("space", .Fixed(1.0), .Fixed(36.0))
