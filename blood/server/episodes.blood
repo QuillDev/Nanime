@@ -1,0 +1,163 @@
+/// Episode names and pictures AniList lacks, from ani.zip.
+namespace nanime.server
+
+@derive(std.Json, std.Eq)
+pub struct NamedEpisode { pub number: i64, pub title: Option<str>, pub thumbnail: Option<str>, pub source: str }
+@derive(sql.Row)
+priv struct EpisodesRow { providers: str, payload: str }
+
+priv const ART_HOSTS: [str; 5] = ["s4.anilist.co", "static.tvmaze.com", "img1.ak.crunchyroll.com", "artworks.thetvdb.com", "image.tmdb.org"]
+
+/// Only pictures from these sites are fetched or shown.
+pub fn is_art_url(source: str) -> bool {
+    let u = (try std.url.parse(source)).ok() ?? return false
+    if u.scheme != "https" || u.port.is_some() { return false }
+    for h in ART_HOSTS { if h == u.host { return true } }
+    false
+}
+
+/// `Episode 12 - Name`, `Episode 12: Name` or `Episode 12 Name`, as the number, whether a mark followed it, and the rest.
+priv fn numbered(text: str) -> Option<(i64, bool, str)> {
+    if text.len() < 9 || std.text.ascii_lower_str(text[..text.floor_char_boundary(7)].clone()) != "episode" { return .None }
+    let first = past_spaces(text, 7)
+    let last = past_digits(text, first)
+    if first == 7 || last == first { return .None }
+    let number = std.num.parse_i64(text[first..last]) ?? return .None
+    let rest = std.text.trim_start(text[last..])
+    for mark in ["-", ":", "–", "—"] { if rest.starts_with(mark) { return .Some((number, true, std.text.trim(rest[mark.len()..]))) } }
+    .Some((number, false, std.text.trim(rest)))
+}
+
+pub fn episode_title(raw: Option<str>) -> Option<str> {
+    let text = one_line((raw ?? return .None).replace("`", "'"))
+    let name = if numbered(text) is .Some(n) && (n.1 || n.2 == "") { n.2.clone() } else { text }
+    if name == "" { .None } else { .Some(name) }
+}
+
+test "provider titles lose placeholder numbers and odd quotes" {
+    assert episode_title(.Some("Let`s  Start")) == .Some("Let's Start")
+    assert episode_title(.Some("Episode 2 - Second Step")) == .Some("Second Step")
+    assert episode_title(.Some("Episode 3")).is_none() && episode_title(.Some("  ")).is_none()
+    assert episode_title(.Some("Episode 0 begins")) == .Some("Episode 0 begins")
+}
+
+priv struct Parsed { episodes: Vec<NamedEpisode>, others: Vec<StreamingEpisode> }
+
+priv fn parse_streaming(list: Vec<StreamingEpisode>) -> Parsed {
+    let out = Parsed { episodes: [], others: [] }
+    for e in list {
+        let n = numbered(e.title) ?? (0, false, "")
+        if n.0 <= 0 || out.episodes.any({ x => x.number == n.0 }) { out.others.push(e.clone()); continue }
+        out.episodes.push(NamedEpisode { number: n.0, title: episode_title(.Some(n.2.clone())), thumbnail: e.thumbnail.clone(), source: e.site.clone() })
+    }
+    out
+}
+
+priv fn all_named(list: Vec<NamedEpisode>, expected: Option<i64>) -> bool {
+    let count = expected ?? 0
+    if count <= 0 { return false }
+    for n in 1..=count { if !list.any({ e => e.number == n && e.title.is_some() && e.thumbnail.is_some() }) { return false } }
+    true
+}
+
+pub fn either(first: Option<str>, second: Option<str>) -> Option<str> { if first.is_some() { first.clone() } else { second.clone() } }
+
+/// Fills gaps in `list` and adds what it lacks. What AniList says wins.
+pub fn merge_episodes(list: Vec<StreamingEpisode>, found: Vec<NamedEpisode>) -> Vec<StreamingEpisode> {
+    if found.is_empty() { return list.clone() }
+    let parsed = parse_streaming(list)
+    let all = parsed.episodes.clone()
+    for f in found {
+        let at = all.find_index({ e => e.number == f.number }) ?? { all.push(f.clone()); continue }
+        let was = all[at].clone()
+        all[at] = NamedEpisode { number: was.number, title: either(was.title, f.title), thumbnail: either(was.thumbnail, f.thumbnail), source: was.source.clone() }
+    }
+    all.sort_by { a, b => std.Ord.cmp(a.number, b.number) }
+    let out: Vec<StreamingEpisode> = []
+    for e in all { out.push(StreamingEpisode { title: if e.title is .Some(t) { "Episode ${e.number} - $t" } else { "Episode ${e.number}" }, thumbnail: e.thumbnail.clone(), site: e.source.clone() }) }
+    for o in parsed.others { out.push(o.clone()) }
+    out
+}
+
+/// ani.zip keys specials `S1`. Only numbered episodes count.
+priv fn read_anizip(body: [u8]) -> Option<Vec<NamedEpisode>> {
+    let v = (try std.json.Value.parse_bytes(body)).ok() ?? return .None
+    let out: Vec<NamedEpisode> = []
+    let list = v.get_view("episodes") ?? return .Some(out)
+    if list is .Object { keys, values } {
+        for i in 0..keys.len() {
+            let number = std.num.parse_i64(keys[i]) ?? continue
+            if number <= 0 || "$number" != keys[i] { continue }
+            let named: Option<str> = match values[i].get_view("title") { .Some(t) => match t.get_view("en") { .Some(en) => en.as_str(), .None => .None }, .None => .None }
+            let shown: Option<str> = match values[i].get_view("image") { .Some(p) => p.as_str(), .None => .None }
+            let title = episode_title(named)
+            let thumbnail: Option<str> = match shown { .Some(p) => if is_art_url(std.text.trim(p)) { .Some(std.text.trim(p)) } else { .None }, .None => .None }
+            if title.is_some() || thumbnail.is_some() { out.push(NamedEpisode { number, title, thumbnail, source: "ani.zip" }) }
+        }
+    }
+    out.sort_by { a, b => std.Ord.cmp(a.number, b.number) }
+    .Some(out)
+}
+
+test "ani.zip fills what AniList lacks and never replaces it" {
+    let body = """
+        {"episodes":{"2":{"title":{"en":"Episode 2 - Second"},"image":"https://untrusted.example/2.jpg"},"1":{"title":{"en":"First"},"image":"https://artworks.thetvdb.com/1.jpg"},"S1":{"title":{"en":"Special"}},"3":{"title":null,"image":null}}}
+        """
+    let found = read_anizip(std.bytes.of_str(body)) ?? []
+    let has: Vec<StreamingEpisode> = [StreamingEpisode { title: "Episode 1 - Kept", thumbnail: .None, site: "Crunchyroll" }, StreamingEpisode { title: "Trailer", thumbnail: .None, site: "YouTube" }]
+    let all = merge_episodes(has, found)
+    assert all.len() == 3 && all[0].title == "Episode 1 - Kept" && all[0].thumbnail == .Some("https://artworks.thetvdb.com/1.jpg") && all[0].site == "Crunchyroll"
+    assert all[1].title == "Episode 2 - Second" && all[1].thumbnail.is_none() && all[2].title == "Trailer"
+    assert all_named(parse_streaming(all).episodes, .Some(1)) && !all_named(parse_streaming(all).episodes, .Some(2))
+}
+
+priv fn saved_episodes(id: i64) -> Option<Vec<NamedEpisode>> needs { sql.Db } fails { sql.Error } {
+    let row = sql"SELECT providers, payload FROM episode_metadata_cache WHERE anilist_id = $id".query_opt<EpisodesRow>()? ?? return .None
+    (try std.json.decode<Vec<NamedEpisode>>(row.payload)).ok()
+}
+
+/// How long to leave ani.zip alone after a failed reply. 0 means the failure was only about this show.
+priv fn cooldown(status: u16, retry: Option<u64>) -> i64 {
+    let asked = (retry ?? 0).to_i64() * 1000
+    if status == 429 { return if asked > 0 { asked } else { 60_000 } }
+    if status == 403 || status >= 500 { return if asked > 0 { asked } else { 300_000 } }
+    0
+}
+
+/// Asks ani.zip and saves what it says, even that it knows nothing. None when it couldn't be asked.
+priv fn ask_anizip(id: i64) -> Option<Vec<NamedEpisode>> needs { Web, Memory, sql.Db, std.sys.Clock, std.sys.Stdio } fails { sql.Error } {
+    if Memory.blocked("ani.zip") > now_ms() { return .None }
+    let sent = Web.send(web_request(.Get, "https://api.ani.zip/mappings?anilist_id=$id", 8000))
+    let now = now_ms()
+    let status: u16 = match sent { .Some(r) => r.status, .None => 0 }
+    let found: Option<Vec<NamedEpisode>> = match sent { .Some(r) => if r.status == 404 { .Some([]) } else if r.is_ok() { read_anizip(r.body) } else { .None }, .None => .None }
+    let .Some(list) = found else {
+        let retry: Option<u64> = match sent { .Some(r) => r.retry_after_secs(), .None => .None }
+        let wait = cooldown(if status == 0 || status < 300 { 502 } else { status }, retry)
+        if wait > 0 { Memory.block("ani.zip", now + wait) }
+        std.sys.Stdio.eprintln("nanime: ani.zip failed for AniList $id (status $status)")
+        return .None
+    }
+    let providers = if list.is_empty() { "[]" } else { "[\"ani.zip\"]" }
+    let _ = sql"INSERT INTO episode_metadata_cache (anilist_id, providers, payload, updated_at) VALUES ($id, $providers, ${std.json.encode(list)}, $now) ON CONFLICT(anilist_id) DO UPDATE SET providers = excluded.providers, payload = excluded.payload, updated_at = excluded.updated_at".exec()?
+    .Some(list.clone())
+}
+
+/// Adds missing names and pictures. `fresh` asks again even when an answer is saved.
+pub fn fill_episodes(m: Media, site: Site, fresh: bool) -> Media needs { Web, Memory, sql.Db, std.sys.Clock, std.sys.Stdio } fails { sql.Error } {
+    if all_named(parse_streaming(m.streaming).episodes, m.episodes) { return m.clone() }
+    let id = m.anilist_id ?? m.id
+    let key = "episodes:$id"
+    let saved = saved_episodes(id)?
+    if site.episode_names && (fresh || (saved.is_none() && Memory.blocked(key) <= now_ms())) {
+        while !Memory.begin(key) { std.sys.Clock.sleep(std.time.millis(20)) }
+        defer Memory.end(key)
+        // Another request may have just asked.
+        let again = saved_episodes(id)?
+        if fresh || again.is_none() {
+            let got = ask_anizip(id)?
+            if got.is_some() { saved = got; Memory.unblock(key) } else { Memory.block(key, now_ms() + 600_000) }
+        } else { saved = again }
+    }
+    Media { streaming: merge_episodes(m.streaming, saved ?? []), ..m.clone() }
+}

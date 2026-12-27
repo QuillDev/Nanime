@@ -13,7 +13,7 @@ test "signed-out visitors reach the app itself and nothing else" {
     assert !is_protected("/") && !is_protected("/assets/app.js") && !is_protected("/streams")
 }
 
-priv fn route(r: Request, site: Site) -> Reply needs { C, sql.Db, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.TlsRoots, http.HostLookup, std.sys.Stdio, Gate, Scans, Tries } fails { Refused, std.sys.IoError, sql.Error, std.os.Errno, std.crypto.Argon2Error } {
+priv fn route(r: Request, site: Site) -> Reply needs { C, sql.Db, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.TlsRoots, http.HostLookup, std.sys.Stdio, Gate, Scans, Tries, Web, Memory, Chores } fails { Refused, SiteDown, std.sys.IoError, sql.Error, std.os.Errno, std.crypto.Argon2Error } {
     if !origin_allowed(r, site.origin) { fail refused(403, "Forbidden") }
     if r.path.starts_with("/api/auth/") { return auth_reply(r, site)? }
     let .Some(user) = signed_in(r)? else {
@@ -26,13 +26,19 @@ priv fn route(r: Request, site: Site) -> Reply needs { C, sql.Db, std.sys.Fs, st
     if under(r.path, "/api/watch-together") { return party_reply(r, user, site)? }
     if r.path == "/api/show-preferences" { return shows_reply(r, user)? }
     if r.path == "/api/list" && r.method is .Get { return list_reply(site)? }
-    if under(r.path, "/api/library") {
+    if r.path == "/api/library/catalog" && r.method is .Get { return catalog_reply(r, user, site)? }
+    if r.path == "/api/metadata" && r.method is .Get { return Reply.json(all_media(site)?) }
+    if under(r.path, "/api/library") || r.path == "/api/metadata/refresh" || r.path == "/api/anilist/search" || r.path == "/api/anilist/link" {
         if !user.is_admin { fail refused(403, "Forbidden") }
         if under(r.path, "/api/library/files") { return files_reply(r, user, site) }
         match (r.method, r.path) {
             (.Get, "/api/library/status") => return library_status()?,
             (.Get, "/api/library/activity") => return activity_reply(r)?,
             (.Post, "/api/library/refresh") => { let _ = scan(site)?; return library_status()? }
+            (.Get, "/api/metadata/refresh") => return Reply.json(Memory.refreshing()),
+            (.Post, "/api/metadata/refresh") => return start_refresh(),
+            (.Get, "/api/anilist/search") => return search_reply(r)?,
+            (.Post, "/api/anilist/link") => return link_reply(r, user, site)?,
             _ => {}
         }
     }
@@ -42,9 +48,10 @@ priv fn route(r: Request, site: Site) -> Reply needs { C, sql.Db, std.sys.Fs, st
 }
 
 /// Answers one request. Whatever goes wrong, the client gets a reply.
-pub fn answer(r: Request, site: Site) -> Reply needs { C, sql.Db, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.TlsRoots, http.HostLookup, std.sys.Stdio, Gate, Scans, Tries } {
+pub fn answer(r: Request, site: Site) -> Reply needs { C, sql.Db, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.TlsRoots, http.HostLookup, std.sys.Stdio, Gate, Scans, Tries, Web, Memory, Chores } {
     let reply = try { route(r, site)? } catch {
         Refused { status, why } => Reply.text(status, why),
+        SiteDown { source, why, status, retry } => SiteDown { source, why, status, retry }.reply(),
         std.os.Errno { code } => { std.sys.Stdio.eprintln("nanime: system error $code"); Reply.text(500, "Server error") }
         std.crypto.Argon2Error.InvalidParallelism => Reply.text(500, "Server error"),
         _ => { std.sys.Stdio.eprintln("nanime: ${http.method_name(r.method)} failed in the database"); Reply.text(500, "Server error") }

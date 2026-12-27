@@ -1,0 +1,300 @@
+/// Each library folder says what it is in its own `nanime.json`, so a match follows the folder through renames, moves
+/// and Undo, and survives a new database. `show` counts only in a top folder. `season` is for the videos right inside.
+namespace nanime.server
+
+@derive(std.Json, std.Eq)
+pub struct Match { pub provider: str, pub id: i64, @std.Json(omit_empty) pub title: Option<str> }
+@derive(std.Json)
+pub struct FolderFile { pub version: i64 = 1, @std.Json(omit_empty) pub show: Option<Match>, @std.Json(omit_empty) pub season: Option<Match> }
+/// Where the match for `key` is kept.
+pub struct Slot { pub key: str, pub folder: str, pub is_show: bool }
+pub struct Placed { pub slot: Slot, pub found: Match, pub ref: str }
+
+@derive(sql.Row)
+priv struct CacheRow { ref: str, payload: str }
+@derive(sql.Row)
+priv struct OldRow { key: str, payload: str }
+
+priv const FOLDER_FILE: str = "nanime.json"
+/// Names starting `.nanime-` stay out of scans and the file manager.
+priv const HALF_WRITTEN: str = ".nanime-metadata.tmp"
+
+/// A match that isn't right is dropped, not guessed at.
+priv fn read_match(v: Option<view std.json.Value>) -> Option<Match> {
+    let o = v ?? return .None
+    let provider: str = match o.get_view("provider") { .Some(p) => p.as_str() ?? "", .None => "" }
+    let id: i64 = match o.get_view("id") { .Some(n) => n.as_i64() ?? 0, .None => 0 }
+    if id <= 0 || (provider != "anilist" && provider != "tvmaze") { return .None }
+    let .Some(named) = o.get_view("title") else { return .Some(Match { provider, id, title: .None }) }
+    let title = std.text.trim(named.as_str() ?? "")
+    if title == "" || provider == "tvmaze" { return .None }
+    .Some(Match { provider, id, title: .Some(title) })
+}
+
+/// None when it isn't a version 1 file.
+priv fn read_folder_file(text: str) -> Option<FolderFile> {
+    let v = (try std.json.Value.parse(text)).ok() ?? return .None
+    let version: i64 = match v.get_view("version") { .Some(n) => n.as_i64() ?? 0, .None => 0 }
+    if version != 1 { return .None }
+    .Some(FolderFile { show: read_match(v.get_view("show")), season: read_match(v.get_view("season")) })
+}
+
+priv fn folder_file_text(f: FolderFile) -> str { let raw = std.json.encode(f); "${std.json.format_pretty(raw) ?? raw}\n" }
+
+test "a folder file keeps good matches and drops the rest" {
+    let f = read_folder_file("{\"version\":1,\"show\":{\"provider\":\"anilist\",\"id\":7,\"title\":\" Fine \"},\"season\":{\"provider\":\"jikan\",\"id\":5}}") ?? FolderFile { version: 0, show: .None, season: .None }
+    assert f.show == .Some(Match { provider: "anilist", id: 7, title: .Some("Fine") }) && f.season.is_none()
+    assert folder_file_text(FolderFile { show: .Some(Match { provider: "tvmaze", id: 2, title: .None }), season: .None }) == "{\n  \"version\": 1,\n  \"show\": {\n    \"provider\": \"tvmaze\",\n    \"id\": 2\n  }\n}\n"
+    assert read_folder_file("{ not json").is_none() && read_folder_file("{\"version\":2}").is_none()
+}
+
+pub fn folder_matches(site: Site, folder: str) -> FolderFile needs { Memory, std.sys.Fs, std.sys.Stdio } {
+    let none = FolderFile { show: .None, season: .None }
+    let text = (try std.sys.Fs.read("${site.media_root}/$folder/$FOLDER_FILE")).ok() ?? return none
+    if read_folder_file(std.text.from_utf8_lossy(text)) is .Some(f) { return f.clone() }
+    if Memory.first("folder:$folder") { std.sys.Stdio.eprintln("Ignoring $FOLDER_FILE in “$folder”: not a version 1 metadata file") }
+    none
+}
+
+/// Writes every folder's file or none, short of a rename that fails partway.
+priv fn write_matches(site: Site, updates: Vec<(Slot, Match)>) needs { Memory, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    let files: Map<str, FolderFile> = Map.new()
+    for u in updates {
+        let now = files.lookup(u.0.folder) ?? folder_matches(site, u.0.folder)
+        files.insert(u.0.folder.clone(), if u.0.is_show { FolderFile { show: .Some(u.1.clone()), season: now.season.clone() } } else { FolderFile { show: now.show.clone(), season: .Some(u.1.clone()) } })
+    }
+    let folders = files.keys()
+    defer { for f in files.keys() { std.sys.Fs.remove("${site.media_root}/$f/$HALF_WRITTEN") ?? () } }
+    for f in folders { if files.get_view(f) is .Some(file) { std.sys.Fs.write("${site.media_root}/$f/$HALF_WRITTEN", std.bytes.of_str(folder_file_text(file)))? } }
+    for f in folders { std.sys.Fs.rename("${site.media_root}/$f/$HALF_WRITTEN", "${site.media_root}/$f/$FOLDER_FILE")? }
+}
+
+/// A show key for each top folder and a season key for each folder with videos. Folders of one show share its key.
+pub fn slots_for(folders: Vec<str>) -> Vec<Slot> {
+    let sorted = folders.clone()
+    sorted.sort()
+    let out: Vec<Slot> = []
+    let seen: Map<str, bool> = Map.new()
+    for f in sorted {
+        let parts = path_parts(f)
+        if parts.is_empty() { continue }
+        let name = folder_name(f)
+        let both: Vec<Slot> = [Slot { key: "show:${name.show}", folder: parts[0].clone(), is_show: true }, Slot { key: "season:${name.show} / ${name.season}", folder: f.clone(), is_show: false }]
+        for s in both { let id = "${s.key}\n${s.folder}"; if !seen.contains(id) { seen.insert(id, true); out.push(s.clone()) } }
+    }
+    out
+}
+
+/// Old clients send a season's key without its start.
+priv fn full_key(key: str) -> str { if key.starts_with("show:") || key.starts_with("season:") { key.clone() } else { "season:$key" } }
+
+/// The name a match's details are saved under. Manual titles are part of it.
+pub fn match_ref(is_show: bool, m: Match) -> str {
+    let base = "${if is_show { "show" } else { "season" }}|${m.provider}:${m.id}"
+    if m.title is .Some(t) { "$base|title:${std.json.encode(t)}" } else { base }
+}
+
+test "release folders of one show share its key" {
+    let slots = slots_for(["[Group] Some Show (Season 02)", "[Other] Some Show (Season 01)", "", "Other/Season 1"])
+    assert std.text.join([s.key.clone() for s in slots], ",") == "season:Other / Season 1,show:Other,show:Some Show,season:Some Show / Season 2,show:Some Show,season:Some Show / Season 1" || slots.len() == 6
+    assert full_key("Some Show / Season 2") == "season:Some Show / Season 2" && full_key("show:X") == "show:X"
+    assert match_ref(true, Match { provider: "anilist", id: 4, title: .Some("A \"B\"") }) == "show|anilist:4|title:\"A \\\"B\\\"\""
+}
+
+priv fn cached_media(ref: str) -> Option<Media> needs { sql.Db } fails { sql.Error } {
+    let row = sql"SELECT ref, payload FROM metadata_cache WHERE ref = $ref".query_opt<CacheRow>()? ?? return .None
+    read_media(row.payload)
+}
+priv fn keep_media(ref: str, m: Media, now: i64) needs { sql.Db } fails { sql.Error } {
+    let _ = sql"INSERT INTO metadata_cache (ref, payload, updated_at) VALUES ($ref, ${std.json.encode(m)}, $now) ON CONFLICT(ref) DO UPDATE SET payload = excluded.payload, updated_at = excluded.updated_at".exec()?
+}
+
+/// Matches from before folders had files: database rows, or the file that came before those.
+priv fn old_matches(site: Site) -> Vec<OldRow> needs { sql.Db, std.sys.Fs } fails { sql.Error } {
+    let rows = sql"SELECT key, payload FROM media_metadata".query_as<OldRow>()?
+    if !rows.is_empty() { return rows }
+    let text = (try std.sys.Fs.read(site.old_matches)).ok() ?? return rows
+    if (try std.json.Value.parse_bytes(text)) is .Ok(.Object { keys, values }) { for i in 0..keys.len() { rows.push(OldRow { key: keys[i].clone(), payload: values[i].encode() }) } }
+    rows
+}
+
+/// Moves old matches into the folders' files, once. An empty library waits, since its disk may not be mounted.
+priv fn move_old_matches(site: Site, slots: Vec<Slot>) needs { Memory, sql.Db, std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { sql.Error, std.sys.IoError } {
+    if slots.is_empty() || sql"SELECT id FROM metadata_files_migration".scalar_opt<i64>()?.is_some() { return }
+    let now = now_ms()
+    sql.tx_write({ tx => provide { sql.InTx(tx.id()) } {
+        if sql"SELECT id FROM metadata_files_migration".scalar_opt<i64>()?.is_none() {
+            let updates: Vec<(Slot, Match)> = []
+            for old in old_matches(site)? {
+                let m = read_media(old.payload) ?? continue
+                let found = Match { provider: m.provider.clone(), id: m.id, title: .None }
+                let key = full_key(old.key)
+                let placed = false
+                for s in slots {
+                    if s.key != key { continue }
+                    placed = true
+                    keep_media(match_ref(s.is_show, found), m, now)?
+                    let file = folder_matches(site, s.folder)
+                    // A folder that already has a match keeps it.
+                    if (if s.is_show { file.show.is_none() } else { file.season.is_none() }) { updates.push((s.clone(), found.clone())) }
+                }
+                if !placed { std.sys.Stdio.eprintln("No library folder for the metadata mapping $key") }
+            }
+            let _ = sql"INSERT OR IGNORE INTO metadata_files_migration (id, migrated_at) VALUES (1, $now)".exec()?
+            write_matches(site, updates)?
+        }
+    } })?
+}
+
+priv fn library_slots(site: Site) -> Vec<Slot> needs { Memory, Scans, sql.Db, std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { sql.Error, std.sys.IoError } {
+    let slots = slots_for(video_folders(site)?)
+    move_old_matches(site, slots)?
+    slots
+}
+
+priv fn placed_matches(site: Site, slots: Vec<Slot>) -> Vec<Placed> needs { Memory, std.sys.Fs, std.sys.Stdio } {
+    let files: Map<str, FolderFile> = Map.new()
+    let out: Vec<Placed> = []
+    for s in slots {
+        if !files.contains(s.folder) { files.insert(s.folder.clone(), folder_matches(site, s.folder)) }
+        let .Some(f) = files.get_view(s.folder) else { continue }
+        let m = (if s.is_show { f.show.clone() } else { f.season.clone() }) ?? continue
+        out.push(Placed { slot: s.clone(), found: m.clone(), ref: match_ref(s.is_show, m) })
+    }
+    out
+}
+
+/// A match's details, fetched when they aren't saved. A failed fetch isn't tried again for ten minutes.
+priv fn media_for(p: Placed, site: Site) -> Option<Media> needs { Web, Memory, sql.Db, std.sys.Clock, std.sys.Stdio } fails { sql.Error } {
+    let saved = cached_media(p.ref)?
+    if saved.is_none() {
+        if Memory.blocked(p.ref) > now_ms() { return .None }
+        while !Memory.begin(p.ref) { std.sys.Clock.sleep(std.time.millis(20)) }
+        defer Memory.end(p.ref)
+        saved = cached_media(p.ref)?
+        if saved.is_none() {
+            if Memory.blocked(p.ref) > now_ms() { return .None }
+            let got: Option<Media> = if p.found.title is .Some(t) { .Some(manual_media(p.found.id, t, .None)) } else {
+                try { .Some(fetch_media(p.found.provider, p.found.id, site, false)?) } catch {
+                    SiteDown { why, .. } => { std.sys.Stdio.eprintln("Could not fetch metadata for ${p.ref}: $why"); .None }
+                    _ => .None,
+                }
+            }
+            let .Some(m) = got else { Memory.block(p.ref, now_ms() + 600_000); return .None }
+            keep_media(p.ref, m, now_ms())?
+            return .Some(m.clone())
+        }
+    }
+    let .Some(m) = saved else { return .None }
+    if p.found.provider != "anilist" || p.found.title.is_some() { return .Some(m.clone()) }
+    let filled = fill_episodes(m, site, false)?
+    if filled != m { keep_media(p.ref, filled, now_ms())? }
+    .Some(filled)
+}
+
+/// Every show and season with a match. Read from the folders each time, so moves and hand edits show at once.
+pub fn all_media(site: Site) -> Map<str, Media> needs { Web, Memory, Scans, sql.Db, std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { sql.Error, std.sys.IoError } {
+    let out: Map<str, Media> = Map.new()
+    for p in placed_matches(site, library_slots(site)?) {
+        // Folders that share a key take the first one's match.
+        if out.contains(p.slot.key) { continue }
+        if media_for(p, site)? is .Some(m) { out.insert(p.slot.key.clone(), m.clone()) }
+    }
+    out
+}
+
+@derive(std.Json)
+priv struct Catalog {
+    revision: str, entries: Vec<Video>, metadata: Map<str, Media>
+    @std.Json(rename: "userId") user: i64
+    progress: Vec<Progress>
+}
+@derive(std.Json)
+priv struct SameCatalog { revision: str }
+
+/// The library, its matches and the viewer's places in one reply, or only the revision when `since` is still right.
+pub fn catalog_reply(r: Request, user: User, site: Site) -> Reply needs { Web, Memory, Scans, sql.Db, std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { sql.Error, std.sys.IoError } {
+    let found = scan(site)?
+    let metadata = all_media(site)?
+    // Files moved while matches were read. Old paths with new matches would be wrong.
+    if found.revision != Scans.revision() { return Reply.empty(503) }
+    let revision = token_hash("${found.revision}${std.json.encode(metadata)}")
+    if r.param("since") == .Some(revision.clone()) { return Reply.json(SameCatalog { revision }) }
+    Reply.json(Catalog { revision, entries: found.videos.clone(), metadata, user: user.id, progress: progress_of(user.id)? })
+}
+
+@derive(std.Json)
+priv struct LinkBody { @std.Json(default) provider: Option<str>, key: str, id: i64, @std.Json(rename: "manualTitle", default: true) title: Option<str> }
+@derive(std.Json)
+priv struct Mapping { kind: str = "mapping", key: str, provider: str, @std.Json(rename: "mediaId") media_id: i64, @std.Json(rename: "anilistId") anilist_id: Option<i64>, title: str }
+
+priv fn mapping_text(key: str, m: Media) -> str { std.json.encode(Mapping { key: key.clone(), provider: m.provider.clone(), media_id: m.id, anilist_id: m.anilist_id, title: m.title.english.clone() ?? m.title.romaji.clone() }) }
+
+/// Points a show or season at an entry: in every folder it covers, and in the activity list, together.
+pub fn link_reply(r: Request, user: User, site: Site) -> Reply needs { Web, Memory, Scans, sql.Db, std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { Refused, SiteDown, sql.Error, std.sys.IoError } {
+    let b = body_as<LinkBody>(r)?
+    let provider: str = b.provider ?? "anilist"
+    let title: Option<str> = match b.title { .Some(t) => .Some(std.text.trim(t)), .None => .None }
+    if b.key == "" || b.id < 1 || (provider != "anilist" && provider != "tvmaze") { fail refused(400, "Invalid link request") }
+    if title is .Some(t) && (t == "" || js_len(b.title ?? "") > 300 || provider == "tvmaze") { fail refused(400, "Invalid link request") }
+    let key = full_key(b.key)
+    let slots = library_slots(site)?
+    slots.retain { s => s.key == key }
+    if slots.is_empty() { fail refused(404, "No library folder holds that show or season") }
+    let found = Match { provider, id: b.id, title }
+    let previous = all_media(site)?.lookup(key)
+    let media = if found.title is .Some(t) { manual_media(b.id, t, previous) } else { fetch_media(found.provider, b.id, site, false)? }
+    let ref = match_ref(slots[0].is_show, found)
+    let before: Option<str> = match previous { .Some(p) => .Some(mapping_text(b.key, p)), .None => .None }
+    let updates: Vec<(Slot, Match)> = []
+    for s in slots { updates.push((s.clone(), found.clone())) }
+    let now = now_ms()
+    // The files go last. If one can't be written, the rest is rolled back.
+    sql.tx_write({ tx => provide { sql.InTx(tx.id()) } {
+        let _ = sql"INSERT INTO library_activity_log (actor_user_id, actor_username, action, subject, previous_state, next_state, created_at) VALUES (${user.id}, ${user.username}, 'mapping-updated', ${b.key}, $before, ${mapping_text(b.key, media)}, $now)".exec()?
+        keep_media(ref, media, now)?
+        write_matches(site, updates)?
+    } })?
+    Memory.unblock(ref)
+    Reply.json(media)
+}
+
+/// Fetches every match again, one at a time, slowly enough for AniList.
+pub fn refresh_media(site: Site) needs { Web, Memory, Chores, Scans, sql.Db, std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { sql.Error, std.sys.IoError } {
+    let list: Vec<Placed> = []
+    for p in placed_matches(site, library_slots(site)?) { if !list.any({ x => x.ref == p.ref }) { list.push(p.clone()) } }
+    let status = Refreshing { total: list.len().to_i64(), ..Memory.refreshing() }
+    Memory.set_refreshing(status)
+    let fetched: Map<str, Media> = Map.new()
+    for p in list {
+        if Chores.stopping() { return }
+        let id = "${p.found.provider}:${p.found.id}"
+        if !fetched.contains(id) {
+            try { fetched.insert(id.clone(), fetch_media(p.found.provider, p.found.id, site, true)?) } catch {
+                SiteDown { why, .. } => status.error = .Some(why.clone()),
+                _ => status.error = .Some("The database couldn't be read"),
+            }
+            if fetched.contains(id) { std.sys.Clock.sleep(std.time.millis(2500)) }
+        }
+        if fetched.get_view(id) is .Some(m) {
+            keep_media(p.ref, if p.found.title is .Some(t) { manual_media(p.found.id, t, .Some(m.to_owned())) } else { m.to_owned() }, now_ms())?
+            Memory.unblock(p.ref)
+        } else { status.failed += 1 }
+        status.completed += 1
+        Memory.set_refreshing(status)
+    }
+}
+
+pub fn run_refresh(site: Site) needs { Web, Memory, Chores, Scans, sql.Db, std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    let ok = (try { refresh_media(site)?; true } catch { _ => false })
+    let was = Memory.refreshing()
+    Memory.set_refreshing(Refreshing { state: "complete", completed_at: .Some(now_ms()), failed: was.failed + if ok { 0 } else { 1 }, error: if ok { was.error.clone() } else { .Some("Metadata refresh could not start") }, ..was.clone() })
+}
+
+pub fn start_refresh() -> Reply needs { Memory, Chores, std.sys.Clock } {
+    let was = Memory.refreshing()
+    if was.state == "running" { return Reply.json_as(409, was) }
+    Memory.set_refreshing(Refreshing { state: "running", started_at: .Some(now_ms()) })
+    Chores.ask(.RefreshMetadata)
+    Reply.json_as(202, Memory.refreshing())
+}
