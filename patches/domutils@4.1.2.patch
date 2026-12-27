@@ -1,0 +1,10 @@
+diff --git a/dist/index.js b/dist/index.js
+index 6ad123e0a01223041414bdc70c94fc6e0815e1c2..b1b274bfbacb18a4f4c606f2997b8630a3854669 100644
+--- a/dist/index.js
++++ b/dist/index.js
+@@ -1,3 +1,5 @@
++// cheerio-select 2 and css-select 5 still call the old re-export.
++export { isTag } from "domhandler";
+ export * from "./feeds.js";
+ export * from "./helpers.js";
+ export * from "./legacy.js";
