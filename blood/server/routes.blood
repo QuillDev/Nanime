@@ -13,7 +13,7 @@ test "signed-out visitors reach the app itself and nothing else" {
     assert !is_protected("/") && !is_protected("/assets/app.js") && !is_protected("/streams")
 }
 
-priv fn route(r: Request, site: Site) -> Reply needs { sql.Db, std.sys.Fs, std.sys.Clock, std.sys.Random, Gate, Scans, Tries } fails { Refused, std.sys.IoError, sql.Error, std.os.Errno, std.crypto.Argon2Error } {
+priv fn route(r: Request, site: Site) -> Reply needs { C, sql.Db, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.TlsRoots, http.HostLookup, std.sys.Stdio, Gate, Scans, Tries } fails { Refused, std.sys.IoError, sql.Error, std.os.Errno, std.crypto.Argon2Error } {
     if !origin_allowed(r, site.origin) { fail refused(403, "Forbidden") }
     if r.path.starts_with("/api/auth/") { return auth_reply(r, site)? }
     let .Some(user) = signed_in(r)? else {
@@ -28,6 +28,7 @@ priv fn route(r: Request, site: Site) -> Reply needs { sql.Db, std.sys.Fs, std.s
     if r.path == "/api/list" && r.method is .Get { return list_reply(site)? }
     if under(r.path, "/api/library") {
         if !user.is_admin { fail refused(403, "Forbidden") }
+        if under(r.path, "/api/library/files") { return files_reply(r, user, site) }
         match (r.method, r.path) {
             (.Get, "/api/library/status") => return library_status()?,
             (.Get, "/api/library/activity") => return activity_reply(r)?,
@@ -41,7 +42,7 @@ priv fn route(r: Request, site: Site) -> Reply needs { sql.Db, std.sys.Fs, std.s
 }
 
 /// Answers one request. Whatever goes wrong, the client gets a reply.
-pub fn answer(r: Request, site: Site) -> Reply needs { sql.Db, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio, Gate, Scans, Tries } {
+pub fn answer(r: Request, site: Site) -> Reply needs { C, sql.Db, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.TlsRoots, http.HostLookup, std.sys.Stdio, Gate, Scans, Tries } {
     let reply = try { route(r, site)? } catch {
         Refused { status, why } => Reply.text(status, why),
         std.os.Errno { code } => { std.sys.Stdio.eprintln("nanime: system error $code"); Reply.text(500, "Server error") }

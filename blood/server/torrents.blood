@@ -1,0 +1,81 @@
+/// What qBittorrent holds. When it can't be read, nobody may assume a file is free to move.
+namespace nanime.server
+
+pub struct Qbit { pub url: str, pub user: str, pub password: str }
+pub struct Torrent { pub hash: str, pub name: str, pub path: str, pub progress: f64, pub state: str }
+pub enum Owned { Unconfigured, Unavailable, Available(Vec<Torrent>) }
+
+@derive(std.Json)
+priv struct TorrentInfo { hash: str, name: str, content_path: str, progress: f64, state: str }
+
+/// 4.x answers a login with "Ok.", 5.x with an empty 204. 4.x also answers a wrong password with 200.
+pub fn login_worked(status: u16, body: str) -> bool {
+    let text = std.text.trim(body)
+    (status == 200 && text == "Ok.") || (status == 204 && text == "")
+}
+
+test "both qBittorrent versions' logins are read" {
+    assert login_worked(200, "Ok.") && login_worked(204, "")
+    assert !login_worked(200, "Fails.") && !login_worked(401, "")
+}
+
+priv fn qbit_request(q: Qbit, method: http.Method, path: str, cookie: str) -> http.ClientRequest fails { http.InvalidHeader } {
+    let r = http.ClientRequest.new(method, "${q.url}$path").with_header("origin", q.url)?.with_header("referer", "${q.url}/")?
+        .with_timeout(http.ClientTimeout { connect_ms: 5000, headers_ms: 5000, total_ms: 5000, idle_ms: 5000 })
+    if cookie == "" { r } else { r.with_header("cookie", cookie)? }
+}
+
+/// Signs in when a password is set, then sends `form`, or asks without one. None when it can't be reached.
+pub fn ask_qbit(q: Qbit, path: str, form: Option<str>) -> Option<http.ClientResponse>
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
+{
+    if q.url == "" { return .None }
+    provide { http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }) } {
+        try {
+            let cookie = ""
+            if q.user != "" {
+                let body = ""
+                std.url.push_query(mut body, "username", q.user)
+                std.url.push_query(mut body, "password", q.password)
+                let login = http.Client.execute(form_body(qbit_request(q, .Post, "/api/v2/auth/login", "")?, body)?)?
+                if !login_worked(login.status, login.text()?) { return .None }
+                cookie = (login.header("set-cookie") ?? "").split(";")[0].clone()
+                if cookie == "" { return .None }
+            }
+            let request = match form { .Some(b) => form_body(qbit_request(q, .Post, path, cookie)?, b)?, .None => qbit_request(q, .Get, path, cookie)? }
+            .Some(http.Client.execute(request)?)
+        } catch { _ => .None }
+    }
+}
+
+priv fn form_body(move r: http.ClientRequest, body: str) -> http.ClientRequest fails { http.InvalidHeader } {
+    r.with_text_body(body).with_header("content-type", "application/x-www-form-urlencoded")?
+}
+
+/// A download may not exist yet, so its nearest existing folder is resolved instead.
+priv fn real_payload_path(path: str) -> str needs { std.sys.Fs } {
+    let at = std.path.normalize(path)
+    let missing = ""
+    while true {
+        if std.sys.Fs.exists(at) ?? false { if (try std.sys.Fs.resolve(at)) is .Ok(real) { return "$real$missing" } }
+        let up = parent_path(at) ?? return path.clone()
+        missing = "/${base_name(at)}$missing"
+        if up == "" { return path.clone() }
+        at = up
+    }
+    path.clone()
+}
+
+/// Every torrent qBittorrent lists. One entry without a path makes the whole answer unusable.
+pub fn torrents_owned(q: Qbit) -> Owned needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup } {
+    if q.url == "" { return .Unconfigured }
+    let answer = ask_qbit(q, "/api/v2/torrents/info", .None) ?? return .Unavailable
+    if !answer.is_ok() { return .Unavailable }
+    let list = std.json.decode_bytes<Vec<TorrentInfo>>(answer.body) ?? return .Unavailable
+    let out: Vec<Torrent> = []
+    for t in list {
+        if t.content_path == "" { return .Unavailable }
+        out.push(Torrent { hash: t.hash.clone(), name: t.name.clone(), path: real_payload_path(t.content_path), progress: t.progress, state: t.state.clone() })
+    }
+    .Available(out)
+}

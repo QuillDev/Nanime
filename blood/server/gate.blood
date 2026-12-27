@@ -30,13 +30,19 @@ pub shareable service Gate {
     fn claim(paths: Vec<str>, ignore_torrents: bool) -> u64 fails { Refused }
     fn release(id: u64)
     fn is_busy(path: str) -> bool
+    /// One file change or listing at a time. False when another has the turn.
+    fn enter() -> bool
+    fn leave()
 }
 
 pub layer Gate.Memory: Gate {
     let claims: std.sync.Mutex<Claims> = std.sync.Mutex.new(Claims.new())
+    let turn: std.sync.Mutex<bool> = std.sync.Mutex.new(false)
 
     fn claim(paths: Vec<str>, ignore_torrents: bool) -> u64 fails { Refused } { claims.with { mut c => c.take(paths, ignore_torrents)? } }
     fn release(id: u64) { claims.with { mut c => c.give_back(id) } }
+    fn enter() -> bool { turn.with { mut t => let free = !t; t = true; free } }
+    fn leave() { turn.with { mut t => t = false } }
     fn is_busy(path: str) -> bool { claims.with { mut c => c.is_busy(path, false) } }
 }
 

@@ -1,0 +1,83 @@
+/// Why an entry can't be renamed, moved or deleted right now.
+namespace nanime.server
+
+@derive(std.Json, std.Eq)
+pub struct Lock { pub source: str, pub reason: str, pub tone: str }
+pub struct PathLock { pub path: str, pub lock: Lock }
+pub struct Locks { pub all: Option<Lock>, pub paths: Vec<PathLock>, pub ownership: str }
+
+priv fn lock_of(source: str, reason: str, tone: str) -> Lock { Lock { source: source.clone(), reason: reason.clone(), tone: tone.clone() } }
+
+/// The path inside the library, "" for the library itself, or None outside it.
+pub fn library_relative(roots: Vec<str>, abs: str) -> Option<str> {
+    for root in roots { if abs == root { return .Some("") }; if abs.starts_with("$root/") { return .Some(abs[root.len() + 1..].clone()) } }
+    .None
+}
+
+priv fn torrent_lock(t: Torrent) -> Lock {
+    if t.progress >= 1.0 { return lock_of("torrent", "Owned by the qBittorrent torrent “${t.name}”. Moving it would break seeding; remove the torrent in Downloads first.", "locked") }
+    lock_of("torrent", "Downloading in qBittorrent (${std.f64.to_i64(std.f64.floor(std.num.max(0.0, t.progress) * 100.0))}%). Wait until it finishes.", "busy")
+}
+
+pub fn torrent_locks(roots: Vec<str>, owned: Owned) -> Locks {
+    match owned {
+        .Unconfigured => Locks { all: .None, paths: [], ownership: "unconfigured" },
+        .Unavailable => Locks { all: .Some(lock_of("torrent-unavailable", "qBittorrent can't be reached, so torrent-owned files can't be identified. Renames, moves and deletes are paused until it responds.", "locked")), paths: [], ownership: "unavailable" },
+        .Available(list) => {
+            let out = Locks { all: .None, paths: [], ownership: "available" }
+            for t in list {
+                let path = library_relative(roots, t.path) ?? continue
+                if path == "" { out.all = .Some(torrent_lock(t)) } else if !has_internal_segment(path) { out.paths.push(PathLock { path, lock: torrent_lock(t) }) }
+            }
+            out
+        }
+    }
+}
+
+/// Jobs that are reading a video, and places waiting for recovery.
+pub fn local_locks() -> Vec<PathLock> needs { sql.Db } fails { sql.Error } {
+    let out: Vec<PathLock> = []
+    for row in sql"SELECT DISTINCT source_rel AS rel FROM transcode_jobs WHERE status IN ('queued', 'processing')".query_as<RelRow>()? {
+        out.push(PathLock { path: row.rel.clone(), lock: lock_of("transcode", "A transcode is reading this video or finishing cleanup. Wait for its worker to finish.", "busy") })
+    }
+    for row in sql"SELECT source_rel AS rel FROM offline_media_artifacts WHERE status IN ('queued', 'preparing')".query_as<RelRow>()? {
+        out.push(PathLock { path: row.rel.clone(), lock: lock_of("offline", "An offline copy is being prepared from this video.", "busy") })
+    }
+    for path in waiting_for_recovery() { out.push(PathLock { path: path.clone(), lock: lock_of("recovery", RECOVERY_REASON, "locked") }) }
+    out
+}
+@derive(sql.Row)
+pub struct RelRow { pub rel: str }
+
+pub fn current_locks(site: Site) -> Locks needs { sql.Db, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup } fails { sql.Error } {
+    let out = torrent_locks([site.media_root.clone(), site.media.clone()], torrents_owned(site.qbit))
+    out.paths.append_move(local_locks()?)
+    out
+}
+
+/// The lock on an entry itself.
+pub fn entry_lock(locks: Locks, path: str) -> Option<Lock> {
+    if locks.all.is_some() { return locks.all.clone() }
+    for p in locks.paths { if p.path == "" || same_or_inside(path, p.path) { return .Some(p.lock.clone()) } }
+    .None
+}
+
+/// Refuses a change that would touch anything locked at, above or below `path`.
+pub fn refuse_locked(locks: Locks, path: str) fails { Refused } {
+    if locks.all is .Some(l) { fail refused(423, "“${base_name(path)}” is locked: ${l.reason}") }
+    refuse_path_locked(locks, path)?
+}
+/// Without the lock for an unreachable qBittorrent: it can't own a folder that doesn't exist yet.
+pub fn refuse_path_locked(locks: Locks, path: str) fails { Refused } {
+    for p in locks.paths { if p.path == "" || path == "" || same_or_inside(path, p.path) || same_or_inside(p.path, path) { fail refused(423, "“${base_name(p.path)}” is locked: ${p.lock.reason}") } }
+}
+
+test "a torrent locks what it holds, and an unreadable qBittorrent locks everything" {
+    let t = Torrent { hash: "a", name: "Show", path: "/m/Show/S1", progress: 0.429, state: "downloading" }
+    let locks = torrent_locks(["/m"], .Available([t]))
+    assert entry_lock(locks, "Show/S1/a.mkv") is .Some(l) && l.reason.contains("42%")
+    assert entry_lock(locks, "Show").is_none() && (try refuse_locked(locks, "Show")).is_err()
+    assert (try refuse_locked(locks, "Show/S10")).is_ok()
+    let down = torrent_locks(["/m"], .Unavailable)
+    assert (try refuse_locked(down, "x")).is_err() && (try refuse_path_locked(down, "x")).is_ok()
+}
