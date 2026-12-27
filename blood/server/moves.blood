@@ -1,0 +1,76 @@
+/// Which media was at a path when. History entries keep the path they were recorded at, and each move notes
+/// the newest entry when it happened, so entries are matched to media by id and never by time.
+namespace nanime.server
+
+@derive(sql.Row)
+priv struct Move { id: i64, old_rel: str, new_rel: str, watermark: i64 }
+
+priv const MOVE: str = "id, old_rel, new_rel, COALESCE(audit_watermark, (SELECT COALESCE(MAX(audit.id), 0) FROM playback_audit_log AS audit WHERE audit.created_at < history.created_at)) AS watermark"
+/// The newest id SQLite can hold.
+priv const NEWEST: i64 = 9_007_199_254_740_991
+
+priv fn leaves(path: str) -> sql.Query { sql"(old_rel = $path OR substr($path, 1, length(old_rel) + 1) = old_rel || '/')" }
+priv fn arrives(path: str) -> sql.Query { sql"(new_rel = $path OR substr($path, 1, length(new_rel) + 1) = new_rel || '/')" }
+
+priv fn move_before(path: str, id: i64) -> Option<Move> needs { sql.Db } fails { sql.Error } {
+    sql"SELECT ${sql.frag(MOVE)} FROM media_path_history AS history WHERE id < $id AND (${leaves(path)} OR ${arrives(path)}) ORDER BY id DESC LIMIT 1".query_opt<Move>()?
+}
+priv fn move_after(path: str, id: i64) -> Option<Move> needs { sql.Db } fails { sql.Error } {
+    sql"SELECT ${sql.frag(MOVE)} FROM media_path_history AS history WHERE id > $id AND (${leaves(path)} OR ${arrives(path)}) ORDER BY id LIMIT 1".query_opt<Move>()?
+}
+priv fn move_since(path: str, entry: i64) -> Option<Move> needs { sql.Db } fails { sql.Error } {
+    sql"SELECT * FROM (SELECT ${sql.frag(MOVE)} FROM media_path_history AS history WHERE ${leaves(path)} OR ${arrives(path)}) WHERE watermark >= $entry ORDER BY id LIMIT 1".query_opt<Move>()?
+}
+
+/// Runs inside the transaction that commits the move.
+pub fn record_move(operation: str, from: str, to: str, now: i64) needs { sql.Db } fails { sql.Error } {
+    let _ = sql"INSERT INTO media_path_history (operation_id, old_rel, new_rel, created_at, audit_watermark) VALUES ($operation, $from, $to, $now, (SELECT COALESCE(MAX(id), 0) FROM playback_audit_log))".exec()?
+}
+
+priv fn rebase(path: str, from: str, to: str) -> str { "$to${path[from.len()..]}" }
+
+/// Follows what left `path` until it stops moving. None when something else arrived where it should still be.
+priv fn follow(path: str, first: Move) -> Option<str> needs { sql.Db } fails { sql.Error } {
+    let at = rebase(path, first.old_rel, first.new_rel)
+    let id = first.id
+    while move_after(at, id)? is .Some(m) {
+        if same_or_inside(at, m.new_rel) { return .None }
+        at = rebase(at, m.old_rel, m.new_rel)
+        id = m.id
+    }
+    .Some(at)
+}
+
+/// Where the media a history entry was recorded for lives now.
+pub fn path_for_entry(rel: str, entry: i64) -> Option<str> needs { sql.Db } fails { sql.Error } {
+    let .Some(m) = move_since(rel, entry)? else { return .Some(rel.clone()) }
+    if same_or_inside(rel, m.new_rel) { .None } else { follow(rel, m)? }
+}
+
+/// Where everything that ever left `rel` is now.
+pub fn departed_paths(rel: str) -> Vec<Option<str>> needs { sql.Db } fails { sql.Error } {
+    let out: Vec<Option<str>> = []
+    for m in sql"SELECT ${sql.frag(MOVE)} FROM media_path_history AS history WHERE ${leaves(rel)} ORDER BY id".query_as<Move>()? { out.push(follow(rel, m)?) }
+    out
+}
+
+/// Entries at `rel` with ids after `after` and up to `through`.
+pub struct Window { pub rel: str, pub after: i64, pub through: i64 }
+
+/// The entries that belong to whatever is at `rel` now, newest first.
+pub fn windows_for(rel: str) -> Vec<Window> needs { sql.Db } fails { sql.Error } {
+    let out: Vec<Window> = []
+    let path = rel.clone()
+    let through = NEWEST
+    let before = NEWEST
+    while true {
+        let .Some(m) = move_before(path, before)? else { out.push(Window { rel: path.clone(), after: 0, through }); break }
+        out.push(Window { rel: path.clone(), after: m.watermark, through })
+        // It left, and this media came some way Nanime didn't record.
+        if !same_or_inside(path, m.new_rel) { break }
+        path = rebase(path, m.new_rel, m.old_rel)
+        through = m.watermark
+        before = m.id
+    }
+    out
+}

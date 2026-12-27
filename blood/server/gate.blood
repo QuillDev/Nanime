@@ -1,0 +1,105 @@
+/// Who is changing which part of the library. Checking a path and claiming it happen under one lock.
+namespace nanime.server
+
+pub struct Claim { pub id: u64, pub paths: Vec<str>, pub torrent: bool }
+pub struct Claims { pub held: Vec<Claim>, pub last: u64 }
+
+pub fn Claims.new() -> Claims { Claims { held: [], last: 0 } }
+
+priv fn overlaps(a: str, b: str) -> bool { a == "" || b == "" || same_or_inside(a, b) || same_or_inside(b, a) }
+
+pub const RECOVERY_REASON: str = "An interrupted file operation here needs recovery. Restart Nanime or check the server log."
+
+pub fn Claims.is_busy(c: Claims, path: str, ignore_torrents: bool) -> bool {
+    for claim in c.held { if !(ignore_torrents && claim.torrent) && claim.paths.any({ p => overlaps(path, p) }) { return true } }
+    false
+}
+
+pub fn Claims.take(mut c: Claims, paths: Vec<str>, ignore_torrents: bool) -> u64 fails { Refused } {
+    for path in paths {
+        if path != "" { let _ = path_segments(path)? }
+        if c.is_busy(path, ignore_torrents) { fail refused(423, "A library writer is using this location. Try again in a moment.") }
+    }
+    c.last += 1
+    c.held.push(Claim { id: c.last, paths: paths.clone(), torrent: false })
+    c.last
+}
+pub fn Claims.give_back(mut c: Claims, id: u64) { c.held.retain { claim => claim.id != id } }
+
+pub shareable service Gate {
+    fn claim(paths: Vec<str>, ignore_torrents: bool) -> u64 fails { Refused }
+    fn release(id: u64)
+    fn is_busy(path: str) -> bool
+}
+
+pub layer Gate.Memory: Gate {
+    let claims: std.sync.Mutex<Claims> = std.sync.Mutex.new(Claims.new())
+
+    fn claim(paths: Vec<str>, ignore_torrents: bool) -> u64 fails { Refused } { claims.with { mut c => c.take(paths, ignore_torrents)? } }
+    fn release(id: u64) { claims.with { mut c => c.give_back(id) } }
+    fn is_busy(path: str) -> bool { claims.with { mut c => c.is_busy(path, false) } }
+}
+
+test "a claim covers everything above and below it until it is given back" {
+    let c = Claims.new()
+    let id = c.take(["Show/Season 1"], false)?
+    assert (try c.take(["Show/Season 1/a.mkv"], false)).is_err() && (try c.take(["Show"], false)).is_err()
+    let _ = c.take(["Show/Season 10"], false)?
+    c.give_back(id)
+    let _ = c.take(["Show/Season 1/a.mkv"], false)?
+}
+
+test "a seeding torrent blocks moves but not saved progress" {
+    let c = Claims { held: [Claim { id: 1, paths: ["Show"], torrent: true }], last: 1 }
+    assert (try c.take(["Show/a.mkv"], false)).is_err()
+    let _ = c.take(["Show/a.mkv"], true)?
+}
+
+@derive(std.Json)
+priv struct StoredStep { kind: str, from: Option<str>, to: str }
+
+priv fn stored_path(path: str) -> bool {
+    if js_len(path) > 4096 { return false }
+    let parts = [if is_internal_name(p) { "internal-${p[8..]}" } else { p.clone() } for p in path.split("/")]
+    (try path_segments(std.text.join(parts, "/"))).is_ok()
+}
+
+/// The places an interrupted operation touched. None when its record can't be read.
+pub fn recovery_paths(steps: str) -> Option<Vec<str>> {
+    let list = std.json.decode<Vec<StoredStep>>(steps) ?? return .None
+    if list.is_empty() { return .None }
+    let out: Vec<str> = []
+    for s in list {
+        let moves = s.kind == "move-file" || s.kind == "move-folder"
+        if !moves && s.kind != "mkdir" && s.kind != "rmdir" { return .None }
+        if moves != s.from.is_some() || !stored_path(s.to) { return .None }
+        if s.from is .Some(from) { if !stored_path(from) { return .None }; if !has_internal_segment(from) { out.push(from.clone()) } }
+        if !has_internal_segment(s.to) { out.push(s.to.clone()) }
+    }
+    .Some(out)
+}
+
+/// Every place waiting for recovery. A record that can't be read proves nowhere safe, so it locks the whole library.
+pub fn waiting_for_recovery() -> Vec<str> needs { sql.Db } {
+    let rows = sql"SELECT steps FROM library_file_operations WHERE status = 'recovery-required'".query_as<StepsRow>() ?? return [""]
+    let out: Vec<str> = []
+    for row in rows { out.append_cloned(recovery_paths(row.steps) ?? return [""]) }
+    out
+}
+@derive(sql.Row)
+priv struct StepsRow { steps: str }
+
+/// Claims `paths`, then looks for recovery. An operation keeps its own claim until it has saved that it needs
+/// recovery, so looking afterwards can't miss it.
+pub fn claim_paths(paths: Vec<str>, ignore_torrents: bool) -> u64 needs { Gate, sql.Db } fails { Refused } {
+    let id = Gate.claim(paths, ignore_torrents)?
+    let waiting = waiting_for_recovery()
+    if paths.any({ p => waiting.any({ w => overlaps(p, w) }) }) { Gate.release(id); fail refused(423, RECOVERY_REASON) }
+    id
+}
+
+test "an interrupted operation locks the places it touched, and an unreadable one locks everything" {
+    let steps = r#"[{"kind":"mkdir","from":null,"to":"New"},{"kind":"move-file","from":"Old/a.mkv","to":".nanime-trash/1/a.mkv"}]"#
+    assert recovery_paths(steps) == .Some(["New", "Old/a.mkv"])
+    for bad in ["[]", "{", r#"[{"kind":"copy","from":"a","to":"b"}]"#, r#"[{"kind":"move-file","from":null,"to":"b"}]"#, r#"[{"kind":"mkdir","from":null,"to":"../b"}]"#] { assert recovery_paths(bad).is_none() }
+}
