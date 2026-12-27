@@ -220,13 +220,7 @@ fn sized(bytes: u64) -> str {
     "${nako.ui.digits(value, 1, false)} TB"
 }
 
-fn meter(mut v: ui.View<Msg>, key: str, w: f32, part: f32, h: f32, ink: ui.Color) {
-    v.stack(key, ui.Box.fixed(w, h)) { mut v =>
-        v.decorative()
-        v.rect("all", ui.Box { w: .Fixed(w), h: .Fixed(h), style: v.style(ui.Style { bg: .Some(rgb(LINE)), radius: h / 2.0 }) })
-        v.rect("done", ui.Box { w: .Fixed(w * std.num.clamp(part, 0.0, 1.0)), h: .Fixed(h), style: v.style(ui.Style { bg: .Some(ink), radius: h / 2.0 }) })
-    }
-}
+fn meter(mut v: ui.View<Msg>, key: str, w: f32, part: f32, h: f32, ink: ui.Color) { nako.ui.meter(mut v, key, ui.Size { w, h }, part, .Some(rgb(LINE)), .Some(ink)) }
 
 fn Downloads.part(d: Downloads) -> f32 {
     let (done, all) = (0.0f64, 0.0f64)

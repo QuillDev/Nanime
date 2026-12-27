@@ -74,8 +74,7 @@ fn App.picker_panel(s: App, mut v: ui.View<Msg>) {
     let wide = std.num.min(280.0, s.w - 16.0)
     let h = std.num.min(shown.len().to_f32() * 36.0, 288.0)
     let whole = h + 12.0 + (if long { 48.0 } else { 0.0 })
-    let below = at.y + at.h + 4.0
-    let y = if below + whole > s.h - 8.0 - s.safe.bottom { std.num.max(at.y - whole - 4.0, 8.0) } else { below }
+    let y = nako.ui.menu_top(at, whole, s.h - s.safe.bottom)
     let look = ui.Style { bg: .Some(rgb(0x18181b)), radius: 14.0, border_w: 1.0, border: .Some(white(0.1)), pad: ui.Insets.all(6.0), shadow_blur: 18.0, shadow_dy: 6.0, shadow_alpha: 0.5 }
     nako.ui.popup(mut v, "picker", std.num.max(at.x + at.w - wide, 8.0), y, wide, true, .None, look, Msg.ClosePicker) { mut v =>
         if long { typing(mut v, "filter", "Search", "Search", p.query, wide - 14.0, false, false, .ClosePicker) { move change => Msg.PickerTyped(change) } }
