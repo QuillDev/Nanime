@@ -1,0 +1,131 @@
+/// Folders held open while files move. Every call names one entry inside an open folder, so a folder swapped for
+/// a link can't send a change somewhere else, and nothing is ever overwritten.
+namespace nanime.server
+
+pub struct Anchor { pub raw: i32, pub path: str }
+
+/// O_DIRECTORY, O_NOFOLLOW and O_CLOEXEC on x86-64 Linux.
+priv const FOLDER_FLAGS: i32 = 0x10000 | 0x20000 | 0x80000
+priv const NO_REPLACE: u32 = 1
+priv const REMOVE_DIR: i32 = 0x200
+
+priv fn native_failure(code: i32) -> Refused {
+    refused(409, "Native journal mutation failed (${std.os.Errno { code }.name()}). Nothing was overwritten. No unsafe rename fallback was attempted.")
+}
+
+priv fn valid_component(name: str) fails { Refused } {
+    if name == "" || name == "." || name == ".." || name.contains("/") || name.contains("\\") || name.contains("\0") { fail refused(409, "Invalid journal component.") }
+}
+
+priv fn open_dir(dir: i32, name: str) -> i32 needs { C } fails { Refused } {
+    provide { std.mem.Arena } {
+        let text = std.ffi.CStr.from_str(name) ?? fail refused(409, "Invalid journal component.")
+        return C.openat(dir, text, FOLDER_FLAGS, 0) ?? { fail refused(409, "A parent changed while the operation was running. Nothing was overwritten.") }
+    }
+}
+
+pub fn Anchor.close(a: Anchor) needs { std.sys.Fs } { std.sys.Fs.close_quiet(std.os.from_raw(a.raw)) }
+pub fn close_all(anchors: Vec<Anchor>) needs { std.sys.Fs } { for a in anchors { a.close() } }
+
+pub fn Anchor.child(a: Anchor, name: str) -> Anchor needs { C } fails { Refused } {
+    valid_component(name)?
+    Anchor { raw: open_dir(a.raw, name)?, path: if a.path == "/" { "/$name" } else { "${a.path}/$name" } }
+}
+
+/// Steps down through `names` without following a link anywhere.
+priv fn descend(move from: Anchor, names: Vec<str>) -> Anchor needs { C, std.sys.Fs } fails { Refused } {
+    let at = from
+    for name in names {
+        let next = try at.child(name)
+        at.close()
+        match move next { .Ok(n) => at = n.clone(), .Err(e) => fail e.clone() }
+    }
+    at
+}
+
+pub fn anchor_root(root: str) -> Anchor needs { C, std.sys.Fs } fails { Refused } { descend(Anchor { raw: open_dir(-100, "/")?, path: "/" }, path_parts(root))? }
+
+pub fn Anchor.parent_of(a: Anchor, path: str) -> Anchor needs { C, std.sys.Fs } fails { Refused } {
+    let names = path.split("/")
+    for n in names { valid_component(n)? }
+    let found = descend(Anchor { raw: open_dir(a.raw, ".")?, path: a.path.clone() }, names.slice(0, names.len() - 1))?
+    if (try found.check()) is .Err(e) { found.close(); fail e.clone() }
+    found
+}
+
+/// The open folder must still be where it was opened.
+pub fn Anchor.check(a: Anchor) needs { std.sys.Fs } fails { Refused } {
+    if (std.sys.Fs.read_link("/proc/self/fd/${a.raw}") ?? "") != a.path { fail refused(409, "A parent changed while the operation was running. Nothing was overwritten.") }
+}
+
+pub fn Anchor.stat(a: Anchor, name: str) -> Option<std.sys.Stat> needs { std.sys.Fs } fails { Refused } {
+    valid_component(name)?
+    a.check()?
+    try { .Some(std.sys.Fs.stat("/proc/self/fd/${a.raw}/$name")?) } catch {
+        std.sys.IoError { kind, .. } => if kind is .NotFound { .None } else { fail refused(500, "The disk couldn't be read") }
+    }
+}
+
+pub fn Anchor.is_empty(a: Anchor, name: str) -> bool needs { std.sys.Fs } fails { Refused } {
+    let found = std.sys.Fs.list_lossless("/proc/self/fd/${a.raw}/$name") ?? fail refused(500, "The disk couldn't be read")
+    found.entries.is_empty() && found.invalid.is_empty()
+}
+
+pub fn Anchor.rename(a: Anchor, name: str, to: Anchor, new_name: str) needs { C, std.sys.Fs } fails { Refused } {
+    valid_component(name)?
+    valid_component(new_name)?
+    a.check()?
+    to.check()?
+    provide { std.mem.Arena } {
+        let old = std.ffi.CStr.from_str(name) ?? fail refused(409, "Invalid journal component.")
+        let new = std.ffi.CStr.from_str(new_name) ?? fail refused(409, "Invalid journal component.")
+        try { let _ = C.renameat2(a.raw, old, to.raw, new, NO_REPLACE)? } catch { std.os.Errno { code } => fail native_failure(code) }
+    }
+}
+
+pub fn Anchor.make_dir(a: Anchor, name: str, mode: u32) -> bool needs { C, std.sys.Fs } fails { Refused } {
+    valid_component(name)?
+    a.check()?
+    provide { std.mem.Arena } {
+        let text = std.ffi.CStr.from_str(name) ?? fail refused(409, "Invalid journal component.")
+        return try { let _ = C.mkdirat(a.raw, text, mode)?; true } catch { std.os.Errno { code } => if code == 17 { false } else { fail native_failure(code) } }
+    }
+}
+
+/// Only for names in the private staging folder, never for one others can reach.
+pub fn Anchor.discard(a: Anchor, name: str, dir: bool) needs { C, std.sys.Fs } fails { Refused } {
+    valid_component(name)?
+    a.check()?
+    provide { std.mem.Arena } {
+        let text = std.ffi.CStr.from_str(name) ?? fail refused(409, "Invalid journal component.")
+        try { let _ = C.unlinkat(a.raw, text, if dir { REMOVE_DIR } else { 0 })? } catch { std.os.Errno { code } => fail native_failure(code) }
+    }
+}
+
+priv fn raw_stat(raw: i32) -> std.sys.Stat needs { std.sys.Fs } fails { Refused } {
+    let fd = std.os.from_raw(raw)
+    defer { let _ = std.os.into_raw(move fd) }
+    std.sys.Fs.stat_fd(fd) ?? fail refused(500, "The disk couldn't be read")
+}
+
+priv fn private_child(a: Anchor, name: str) -> Anchor needs { C, std.sys.Fs } fails { Refused } {
+    let _ = a.make_dir(name, 0x1c0)? // 0700
+    let made = a.child(name)?
+    let mode = match (try raw_stat(made.raw)) { .Ok(st) => st.mode & 0x1ff, .Err(_) => 0 }
+    let owner = owner_of(made.raw)
+    if mode != 0x1c0 || owner != .Some(C.getuid()) { made.close(); fail refused(409, "Journal staging must be private (owner-only 0700). Recovery is required.") }
+    made
+}
+
+/// A folder beside the library where entries wait between leaving one place and arriving at the next.
+/// It is outside what the downloader can reach, and on the same disk.
+pub fn private_stage(root: Anchor) -> Anchor needs { C, std.sys.Fs } fails { Refused } {
+    let parent = anchor_root(parent_path(root.path) ?? "/")?
+    defer parent.close()
+    let base = private_child(parent, ".nanime-journal")?
+    defer base.close()
+    let stage = private_child(base, token_hash(root.path))?
+    let same = match (try raw_stat(stage.raw)) { .Ok(st) => st.dev == raw_stat(root.raw)?.dev, .Err(_) => false }
+    if !same { stage.close(); fail refused(409, "Private journal storage and media must share a filesystem. No unsafe copy fallback was attempted.") }
+    stage
+}
