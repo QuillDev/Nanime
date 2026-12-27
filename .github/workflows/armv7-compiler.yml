@@ -1,0 +1,32 @@
+name: 32-bit Android compiler
+
+# Keeps the patched compiler in main's cache, the only one every release can read.
+on:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: armv7-compiler
+  cancel-in-progress: false
+
+jobs:
+  save:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Install Blood
+        run: .github/install-blood.sh
+      - name: Find the compiler's key
+        id: armv7
+        run: echo "key=$(android/armv7-compiler.sh --key)" >> "$GITHUB_OUTPUT"
+      - name: Reuse the compiler
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/nanime-blood-armv7
+          key: blood-armv7-${{ steps.armv7.outputs.key }}
+      - name: Build the compiler if it changed
+        run: android/armv7-compiler.sh
