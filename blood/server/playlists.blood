@@ -1,0 +1,124 @@
+/// Playlists, and the ffmpeg commands that make what they list.
+namespace nanime.server
+
+/// Keeps decode times above zero for a run from the very start, which ffmpeg would otherwise shift on its own.
+pub const TIME_SHIFT: i64 = 10
+
+pub fn segment_name(index: i64, end: str) -> str { let out = "segment-"; std.text.push_u64_pad_start(mut out, index.to_u64(), 6, std.text.Char('0')); "$out$end" }
+
+/// The number in `segment-000012<end>`, or None for any other name.
+pub fn segment_index(name: str, end: str) -> Option<i64> {
+    if name.len() != 14 + end.len() || !name.starts_with("segment-") || !name.ends_with(end) || past_digits(name, 8) != 14 { return .None }
+    (try std.num.parse_i64(name[8..14])).ok()
+}
+pub fn is_segment_name(name: str) -> bool { name == "init.mp4" || segment_index(name, ".ts").is_some() || segment_index(name, ".m4s").is_some() }
+
+test "only names a playlist can hold are served" {
+    assert segment_name(12, ".ts") == "segment-000012.ts" && segment_index("segment-000012.ts", ".ts") == .Some(12)
+    assert is_segment_name("init.mp4") && is_segment_name("segment-000001.m4s")
+    for bad in ["../index.m3u8", "segment-1.ts", "segment-0000001.ts", "segment-00000a.ts", "index.m3u8", ""] { assert !is_segment_name(bad) }
+}
+
+/// How many segments an episode has. A container can run a little past its last frame, which isn't one more.
+pub fn grid_count(duration: f64) -> i64 { std.num.max<i64>(1, std.f64.ceil((duration - 0.1) / SEGMENT.to_f64()).to_i64()) }
+
+pub fn grid_playlist(duration: f64) -> str {
+    let out = "#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-TARGETDURATION:$SEGMENT\n#EXT-X-MEDIA-SEQUENCE:0\n#EXT-X-PLAYLIST-TYPE:VOD\n"
+    for i in 0..grid_count(duration) {
+        let length = std.num.max(std.num.min(SEGMENT.to_f64(), duration - (i * SEGMENT).to_f64()), 0.001)
+        out.push("#EXTINF:${std.text.fmt_f64_fixed(length, 6)},\n${segment_name(i, ".ts")}\n")
+    }
+    out.push("#EXT-X-ENDLIST\n")
+    out
+}
+
+/// One segment for each keyframe of the video itself.
+pub fn keyframe_playlist(keyframes: Vec<f64>, duration: f64) -> str {
+    let longest: f64 = 1.0
+    let body = ""
+    for i in 0..keyframes.len() {
+        let end = if i + 1 < keyframes.len() { keyframes[i + 1] } else { std.num.max(duration, keyframes[i]) }
+        let length = std.num.max(end - keyframes[i], 0.001)
+        longest = std.num.max(longest, length)
+        body.push("#EXTINF:${std.text.fmt_f64_fixed(length, 6)},\n${segment_name(i.to_i64(), ".m4s")}\n")
+    }
+    "#EXTM3U\n#EXT-X-VERSION:7\n#EXT-X-TARGETDURATION:${std.f64.ceil(longest).to_i64()}\n#EXT-X-MEDIA-SEQUENCE:0\n#EXT-X-PLAYLIST-TYPE:VOD\n#EXT-X-INDEPENDENT-SEGMENTS\n#EXT-X-MAP:URI=\"init.mp4\"\n$body#EXT-X-ENDLIST\n"
+}
+
+test "a playlist covers the whole episode" {
+    assert grid_count(20.02) == 10 && grid_count(20.5) == 11 && grid_count(0.0) == 1
+    assert grid_playlist(3.0).contains("#EXTINF:1.000000,\nsegment-000001.ts\n#EXT-X-ENDLIST")
+    let p = keyframe_playlist([0.0, 2.7, 5.9], 9.0)
+    assert p.contains("#EXT-X-TARGETDURATION:4\n") && p.contains("#EXTINF:3.100000,\nsegment-000002.m4s\n")
+}
+
+/// Sends every segment through the session it belongs to.
+pub fn route_playlist(text: str, session: str, lease: str) -> str {
+    let start = "/hls/seg?session=$session${if lease == "" { "" } else { "&lease=$lease" }}&name="
+    let out: Vec<str> = []
+    for line in text.split("\n") {
+        if line.starts_with("#EXT-X-MAP:URI=\"") { out.push("#EXT-X-MAP:URI=\"${start}init.mp4\"") } else if line == "" || line.starts_with("#") { out.push(line.clone()) } else { out.push("$start${base_name(line)}") }
+    }
+    std.text.join(out, "\n")
+}
+
+/// Hls.js asks for a growing playlist again only after a whole segment, so the first one it gets has a few.
+pub fn is_ready_playlist(text: str) -> bool { text.contains("#EXT-X-ENDLIST") || text.split("\n").filter({ l => l != "" && !l.starts_with("#") }).len() >= 3 }
+
+test "segments are asked for through the session, with its lease" {
+    assert route_playlist("#EXTM3U\n#EXT-X-MAP:URI=\"init.mp4\"\n/tmp/x/segment-000000.ts\n", "s", "l") == "#EXTM3U\n#EXT-X-MAP:URI=\"/hls/seg?session=s&lease=l&name=init.mp4\"\n/hls/seg?session=s&lease=l&name=segment-000000.ts\n"
+    assert !is_ready_playlist("#EXTM3U\na\nb") && is_ready_playlist("a\nb\nc") && is_ready_playlist("a\n#EXT-X-ENDLIST")
+}
+
+priv fn joined_args(parts: Vec<Vec<str>>) -> Vec<str> { let out: Vec<str> = []; for p in parts { out.append_cloned(p) }; out }
+
+/// Stereo AAC plays everywhere as it is.
+priv fn audio_args(audio: Option<AudioTrack>) -> Vec<str> {
+    let t = audio ?? return []
+    if t.codec == "aac" && t.channels <= 2 { ["-c:a", "copy"] } else { ["-c:a", "aac", "-ac", "2", "-b:a", "160k"] }
+}
+priv fn audio_map(audio: Option<AudioTrack>) -> Vec<str> { match audio { .Some(t) => ["-map", "0:${t.index}"], .None => [] } }
+
+/// Repackages from the keyframe at or before `seek`, one segment for each keyframe. Fragment times are the episode's own,
+/// so segments from different runs fit together. Browsers take HEVC only as hvc1.
+pub fn passthrough_args(input: str, audio: Option<AudioTrack>, folder: str, seek: f64) -> Vec<str> {
+    joined_args([
+        ["-nostdin", "-hide_banner", "-loglevel", "error", "-copyts", "-noaccurate_seek", "-ss", std.text.fmt_f64_fixed(seek, 6), "-i", input.clone(), "-map", "0:v:0"], audio_map(audio),
+        ["-c:v", "copy", "-tag:v", "hvc1"], audio_args(audio),
+        ["-output_ts_offset", "$TIME_SHIFT", "-hls_segment_options", "movflags=+frag_discont", "-muxdelay", "0", "-f", "hls", "-hls_time", "0.001", "-hls_list_size", "0", "-hls_playlist_type", "event",
+            "-hls_segment_type", "fmp4", "-hls_fmp4_init_filename", "init.mp4", "-hls_flags", "independent_segments+temp_file", "-hls_segment_filename", "$folder/segment-%06d.m4s", "$folder/index.m3u8"],
+    ])
+}
+
+/// Converts segments `first` up to `end`. Every run cuts on the same frames, so its segments can be kept and mixed with
+/// any other's. Audio is always encoded again, since copied audio would start before the cut.
+pub fn cached_args(input: str, audio: Option<AudioTrack>, folder: str, first: i64, end: i64, duration: f64) -> Vec<str> {
+    let start = first * SEGMENT
+    let stop = std.num.min((end * SEGMENT).to_f64(), duration)
+    let sound: Vec<str> = if audio.is_some() { ["-af", "atrim=start=$start:end=${std.text.fmt_f64_fixed(stop, 6)}", "-c:a", "aac", "-ac", "2", "-b:a", "192k"] } else { [] }
+    joined_args([
+        ["-nostdin", "-hide_banner", "-loglevel", "error", "-copyts", "-ss", "$start", "-t", std.text.fmt_f64_fixed(stop - start.to_f64(), 6), "-i", input.clone(), "-map", "0:v:0"], audio_map(audio),
+        ["-c:v", "libx264", "-preset", "faster", "-tune", "animation", "-crf", "20", "-maxrate", "6M", "-bufsize", "12M", "-pix_fmt", "yuv420p", "-threads", "4", "-sc_threshold", "0", "-flags", "+cgop", "-force_key_frames", "expr:gte(t,n_forced*$SEGMENT)"], sound,
+        ["-output_ts_offset", "$TIME_SHIFT", "-muxdelay", "0", "-f", "hls", "-hls_time", "0.001", "-hls_list_size", "0", "-hls_playlist_type", "event", "-start_number", "$first",
+            "-hls_flags", "independent_segments+temp_file", "-hls_segment_filename", "$folder/segment-%06d.ts", "$folder/index.m3u8"],
+    ])
+}
+
+/// Streams from segment `first` to the end. `position` is the audio track's place in a stored copy.
+/// A copy seeks a little past the cut, and lands on the keyframe that is on it.
+pub fn live_args(source: PlaySource, audio: Option<AudioTrack>, position: Option<u64>, folder: str, first: i64, duration: f64, site: Site) -> Vec<str> {
+    let start = (first * SEGMENT).to_f64()
+    let copy = source.mode == "copy"
+    let at = std.text.fmt_f64_fixed(if copy { start + SEGMENT.to_f64() / 4.0 } else { start }, 3)
+    let vaapi = site.hwaccel == "vaapi"
+    let grid: Vec<str> = ["-flags", "+cgop", "-force_key_frames", "expr:gte(t,n_forced*$SEGMENT)"]
+    let video: Vec<str> = if copy { ["-c:v", "copy"] } else if vaapi { ["-vf", "scale_vaapi=format=nv12", "-c:v", "h264_vaapi", "-b:v", "6M", "-maxrate", "8M", "-bufsize", "12M"] } else { ["-c:v", "libx264", "-preset", "veryfast", "-crf", "23", "-pix_fmt", "yuv420p", "-sc_threshold", "0"] }
+    let map: Vec<str> = if position is .Some(n) { ["-map", "0:a:$n"] } else { audio_map(audio) }
+    joined_args([
+        ["-nostdin", "-hide_banner", "-loglevel", "error"], if vaapi { ["-hwaccel", "vaapi", "-hwaccel_device", site.vaapi_device.clone(), "-hwaccel_output_format", "vaapi"] } else { [] },
+        if copy { ["-noaccurate_seek"] } else { [] }, ["-ss", at.clone(), "-i", source.input.clone(), "-t", std.text.fmt_f64_fixed(std.num.max(0.0, duration - start), 6), "-map", "0:v:0"], map,
+        video, if copy { [] } else { grid }, audio_args(audio),
+        ["-output_ts_offset", at.clone(), "-muxdelay", "0", "-f", "hls", "-hls_time", "$SEGMENT", "-hls_list_size", "0", "-hls_playlist_type", "event", "-start_number", "$first",
+            "-hls_flags", "independent_segments+temp_file", "-hls_segment_filename", "$folder/segment-%06d.ts", "$folder/index.m3u8"],
+    ])
+}

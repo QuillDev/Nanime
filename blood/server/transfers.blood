@@ -229,12 +229,13 @@ pub fn clock_seconds(text: str) -> f64 {
 }
 
 /// What ffmpeg has said so far about a stream it is copying.
-priv struct Copying { length: f64, done: f64, bytes: u64, said: str }
-priv fn Copying.hear(mut c: Copying, line: str) {
+pub struct Copying { length: f64, done: f64, bytes: u64, said: str, speed: f64 = 0.0 }
+pub fn Copying.hear(mut c: Copying, line: str) {
     let at = line.find("=") ?? 0
     if at > 0 && std.text.skip_bytes(line, 0, { b => std.text.is_ascii_lower(b) || std.text.is_ascii_digit(b) || b == '_' }) == at {
         let value = std.text.trim(line[at + 1..].clone())
         if line.starts_with("out_time_us=") { c.done = (std.num.parse_f64(value) ?? 0.0) / 1_000_000.0 }
+        if line.starts_with("speed=") { c.speed = std.num.parse_f64(value.replace("x", "")) ?? 0.0 }
         if line.starts_with("total_size=") { c.bytes = std.num.parse_u64(value) ?? c.bytes }
         return
     }

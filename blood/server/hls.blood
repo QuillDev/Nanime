@@ -1,0 +1,441 @@
+/// Streaming to players that can't take the file as it is.
+namespace nanime.server
+
+priv struct Watching { rel: str, abs: str, source: PlaySource, audio: Option<AudioTrack>, position: Option<u64>, choice: str, duration: f64, start: f64, user: i64, player: str, lease: str }
+
+/// The track to play: the one asked for, the show's saved choice, the viewer's language, the default, then the first.
+/// Fails when the one asked for isn't there.
+pub fn choose_audio(tracks: Vec<AudioTrack>, asked: Option<i64>, saved: Option<AudioChoice>, language: Option<str>) -> Option<AudioTrack> fails { Refused } {
+    if asked is .Some(i) { for t in tracks { if t.index == i { return .Some(t.clone()) } }; fail refused(404, "Audio track not found") }
+    if saved is .Some(c) {
+        let want = plain_language(c.language)
+        let label = std.text.lower(std.text.trim(c.label))
+        for t in tracks { if plain_language(t.language) == want && std.text.lower(std.text.trim(t.label)) == label { return .Some(t.clone()) } }
+        if want != "" && want != "und" { for t in tracks { if plain_language(t.language) == want { return .Some(t.clone()) } } }
+    }
+    if language is .Some(l) { for t in tracks { if plain_language(t.language) == plain_language(l) { return .Some(t.clone()) } } }
+    for t in tracks { if t.is_default { return .Some(t.clone()) } }
+    if tracks.is_empty() { .None } else { .Some(tracks[0].clone()) }
+}
+priv fn plain_language(text: str) -> str {
+    let base = std.text.lower(std.text.trim(text)).replace("_", "-").split("-")[0].clone()
+    match base { "eng" => "en", "jpn" => "ja", _ => base }
+}
+
+test "the show's saved audio wins over the account's language, and an exact ask over both" {
+    let en = AudioTrack { index: 1, codec: "aac", language: "eng", label: "ENG · Mono", channels: 1, is_default: true }
+    let ja = AudioTrack { index: 2, language: "jpn", label: "JPN · Mono", is_default: false, ..en.clone() }
+    let all: Vec<AudioTrack> = [en, ja]
+    let saved: Option<AudioChoice> = .Some(AudioChoice { language: "ja", label: "Gone" })
+    assert choose_audio(all, .None, .None, .None)? is .Some(t) && t.index == 1
+    assert choose_audio(all, .None, saved.clone(), .Some("en"))? is .Some(t) && t.index == 2
+    assert choose_audio(all, .Some(1), saved, .None)? is .Some(t) && t.index == 1
+    assert choose_audio(all, .None, .None, .Some("ja"))? is .Some(t) && t.index == 2
+    assert (try choose_audio(all, .Some(9), .None, .None)).is_err() && choose_audio([], .None, .None, .None)?.is_none()
+}
+
+@derive(std.Json)
+priv struct SavedKeyframes { signature: str, keyframes: Vec<f64> }
+
+/// When each keyframe of a video shows. Reading them takes seconds, so they are kept until the file changes.
+pub fn source_keyframes(abs: str, site: Site) -> Vec<f64> needs { Memory, std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    let st = std.sys.Fs.stat(abs) ?? return []
+    let signature = "${st.len}:${js_mtime(st)}"
+    let path = "${site.cache}/keyframes/${token_hash(abs)}.json"
+    while !Memory.begin(path) { std.sys.Clock.sleep(std.time.millis(20)) }
+    defer Memory.end(path)
+    if (try std.sys.Fs.read(path)) is .Ok(text) && (try std.json.decode_bytes<SavedKeyframes>(text)) is .Ok(saved) && saved.signature == signature { return saved.keyframes.clone() }
+    let ran = run_program("ffprobe", ["-v", "error", "-select_streams", "v:0", "-show_entries", "packet=pts_time,flags", "-of", "csv=p=0", abs.clone()], 0)
+    if !ran.ok { return [] }
+    let out: Vec<f64> = []
+    for line in std.text.from_utf8_lossy(ran.out).split("\n") {
+        let parts = line.split(",")
+        if parts.len() >= 2 && parts[1].contains("K") && (try std.num.parse_f64(parts[0])) is .Ok(t) { out.push(t) }
+    }
+    out.sort_by { a, b => if a < b { std.Ordering.Less } else if a > b { std.Ordering.Greater } else { std.Ordering.Equal } }
+    std.sys.Fs.make_dir_all("${site.cache}/keyframes") ?? ()
+    std.sys.Fs.write_atomic(path, std.bytes.of_str(std.json.encode(SavedKeyframes { signature, keyframes: out.clone() }))) ?? ()
+    out
+}
+
+/// The keyframe closest to `time`. Containers can disagree about one by a few frames.
+pub fn nearest_keyframe(keyframes: Vec<f64>, time: f64) -> i64 {
+    let best: u64 = 0
+    for i in 0..keyframes.len() { if std.f64.abs(keyframes[i] - time) < std.f64.abs(keyframes[best] - time) { best = i } }
+    best.to_i64()
+}
+
+test "a time finds its closest keyframe" { assert nearest_keyframe([0.0, 2.7, 5.9], 2.6) == 1 && nearest_keyframe([0.0, 2.7, 5.9], 99.0) == 2 && nearest_keyframe([], 1.0) == 0 }
+
+/// Where converted segments of this version of a video, with this audio, are kept.
+priv fn segment_cache(abs: str, audio: Option<AudioTrack>, site: Site) -> Option<str> needs { std.sys.Fs } {
+    let st = std.sys.Fs.stat(abs) ?? return .None
+    let track = match audio { .Some(t) => "${t.index}", .None => "none" }
+    .Some("${site.media_root}/.nanime-segments/${token_hash("h264-faster-crf20-aac192-v2\0$abs\0${st.len}\0${js_mtime(st)}\0$track")[..32]}")
+}
+
+priv fn segments_in(folder: str, end: str) -> Vec<i64> needs { std.sys.Fs } {
+    let out: Vec<i64> = []
+    for e in std.sys.Fs.list(folder) ?? [] { if segment_index(e.name, end) is .Some(i) { out.push(i) } }
+    out.sort()
+    out
+}
+priv fn is_file(path: str) -> bool needs { std.sys.Fs } { (try std.sys.Fs.stat(path)) is .Ok(st) && st.kind is .File }
+
+/// Stops a session's encoders and removes its files. Converted segments stay.
+pub fn end_session(id: str) needs { Hls, std.sys.Fs, std.sys.Clock } {
+    let s = Hls.take(id) ?? return
+    while Hls.runs_of(id).any({ r => r.state != RunState.Ended }) { std.sys.Clock.sleep(std.time.millis(10)) }
+    for r in Hls.runs_of(id) { std.sys.Fs.remove_tree(r.folder) ?? () }
+    std.sys.Fs.remove_tree(s.folder) ?? ()
+    Hls.closed(s)
+}
+
+/// Keeps finished segments. The newest may have been cut short, so it is left out until the run ends well.
+priv fn keep_segments(r: HlsRun, all: bool) needs { std.sys.Fs } {
+    let done = segments_in(r.folder, ".ts")
+    if !all && !done.is_empty() { done.truncate(done.len() - 1) }
+    for i in done {
+        let name = segment_name(i, ".ts")
+        if !is_file("${r.cache}/$name") { std.sys.Fs.link_os(std.path.OsPath.from_str("${r.folder}/$name"), std.path.OsPath.from_str("${r.cache}/$name")) ?? () }
+    }
+}
+
+/// One of the threads that run ffmpeg for streams.
+pub fn run_encoders(site: Site) needs { Hls, Chores, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Stdio } {
+    while Hls.next_run() is .Some(id) {
+        if Chores.stopping() || !Hls.begin_run(id) { Hls.end_run(id, false, ""); continue }
+        let .Some(r) = Hls.run(id) else { continue }
+        let c = std.sys.command(if r.cache != "" && !site.nice.is_empty() { site.nice[0].clone() } else { "ffmpeg" })
+        if r.cache != "" && !site.nice.is_empty() { c.args.append_cloned(["-n", "10", "ffmpeg"]) }
+        c.args.append_cloned(r.args)
+        let started = try std.sys.spawn_io(c, std.sys.SpawnOptions { stdin: .Null, stdout: .Null, stderr: .Capture, own_group: true, reset_sigpipe: true })
+        match move started {
+            .Ok(child) => see_through(r, move child),
+            .Err(_) => Hls.end_run(id, false, "ffmpeg couldn't be started"),
+        }
+    }
+}
+
+priv fn see_through(r: HlsRun, move child: std.sys.IoChild) needs { Hls, Chores, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Stdio } {
+    let tended = now_ms()
+    while true {
+        let exit: Option<std.sys.Exit> = child.wait_within(50_000_000) ?? .Some(std.sys.Exit.Unknown)
+        if exit is .Some(how) {
+            let said = match (try std.sys.IoChild.close(move child)) { .Ok(o) => std.text.trim(o.stderr), .Err(_) => "" }
+            let ok = how is .Code { code } && code == 0
+            if ok && r.cache != "" { keep_segments(r, true) }
+            let why = if ok { "" } else if said == "" { "ffmpeg failed" } else { said }
+            Hls.end_run(r.id, ok, why)
+            if why != "" && Hls.run(r.id) is .Some(now) && !now.stop { std.sys.Stdio.eprintln("nanime: a stream failed: $why") }
+            return
+        }
+        let .Some(now) = Hls.run(r.id) else { break }
+        // Killed outright: asked nicely, ffmpeg would finish the segment early and it would look whole.
+        if now.stop || Chores.stopping() { break }
+        if r.cache != "" && now_ms() - tended >= 250 {
+            tended = now_ms()
+            keep_segments(r, false)
+            let done = segments_in(r.folder, ".ts")
+            // Far ahead of anyone watching. Asking for more starts a new run.
+            if !done.is_empty() && done[done.len() - 1] - now.wanted > 45 { Hls.stop_run(r.id); break }
+        }
+    }
+    std.sys.IoChild.abort(move child)
+    Hls.end_run(r.id, false, "")
+}
+
+priv fn start_run(s: HlsSession, index: i64) -> HlsRun needs { Hls, std.sys.Fs, std.sys.Random } fails { Refused, std.os.Errno } {
+    let live = Hls.runs_of(s.id).filter({ r => r.running() })
+    // A seek may overlap one other run. Older ones stop.
+    if live.len() >= 2 { for i in 0..live.len() - 1 { Hls.stop_run(live[i].id) } }
+    let id = uuid_from(std.sys.Random.bytes(16)?)
+    let folder = if s.mode == "cached" { "${s.cache}/runs/$id" } else { "${s.folder}/run-$id" }
+    std.sys.Fs.make_dir_all(folder) ?? fail refused(503, "Stream could not start")
+    let end = grid_count(s.duration)
+    let args: Vec<str> = []
+    if s.mode == "cached" {
+        // It stops at the first segment that is already there.
+        let kept = segments_in(s.cache, ".ts")
+        for i in kept { if i > index { end = std.num.min(end, i) } }
+        args = cached_args(s.input, s.audio, folder, index, end, s.duration)
+    } else {
+        end = s.keyframes.len().to_i64()
+        let time = s.keyframes[index.to_u64()]
+        let next = if index + 1 < end { s.keyframes[index.to_u64() + 1] } else { time + 1.0 }
+        args = passthrough_args(s.input, s.audio, folder, time + std.num.min(0.02, (next - time) / 2.0))
+    }
+    let r = HlsRun { id, session: s.id.clone(), folder, args, first: index, end, cache: if s.mode == "cached" { s.cache.clone() } else { "" }, wanted: index }
+    Hls.add_run(r)
+    r
+}
+
+/// Makes sure a run is on its way to segment `index`: one that will be there soon, or a new one.
+priv fn send_run(s: HlsSession, index: i64) needs { Hls, Memory, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Refused, std.os.Errno } {
+    let key = "hls-run:${s.id}"
+    while !Memory.begin(key) { std.sys.Clock.sleep(std.time.millis(5)) }
+    defer Memory.end(key)
+    let cached = s.mode == "cached"
+    for r in Hls.runs_of(s.id) {
+        if !r.running() || index < r.first || (cached && index >= r.end) { continue }
+        let reached = (r.base ?? r.first) + segments_in(r.folder, if cached { ".ts" } else { ".m4s" }).len().to_i64()
+        if index < reached + (if cached { 8 } else { 40 }) { Hls.want(r.id, index); return }
+    }
+    let _ = start_run(s, index)?
+}
+
+/// Which keyframe a run really started at. ffmpeg may land before the one asked for.
+priv fn find_base(s: HlsSession, r: HlsRun) -> Option<i64> needs { Hls, Memory, std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    if r.base.is_some() { return r.base }
+    let first = "${r.folder}/${segment_name(0, ".m4s")}"
+    if !is_file(first) || !is_file("${r.folder}/init.mp4") { return .None }
+    let key = "hls-base:${r.id}"
+    while !Memory.begin(key) { std.sys.Clock.sleep(std.time.millis(5)) }
+    defer Memory.end(key)
+    if Hls.run(r.id) is .Some(now) && now.base.is_some() { return now.base }
+    let ran = run_program("ffprobe", ["-v", "error", "-select_streams", "v:0", "-read_intervals", "%+#1", "-show_entries", "packet=pts_time", "-of", "csv=p=0", "concat:${r.folder}/init.mp4|$first"], 15_000)
+    if !ran.ok { return .None }
+    let line = std.text.trim(std.text.from_utf8_lossy(ran.out).split("\n")[0])
+    let at = std.num.parse_f64(line.split(",")[0]) ?? return .None
+    let base = nearest_keyframe(s.keyframes, at - TIME_SHIFT.to_f64())
+    Hls.set_base(r.id, base)
+    .Some(base)
+}
+
+/// A finished segment, if some run or the cache has it.
+priv fn made_segment(s: HlsSession, name: str, index: i64) -> Option<str> needs { Hls, Memory, std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    if s.mode == "cached" {
+        if is_file("${s.cache}/$name") { return .Some("${s.cache}/$name") }
+        // ffmpeg renames a segment into place once it is whole.
+        for r in Hls.runs_of(s.id) { if is_file("${r.folder}/$name") { return .Some("${r.folder}/$name") } }
+        return .None
+    }
+    for r in Hls.runs_of(s.id) {
+        let base = find_base(s, r) ?? continue
+        // Every run writes the same first part.
+        if name == "init.mp4" { return .Some("${r.folder}/init.mp4") }
+        if index < base { continue }
+        let path = "${r.folder}/${segment_name(index - base, ".m4s")}"
+        if is_file(path) { return .Some(path) }
+    }
+    .None
+}
+
+/// Waits a little under what hls.js allows, so a slow segment is asked for again instead of failing.
+priv fn wait_segment(s: HlsSession, name: str) -> Option<str> needs { Hls, Memory, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process } fails { Refused, std.os.Errno } {
+    let count = if s.mode == "cached" { grid_count(s.duration) } else { s.keyframes.len().to_i64() }
+    let index = if name == "init.mp4" && s.mode == "passthrough" { 0 } else { segment_index(name, if s.mode == "cached" { ".ts" } else { ".m4s" }) ?? return .None }
+    if index >= count { return .None }
+    let until = now_ms() + 8000
+    while now_ms() < until {
+        if made_segment(s, name, index) is .Some(path) { return .Some(path.clone()) }
+        if !(Hls.find(s.id) is .Some(now) && now.error == "") { return .None }
+        let runs = Hls.runs_of(s.id)
+        // A run went over it and ended well, so there is no picture there.
+        if s.mode == "cached" && runs.any({ r => r.state == RunState.Ended && r.ok && r.first <= index && index < r.end }) { return made_segment(s, name, index) }
+        if !(name == "init.mp4" && runs.any({ r => r.running() })) { send_run(s, index)? }
+        std.sys.Clock.sleep(std.time.millis(25))
+    }
+    .None
+}
+
+/// Runs a restart or a crash left behind. Their newest segment may be cut short.
+priv fn drop_old_runs(cache: str) needs { std.sys.Fs, std.sys.Clock } {
+    for e in std.sys.Fs.list("$cache/runs") ?? [] {
+        let st = std.sys.Fs.stat("$cache/runs/${e.name}") ?? continue
+        if st.modified.ns / 1_000_000 < now_ms() - 600_000 { std.sys.Fs.remove_tree("$cache/runs/${e.name}") ?? () }
+    }
+}
+
+priv fn open_session(w: Watching, key: str, first: i64, site: Site) -> HlsSession needs { Hls, Memory, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process } fails { Refused, std.os.Errno } {
+    let broken = refused(503, "Stream could not start")
+    let id = uuid_from(std.sys.Random.bytes(16)?)
+    let folder = "${site.streams}/$id"
+    let s = HlsSession { id: id.clone(), key: key.clone(), user: w.user, folder: folder.clone(), start: (first * SEGMENT).to_f64(), mode: w.source.mode.clone(), input: w.source.input.clone(), audio: w.audio.clone(), duration: w.duration, codec: w.source.codec.clone(), cache: "", keyframes: [], legacy: w.lease == "", last: now_ms() }
+    std.sys.Fs.make_dir_all(folder) ?? fail broken
+    match w.source.mode {
+        "cached" => {
+            s.cache = segment_cache(w.abs, w.audio, site) ?? fail broken
+            std.sys.Fs.make_dir_all("${s.cache}/runs") ?? fail broken
+            drop_old_runs(s.cache)
+        }
+        "passthrough" => {
+            s.keyframes = source_keyframes(w.abs, site)
+            if s.keyframes.is_empty() { fail broken }
+            s.start = s.keyframes[0]
+        }
+        _ => Hls.add_run(HlsRun { id: id.clone(), session: id.clone(), folder: folder.clone(), args: live_args(w.source, w.audio, w.position, folder, first, w.duration, site), first, end: grid_count(w.duration), cache: "", wanted: first }),
+    }
+    Hls.put(s)
+    s
+}
+
+/// The session for this video, audio and starting point, shared by a viewer's players. None when every place is taken.
+/// It comes back held, so it can't close before the player has it.
+priv fn session_for(w: Watching, site: Site) -> Option<HlsSession> needs { Hls, Memory, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process } fails { Refused, std.os.Errno } {
+    let on_demand = w.source.mode == "cached" || w.source.mode == "passthrough"
+    let latest = std.num.max(0.0, w.duration - SEGMENT.to_f64())
+    let first = if on_demand { 0 } else { std.f64.floor(std.num.min(w.start, latest) / SEGMENT.to_f64()).to_i64() }
+    let key = token_hash("${w.user}\0${w.abs}\0${w.choice}\0$first\0${if w.lease == "" { "legacy" } else { "managed" }}\0${w.source.input}\0${w.source.mode}")
+    let lock = "hls-open:$key"
+    while !Memory.begin(lock) { std.sys.Clock.sleep(std.time.millis(10)) }
+    defer Memory.end(lock)
+    if Hls.by_key(key) is .Some(s) && s.error == "" && Hls.hold(s.id, 1) { return .Some(s.clone()) }
+    while true {
+        match Hls.reserve(w.user, w.lease != "", now_ms()) {
+            .Yes => break,
+            .Wait => std.sys.Clock.sleep(std.time.millis(20)),
+            .Close(id) => end_session(id),
+            .No => return .None,
+        }
+    }
+    defer Hls.opened(w.user)
+    let s = open_session(w, key, first, site)?
+    let _ = Hls.hold(s.id, 1)
+    .Some(s)
+}
+
+priv fn playlist_for(s: HlsSession) -> Option<str> needs { Hls, std.sys.Fs, std.sys.Clock } {
+    if s.mode == "cached" { return .Some(grid_playlist(s.duration)) }
+    if s.mode == "passthrough" { return .Some(keyframe_playlist(s.keyframes, s.duration)) }
+    let until = now_ms() + 20_000
+    let latest: Option<str> = .None
+    while now_ms() < until {
+        let ended = Hls.run(s.id) is .Some(r) && r.state == RunState.Ended
+        if (try std.sys.Fs.read("${s.folder}/index.m3u8")) is .Ok(text) { latest = .Some(std.text.from_utf8_lossy(text)) }
+        if latest is .Some(t) && (ended || is_ready_playlist(t)) { return latest.clone() }
+        if ended || !(Hls.find(s.id) is .Some(now) && now.error == "") { return .None }
+        std.sys.Clock.sleep(std.time.millis(25))
+    }
+    latest
+}
+
+priv fn free_lease(user: i64, player: str, lease: str) -> bool needs { Hls, std.sys.Fs, std.sys.Clock } {
+    let f = Hls.release(user, player, lease, now_ms())
+    if f.close is .Some(id) { end_session(id) }
+    f.ok
+}
+
+priv fn open_playlist(w: Watching, site: Site) -> Reply needs { Hls, Memory, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Stdio } fails { Refused, std.os.Errno } {
+    let over = refused(410, "Playback lease has ended")
+    if (w.lease == "") != (w.player == "") { fail over }
+    if w.lease != "" {
+        let before = Hls.own(w.user, w.player, w.lease) ?? fail over
+        if before != "" { let _ = free_lease(w.user, w.player, before) }
+        if !Hls.owns(w.user, w.player, w.lease) { fail over }
+    }
+    let opened = try { session_for(w, site)? } catch {
+        Refused { status, why } => { Hls.disown(w.user, w.player, w.lease); fail refused(status, why) }
+        std.os.Errno { .. } => { Hls.disown(w.user, w.player, w.lease); fail refused(503, "Stream could not start") }
+    }
+    let .Some(s) = opened else {
+        Hls.disown(w.user, w.player, w.lease)
+        return Reply.text(429, "No HLS encoder is currently available").with("retry-after", "2")
+    }
+    let bound = if w.lease == "" { Hls.touch(s.id, w.user, "", now_ms()) } else { Hls.bind(s.id, w.user, w.player, w.lease, now_ms()) }
+    if bound && s.mode == "passthrough" && !s.keyframes.is_empty() {
+        // Started now, so it is under way when the player asks.
+        let at = nearest_keyframe(s.keyframes, w.start)
+        if made_segment(s, segment_name(at, ".m4s"), at).is_none() { let _: Option<()> = try send_run(s, at) }
+    }
+    let text: Option<str> = if bound { playlist_for(s) } else { .None }
+    let _ = Hls.hold(s.id, -1)
+    let .Some(list) = text else {
+        if bound && w.lease != "" { let _ = free_lease(w.user, w.player, w.lease) }
+        if Hls.find(s.id) is .Some(now) && now.claims == 0 && now.leases.is_empty() { end_session(s.id) }
+        if bound { fail refused(503, "Stream could not start") } else { fail over }
+    }
+    let _ = Hls.touch(s.id, w.user, w.lease, now_ms())
+    let reply = Reply { status: 200, headers: [("content-type", "application/vnd.apple.mpegurl"), ("cache-control", "no-store"), ("x-nanime-hls-session", s.id.clone()), ("x-nanime-hls-start", js_number(s.start))], body: .Bytes(std.bytes.of_str(route_playlist(list, s.id, w.lease))) }
+    // Lets a player whose decoder fails on the original ask for a converted stream.
+    if s.codec != "" { reply.with("x-nanime-hls-passthrough", s.codec) } else { reply }
+}
+
+priv fn is_uuid(text: str) -> bool { text.len() == 36 && std.text.skip_bytes(text, 0, { c => c == '-' || std.enc.hex_nibble(c).is_some() }) == 36 }
+
+/// A lease or player id from the address, "" when there is none.
+priv fn id_param(r: Request, name: str) -> str fails { Refused } {
+    let id = r.param(name) ?? return ""
+    if !is_uuid(id) { fail refused(400, "Bad request") }
+    id
+}
+
+pub fn index_reply(r: Request, user: User, rel: str, abs: str, site: Site) -> Reply needs { Hls, Memory, sql.Db, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Stdio } fails { Refused, sql.Error, std.os.Errno } {
+    let bad = refused(400, "Bad request")
+    let asked: Option<i64> = if r.param("audio") is .Some(a) { .Some(std.num.parse_i64(a) ?? fail bad) } else { .None }
+    let start: f64 = std.num.parse_f64(r.param("start") ?? "0") ?? fail bad
+    if (asked ?? 0) < 0 || !(start >= 0.0 && start < 1.0e9) { fail bad }
+    let player = id_param(r, "player")?
+    let lease = id_param(r, "lease")?
+    let source = plan_for_client(abs, rel, Client { hevc: r.param("hevc") == .Some("1"), av1: r.param("av1") == .Some("1"), convert: r.param("convert") == .Some("1") }, true, site)? ?? fail refused(409, "This video must be transcoded before it can play")
+    let tracks = audio_tracks(abs)
+    let saved = audio_choice_for(user.id, rel)?
+    let audio = choose_audio(tracks, asked, saved, user.audio)?
+    // A stored copy keeps every audio track in order, so a track keeps its place, not its number.
+    let position: Option<u64> = if source.input != abs && audio is .Some(t) { tracks.find_index({ x => x.index == t.index }) } else { .None }
+    let choice = match audio { .Some(t) => "${t.index}", .None => "none" }
+    open_playlist(Watching { rel: rel.clone(), abs: abs.clone(), source, audio, position, choice, duration: duration_of(abs), start, user: user.id, player, lease }, site)?
+}
+
+pub fn segment_reply(r: Request, user: User) -> Reply needs { Hls, Memory, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process } fails { Refused, std.os.Errno } {
+    let name = r.param("name") ?? ""
+    let id = r.param("session") ?? ""
+    let lease = id_param(r, "lease")?
+    if id == "" || !is_segment_name(name) { fail refused(400, "Bad request") }
+    if !Hls.touch(id, user.id, lease, now_ms()) { fail refused(404, "Not found") }
+    let s = Hls.find(id) ?? fail refused(404, "Not found")
+    let path: Option<str> = if s.on_demand() { wait_segment(s, name)? } else if is_file("${s.folder}/$name") { .Some("${s.folder}/$name") } else { .None }
+    let _ = Hls.touch(id, user.id, lease, now_ms())
+    if path is .Some(p) && whole_file(p) is .Some(file) { return file.with("content-type", if name.ends_with(".ts") { "video/mp2t" } else { "video/mp4" }).with("cache-control", "private, max-age=3600, immutable") }
+    if Hls.find(id) is .Some(now) && now.error != "" { return Reply.text(503, "Stream failed") }
+    if s.on_demand() { Reply.text(503, "Segment not ready").with("retry-after", "1") } else { Reply.text(425, "Segment not ready") }
+}
+
+@derive(std.Json)
+priv struct ReleasedView { released: bool }
+
+pub fn release_reply(r: Request, user: User) -> Reply needs { Hls, std.sys.Fs, std.sys.Clock } fails { Refused } {
+    let player = id_param(r, "player")?
+    let lease = id_param(r, "lease")?
+    if player == "" || lease == "" { fail refused(400, "Bad request") }
+    Reply.json(ReleasedView { released: free_lease(user.id, player, lease) })
+}
+
+@derive(std.Json)
+priv struct Converted { duration: f64, kept: Vec<Vec<f64>>, converting: Vec<Vec<f64>> }
+
+/// Segments in a row as spans of seconds. The last one runs to the very end.
+priv fn spans(indexes: Vec<i64>, duration: f64) -> Vec<Vec<f64>> {
+    let count = grid_count(duration)
+    let out: Vec<Vec<f64>> = []
+    let from: i64 = -1
+    for n in 0..indexes.len() {
+        let i = indexes[n]
+        if i >= count { break }
+        if from < 0 { from = i }
+        if n + 1 < indexes.len() && indexes[n + 1] == i + 1 && i + 1 < count { continue }
+        out.push([(from * SEGMENT).to_f64(), if i + 1 >= count { duration } else { ((i + 1) * SEGMENT).to_f64() }])
+        from = -1
+    }
+    out
+}
+
+test "converted parts are told as spans of time" { assert spans([0, 1, 4, 9, 10], 20.0) == [[0.0, 4.0], [8.0, 10.0], [18.0, 20.0]] && spans([], 20.0).is_empty() }
+
+/// Which parts of an episode are converted and kept, and which are being converted.
+pub fn converted_reply(r: Request, user: User, rel: str, abs: str, site: Site) -> Reply needs { Hls, Memory, sql.Db, std.sys.Fs, std.sys.Clock, std.sys.Process } fails { Refused, sql.Error } {
+    let bad = refused(400, "Bad request")
+    let asked: Option<i64> = if r.param("audio") is .Some(a) { .Some(std.num.parse_i64(a) ?? fail bad) } else { .None }
+    let audio = (try choose_audio(audio_tracks(abs), asked, audio_choice_for(user.id, rel)?, user.audio)).ok() ?? fail bad
+    let duration = duration_of(abs)
+    if duration <= 0.0 { fail bad }
+    let cache = segment_cache(abs, audio, site) ?? fail bad
+    let converting: Vec<Vec<f64>> = []
+    for run in Hls.runs_into(cache) {
+        if !run.running() { continue }
+        let reached = run.first + segments_in(run.folder, ".ts").len().to_i64()
+        let stop = std.num.min(run.end, run.wanted + 46)
+        if stop > reached { converting.push([(reached * SEGMENT).to_f64(), std.num.min((stop * SEGMENT).to_f64(), duration)]) }
+    }
+    Reply.json(Converted { duration, kept: spans(segments_in(cache, ".ts"), duration), converting }).with("cache-control", "no-store")
+}

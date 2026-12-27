@@ -1,0 +1,124 @@
+/// How a video reaches a player: as it is, repackaged, from a stored copy, or converted while it is watched.
+namespace nanime.server
+
+pub struct PlaySource { pub input: str, pub mode: str, pub codec: str }
+pub struct Client { pub hevc: bool, pub av1: bool, pub convert: bool }
+@derive(std.Eq)
+pub struct VideoFacts { pub codec: str, pub pixels: str, pub keyframes: Option<f64> }
+
+pub const SEGMENT: i64 = 2
+priv const KEYFRAME_TAG: str = "NANIME_HLS_KEYFRAME_SECONDS"
+
+/// The way the old server wrote numbers, so names it gave to cached files still match.
+pub fn js_number(x: f64) -> str {
+    let out = ""
+    std.text.push_f64_shortest(mut out, x)
+    if out.ends_with(".0") { out[..out.len() - 2].clone() } else { out }
+}
+/// A file's change time in milliseconds, fraction included.
+pub fn js_mtime(st: std.sys.Stat) -> str { js_number((st.modified.ns / 1_000_000_000 * 1000).to_f64() + (st.modified.ns % 1_000_000_000).to_f64() / 1_000_000.0) }
+
+test "numbers print as JavaScript prints them" {
+    assert js_number(0.0) == "0" && js_number(6.0) == "6" && js_number(2.7) == "2.7" && js_number(1_798_350_217_046.0) == "1798350217046"
+}
+
+priv fn read_facts(text: str) -> Option<VideoFacts> {
+    let v = (try std.json.Value.parse(text)).ok() ?? return .None
+    let list = v.get_view("streams") ?? return .None
+    let first = list.at_view(0) ?? return .None
+    let s = first.to_owned()
+    let out = VideoFacts { codec: text_in(s, "codec_name") ?? "", pixels: text_in(s, "pix_fmt") ?? "", keyframes: .None }
+    let format = v.get_view("format") ?? return .Some(out)
+    if format.get_view("tags") is .Some(tags) && tags.to_owned() is .Object { keys, values } {
+        for i in 0..keys.len() { if std.text.upper(keys[i]) == KEYFRAME_TAG { out.keyframes = (try std.num.parse_f64(values[i].as_str() ?? "")).ok() } }
+    }
+    .Some(out)
+}
+
+/// What a video holds. A failed look isn't repeated for a while, and four run at once. One place is kept for someone pressing play.
+pub fn video_facts(abs: str, urgent: bool, site: Site) -> Option<VideoFacts> needs { Memory, std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    let mark = file_mark(abs) ?? return .None
+    let key = "facts:$mark"
+    while !Memory.begin(key) { std.sys.Clock.sleep(std.time.millis(10)) }
+    defer Memory.end(key)
+    if Memory.kept(key, now_ms()) is .Some(saved) { return read_facts(saved) }
+    if Memory.blocked(key) > now_ms() { return .None }
+    let place = ""
+    while place == "" {
+        for n in if urgent { 0..4 } else { 1..4 } { if place == "" && Memory.begin("probing:$n") { place = "probing:$n" } }
+        if place == "" { std.sys.Clock.sleep(std.time.millis(10)) }
+    }
+    defer Memory.end(place)
+    let ran = run_program("ffprobe", ["-v", "error", "-select_streams", "v:0", "-show_entries", "stream=codec_name,pix_fmt:format_tags=$KEYFRAME_TAG", "-of", "json", abs.clone()], site.probe_timeout_ms)
+    let text = std.text.from_utf8_lossy(ran.out)
+    let found: Option<VideoFacts> = if ran.ok { read_facts(text) } else { .None }
+    let now = now_ms()
+    if found.is_some() { Memory.keep(key, text, now, now + 3_600_000) } else { Memory.block(key, now + site.probe_failure_ms.to_i64()) }
+    found
+}
+
+priv fn VideoFacts.plays_anywhere(f: VideoFacts) -> bool { f.codec == "h264" && (f.pixels == "yuv420p" || f.pixels == "yuvj420p") }
+priv fn VideoFacts.on_grid(f: VideoFacts) -> bool { f.plays_anywhere() && f.keyframes == .Some(SEGMENT.to_f64()) }
+priv fn VideoFacts.plays_on(f: VideoFacts, c: Client) -> bool { ((f.codec == "hevc" && c.hevc) || (f.codec == "av1" && c.av1)) && (f.pixels == "yuv420p" || f.pixels == "yuv420p10le") }
+
+/// None when nothing is known about the video, so it can't be played. `stored` is a finished copy that plays anywhere.
+priv fn choose_source(abs: str, video: Option<VideoFacts>, stored: Option<str>, c: Client, vaapi: bool) -> Option<PlaySource> {
+    if video is .Some(f) && c.convert { return .Some(PlaySource { input: abs.clone(), mode: "cached", codec: "" }) }
+    if video is .Some(f) && f.plays_on(c) { return .Some(PlaySource { input: abs.clone(), mode: "passthrough", codec: f.codec.clone() }) }
+    if stored is .Some(copy) { return .Some(PlaySource { input: copy.clone(), mode: "copy", codec: "" }) }
+    if video is .Some(f) && f.on_grid() { return .Some(PlaySource { input: abs.clone(), mode: "copy", codec: "" }) }
+    if vaapi || (video is .Some(f) && f.plays_anywhere()) { return .Some(PlaySource { input: abs.clone(), mode: "encode", codec: "" }) }
+    if video.is_some() { .Some(PlaySource { input: abs.clone(), mode: "cached", codec: "" }) } else { .None }
+}
+
+test "each player gets the video in the best form it can play" {
+    let hevc = VideoFacts { codec: "hevc", pixels: "yuv420p10le", keyframes: .None }
+    let h264 = VideoFacts { codec: "h264", pixels: "yuv420p", keyframes: .None }
+    let any = Client { hevc: false, av1: false, convert: false }
+    let full = Client { hevc: true, av1: true, convert: false }
+    assert choose_source("v", .Some(hevc.clone()), .None, full, false) is .Some(s) && s.mode == "passthrough" && s.codec == "hevc"
+    assert choose_source("v", .Some(hevc.clone()), .None, any, false) is .Some(s) && s.mode == "cached"
+    assert choose_source("v", .Some(hevc.clone()), .Some("copy"), any, false) is .Some(s) && s.mode == "copy" && s.input == "copy"
+    assert choose_source("v", .Some(hevc), .Some("copy"), Client { convert: true, ..full }, false) is .Some(s) && s.mode == "cached"
+    assert choose_source("v", .Some(h264.clone()), .None, full, false) is .Some(s) && s.mode == "encode"
+    assert choose_source("v", .Some(VideoFacts { keyframes: .Some(2.0), ..h264 }), .None, any, false) is .Some(s) && s.mode == "copy"
+    assert choose_source("v", .None, .None, full, false).is_none()
+}
+
+pub fn plan_for_client(abs: str, rel: str, c: Client, urgent: bool, site: Site) -> Option<PlaySource> needs { Memory, sql.Db, std.sys.Fs, std.sys.Clock, std.sys.Process } fails { sql.Error } {
+    let video = video_facts(abs, urgent, site)
+    let copy = stored_copy(rel, site)?
+    let good: Option<str> = if copy is .Some(path) && video_facts(path, urgent, site) is .Some(f) && f.on_grid() { copy.clone() } else { .None }
+    choose_source(abs, video, good, c, site.hwaccel == "vaapi")
+}
+
+@derive(std.Json)
+priv struct ReadyBody { paths: Vec<str>, @std.Json(default) hevc: bool, @std.Json(default) av1: bool }
+@derive(std.Json)
+priv struct ReadyItem { path: str, ready: bool, transcode: Option<JobState> }
+@derive(std.Json)
+priv struct ReadyList { workers: u64, items: Vec<ReadyItem> }
+
+/// Which videos can play right now, for a whole season at once.
+pub fn readiness_reply(r: Request, site: Site) -> Reply needs { Chores, Memory, sql.Db, std.sys.Fs, std.sys.Clock, std.sys.Process, std.tasks.Tasks } fails { Refused, sql.Error } {
+    let bad = refused(400, "Choose up to 500 videos")
+    let b = std.json.decode_bytes<ReadyBody>(r.body) ?? fail bad
+    if b.paths.len() > 500 { fail bad }
+    let found: Vec<(str, str)> = []
+    for rel in b.paths { if safe_path(site, rel) is .Some(abs) && is_video(abs) { found.push((rel.clone(), abs.clone())) } }
+    let one = b.paths.len() == 1
+    // Looked at side by side first, so the plans below find every answer waiting.
+    scope {
+        let looks: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear()
+        defer Vec.drain_with(move looks, { move t => t.join_ok() })
+        for lane in 0..std.num.min<u64>(found.len(), 3) { looks.push_linear(fork { for i in 0..found.len() { if i % 3 == lane { let _ = video_facts(found[i].1, one, site) } } }) }
+    }
+    let items: Vec<ReadyItem> = []
+    for f in found {
+        let plan = plan_for_client(f.1, f.0, Client { hevc: b.hevc, av1: b.av1, convert: false }, one, site)?
+        // Only for the one being opened. Reading a whole season's keyframes at once stalls playback.
+        if one && plan is .Some(s) && s.mode == "passthrough" { Chores.ask(.Keyframes(f.1.clone())) }
+        items.push(ReadyItem { path: f.0.clone(), ready: plan.is_some(), transcode: job_state(f.0)? })
+    }
+    Reply.json(ReadyList { workers: site.budget.workers, items })
+}

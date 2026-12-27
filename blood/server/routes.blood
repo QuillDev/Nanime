@@ -13,7 +13,7 @@ test "signed-out visitors reach the app itself and nothing else" {
     assert !is_protected("/") && !is_protected("/assets/app.js") && !is_protected("/streams")
 }
 
-priv fn route(r: Request, site: Site) -> Reply needs { C, sql.Db, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.TlsRoots, http.HostLookup, std.sys.Stdio, Gate, Scans, Tries, Web, Memory, Chores, Uploads, Transfers, std.sys.Process } fails { Refused, SiteDown, std.sys.IoError, sql.Error, std.os.Errno, std.crypto.Argon2Error } {
+priv fn route(r: Request, site: Site) -> Reply needs { C, sql.Db, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.TlsRoots, http.HostLookup, std.sys.Stdio, Gate, Scans, Tries, Web, Memory, Chores, Uploads, Transfers, std.sys.Process, Hls, std.tasks.Tasks } fails { Refused, SiteDown, std.sys.IoError, sql.Error, std.os.Errno, std.crypto.Argon2Error } {
     if !origin_allowed(r, site.origin) { fail refused(403, "Forbidden") }
     if r.path.starts_with("/api/auth/anilist/") && anilist_auth_reply(r, site)? is .Some(reply) { return reply.clone() }
     if r.path.starts_with("/api/auth/") { return auth_reply(r, site)? }
@@ -33,10 +33,16 @@ priv fn route(r: Request, site: Site) -> Reply needs { C, sql.Db, std.sys.Fs, st
     if r.path == "/api/android/release" || r.path == "/android/nanime.apk" { return android_reply(r, site)? }
     if r.path == "/api/anilist/account" || r.path.starts_with("/api/anilist/list/") { return anilist_user_reply(r, user, site)? }
     let reads = r.method is .Get | .Head
-    if reads && is_media_path(r.path) { return media_reply(r, site)? }
+    if reads && is_media_path(r.path) { return media_reply(r, user, site)? }
     if r.path == "/api/storage" || r.path.starts_with("/api/media/") || r.path == "/api/audio-tracks" || r.path == "/api/subtitles" {
         if !user.is_admin { fail refused(403, "Forbidden") }
         return admin_reply(r, user, site)?
+    }
+    if r.path == "/api/playback-readiness" && r.method is .Post { return readiness_reply(r, site)? }
+    if r.path == "/api/hls/release" && r.method is .Post { return release_reply(r, user)? }
+    if under(r.path, "/api/transcodes") {
+        if !user.is_admin { fail refused(403, "Forbidden") }
+        return transcodes_reply(r, site)?
     }
     if under(r.path, "/api/downloads") || under(r.path, "/api/torrents") {
         if !user.is_admin { fail refused(403, "Forbidden") }
@@ -62,7 +68,7 @@ priv fn route(r: Request, site: Site) -> Reply needs { C, sql.Db, std.sys.Fs, st
 }
 
 /// Answers one request. Whatever goes wrong, the client gets a reply.
-pub fn answer(r: Request, site: Site) -> Reply needs { C, sql.Db, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.TlsRoots, http.HostLookup, std.sys.Stdio, Gate, Scans, Tries, Web, Memory, Chores, Uploads, Transfers, std.sys.Process } {
+pub fn answer(r: Request, site: Site) -> Reply needs { C, sql.Db, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.TlsRoots, http.HostLookup, std.sys.Stdio, Gate, Scans, Tries, Web, Memory, Chores, Uploads, Transfers, std.sys.Process, Hls, std.tasks.Tasks } {
     let reply = try { route(r, site)? } catch {
         Refused { status, why } => Reply.text(status, why),
         SiteDown { source, why, status, retry } => SiteDown { source, why, status, retry }.reply(),

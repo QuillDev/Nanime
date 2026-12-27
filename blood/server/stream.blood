@@ -57,16 +57,19 @@ pub fn stream_reply(r: Request, abs: str) -> Reply needs { std.sys.Fs } fails { 
 priv struct MediaInfo { duration: f64 }
 
 pub fn is_media_path(path: str) -> bool {
-    let all: Vec<str> = ["/stream", "/thumbnail", "/trickplay/sheet", "/trickplay/frame", "/subtitle", "/subtitle/styled", "/subtitle/fonts", "/subtitle/font", "/api/media-info", "/api/trickplay", "/api/subtitles", "/api/audio-tracks"]
+    let all: Vec<str> = ["/stream", "/thumbnail", "/trickplay/sheet", "/trickplay/frame", "/subtitle", "/subtitle/styled", "/subtitle/fonts", "/subtitle/font", "/hls/index", "/hls/converted", "/hls/seg", "/api/media-info", "/api/trickplay", "/api/subtitles", "/api/audio-tracks"]
     all.contains(path)
 }
 
 /// Everything about one video that a signed-in viewer may read.
-pub fn media_reply(r: Request, site: Site) -> Reply needs { Chores, Memory, sql.Db, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process } fails { Refused, sql.Error, std.os.Errno } {
+pub fn media_reply(r: Request, user: User, site: Site) -> Reply needs { Hls, std.sys.Stdio, Chores, Memory, sql.Db, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process } fails { Refused, sql.Error, std.os.Errno } {
+    if r.path == "/hls/seg" { return segment_reply(r, user)? }
     let rel = r.param("path") ?? ""
     let abs = safe_path(site, rel) ?? fail refused(404, "Not found")
     if !is_video(abs) { fail refused(404, "Not found") }
     if r.path == "/stream" { return stream_reply(r, abs)? }
+    if r.path == "/hls/index" { return index_reply(r, user, rel, abs, site)? }
+    if r.path == "/hls/converted" { return converted_reply(r, user, rel, abs, site)? }
     if r.path == "/thumbnail" { return thumbnail_reply(r, abs, site)? }
     if r.path == "/api/media-info" { return Reply.json(MediaInfo { duration: duration_of(abs) }) }
     if r.path == "/api/subtitles" { return subtitles_reply(rel, abs)? }
