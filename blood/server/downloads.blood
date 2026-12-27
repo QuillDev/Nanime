@@ -88,14 +88,14 @@ priv fn valid_headers(headers: Map<str, str>) -> bool {
 }
 
 /// A web link's path in lower case, or None when it isn't one.
-priv fn web_path(url: str) -> Option<str> {
+priv fn web_path(url: str, read: fn(str) -> Option<std.url.Url>) -> Option<str> {
     if js_len(url) > 8000 { return .None }
-    let u = (try std.url.parse(url)).ok() ?? return .None
+    let u = read(url) ?? return .None
     if u.scheme == "http" || u.scheme == "https" { .Some(std.text.ascii_lower_str(u.path)) } else { .None }
 }
 
-priv fn new_file_job(id: str, folder: str, item: AddItem, now: i64) -> Option<FileJob> {
-    let path = web_path(item.url) ?? return .None
+priv fn new_file_job(id: str, folder: str, item: AddItem, now: i64, read: fn(str) -> Option<std.url.Url>) -> Option<FileJob> {
+    let path = web_path(item.url, read) ?? return .None
     if !safe_part(item.name) || item.name.starts_with(".") || !is_video(item.name) || !valid_headers(item.headers) { return .None }
     let hls = path.ends_with(".m3u8")
     .Some(FileJob {
@@ -106,9 +106,9 @@ priv fn new_file_job(id: str, folder: str, item: AddItem, now: i64) -> Option<Fi
 
 test "links become downloads only when they are web links to videos" {
     let item = AddItem { kind: "file", magnet: "", url: "https://a.example/Index.M3U8?x=1", name: "Ep 1.mkv", headers: Map.new() }
-    assert new_file_job("1", "Show", item, 5) is .Some(j) && j.format == "hls" && j.file_name == "Ep 1.mp4"
-    assert new_file_job("1", "Show", AddItem { url: "file:///etc/passwd", ..item.clone() }, 5).is_none()
-    assert new_file_job("1", "Show", AddItem { name: "notes.txt", ..item.clone() }, 5).is_none() && new_file_job("1", "Show", AddItem { name: "../a.mkv", ..item }, 5).is_none()
+    assert new_file_job("1", "Show", item, 5, plain_url) is .Some(j) && j.format == "hls" && j.file_name == "Ep 1.mp4"
+    assert new_file_job("1", "Show", AddItem { url: "file:///etc/passwd", ..item.clone() }, 5, plain_url).is_none()
+    assert new_file_job("1", "Show", AddItem { name: "notes.txt", ..item.clone() }, 5, plain_url).is_none() && new_file_job("1", "Show", AddItem { name: "../a.mkv", ..item }, 5, plain_url).is_none()
 }
 
 priv fn add_downloads(r: Request, site: Site) -> Reply
@@ -123,7 +123,7 @@ priv fn add_downloads(r: Request, site: Site) -> Reply
     for item in b.items {
         if item.kind == "torrent" && item.magnet != "" { magnets.push(std.text.trim(item.magnet)); continue }
         if item.kind != "file" { fail what }
-        files.push(new_file_job(uuid_from(std.sys.Random.bytes(16)?), b.folder, item, now_ms()) ?? fail what)
+        files.push(new_file_job(uuid_from(std.sys.Random.bytes(16)?), b.folder, item, now_ms(), read_url) ?? fail what)
     }
     if !files.is_empty() {
         if b.folder == "" { fail refused(400, "Choose a show folder for direct downloads") }
