@@ -96,6 +96,10 @@ export function nanimeStreams(event: (json: string) => void): (json: string) => 
       return session;
     },
     captions: ({ source, track, offset }) => subtitleUrl(read(source).rel, Number(track), offset),
+    async styled({ source, track, ...player }) {
+      const { drawStyledSubtitles } = await import("./styledSubtitles.ts");
+      return await drawStyledSubtitles({ rel: read(source).rel, index: Number(track), ...player });
+    },
     recover(problem) {
       if (problem.error instanceof ConversionNeededError || problem.status === 409) {
         return NEEDS_CONVERSION;

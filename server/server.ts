@@ -23,6 +23,7 @@ import {
   hlsSegmentResponse,
   offlineMediaRouteResponse,
   probeDuration,
+  styledSubtitleResponse,
   subtitleResponse,
   subtitleTracksResponse,
   trickplayManifestResponse,
@@ -186,6 +187,9 @@ async function resolvedMediaResponse(context: RouteContext, abs: string): Promis
   }
   if (pathname === "/api/audio-tracks" && req.method === "GET") {
     return audioTracksResponse(abs, url.searchParams.get("path") ?? "");
+  }
+  if (pathname.startsWith("/subtitle/")) {
+    return styledSubtitleResponse(abs, pathname, Number(url.searchParams.get("index") ?? ""));
   }
   return timedMediaResponse(context, abs);
 }
@@ -417,6 +421,7 @@ function protectedPath(pathname: string): boolean {
     pathname === "/thumbnail" ||
     pathname.startsWith("/trickplay/") ||
     pathname === "/subtitle" ||
+    pathname.startsWith("/subtitle/") ||
     pathname.startsWith("/hls/");
 }
 

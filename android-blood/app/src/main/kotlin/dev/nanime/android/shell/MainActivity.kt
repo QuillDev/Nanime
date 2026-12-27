@@ -8,6 +8,7 @@ import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
 import android.content.res.Configuration
+import android.graphics.PixelFormat
 import android.os.Build
 import android.os.Bundle
 import android.os.PersistableBundle
@@ -69,6 +70,7 @@ class MainActivity : Activity() {
     }
     private lateinit var view: BloodView
     private lateinit var video: SurfaceView
+    private lateinit var subtitles: SurfaceView
     private lateinit var streams: Streams
     private lateinit var player: StreamHost
     private var playerId = -1L
@@ -84,10 +86,16 @@ class MainActivity : Activity() {
         WindowCompat.setDecorFitsSystemWindows(window, false)
         view = BloodView(this, ::told, true)
         video = SurfaceView(this).apply { visibility = View.GONE }
-        streams = Streams(this, { session }, ::fitVideo) { setFullscreen(!fullscreen) }
+        subtitles = SurfaceView(this).apply {
+            setZOrderMediaOverlay(true)
+            holder.setFormat(PixelFormat.TRANSLUCENT)
+        }
+        streams = Streams(this, { session }, subtitles, ::fitVideo) { setFullscreen(!fullscreen) }
         player = StreamHost(video, streams, ::event)
         val root = FrameLayout(this)
         root.addView(video, FrameLayout.LayoutParams(1, 1, Gravity.CENTER))
+        // Surfaces on the same level stack in the order they're made, so this one is never hidden and shown again.
+        root.addView(subtitles, FrameLayout.LayoutParams(1, 1, Gravity.CENTER))
         root.addView(view)
         root.addOnLayoutChangeListener { _, _, _, _, _, _, _, _, _ -> fitVideo(aspect) }
         ViewCompat.setOnApplyWindowInsetsListener(root) { _, insets ->
@@ -295,7 +303,10 @@ class MainActivity : Activity() {
         if (params.width == w && params.height == h) return
         params.width = w
         params.height = h
-        video.post { video.layoutParams = params }
+        video.post {
+            video.layoutParams = params
+            subtitles.layoutParams = FrameLayout.LayoutParams(w, h, Gravity.CENTER)
+        }
     }
 
     private fun setFullscreen(on: Boolean) {

@@ -3,6 +3,7 @@ package dev.nanime.android.shell
 import android.content.Context
 import android.media.MediaCodecList
 import android.net.Uri
+import android.view.SurfaceView
 import androidx.core.net.toUri
 import androidx.media3.common.MimeTypes
 import androidx.media3.common.util.UnstableApi
@@ -28,6 +29,7 @@ private val codecs by lazy {
 internal class Streams(
     private val context: Context,
     private val session: () -> Session?,
+    private val subtitles: SurfaceView,
     private val resize: (Float) -> Unit,
     private val toggleFullscreen: () -> Unit,
 ) : StreamHost.App {
@@ -110,6 +112,16 @@ internal class Streams(
             session()?.request("/subtitle?${episode.path}&index=$track") { answer.accept(it.data.takeIf { _ -> it.status == 200 }) }
         }
         return Runnable { call?.cancel() }
+    }
+
+    override fun styled(source: String, track: String, answer: Consumer<StreamHost.Drawn?>): Runnable {
+        val episode = Episode(source)
+        val server = session()
+        if (episode.sample || server == null) {
+            answer.accept(null)
+            return Runnable {}
+        }
+        return loadStyledSubtitles(server, "${episode.path}&index=", track, subtitles, answer)
     }
 
     override fun retry(problem: StreamHost.Problem): Long {

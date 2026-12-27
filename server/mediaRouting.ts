@@ -17,3 +17,4 @@ export {
   trickplayManifestResponse,
   trickplayMediaResponse,
 } from "./subtitles.ts";
+export { styledSubtitleResponse } from "./styledSubtitles.ts";

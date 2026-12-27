@@ -2,7 +2,7 @@ import { jsonObject, jsonObjects, type JsonObject } from "./json.ts";
 
 interface ProbeOptions {
   readonly input: string;
-  readonly selectStreams?: "a" | "s";
+  readonly selectStreams?: "a" | "s" | "t";
   readonly showEntries: string;
 }
 

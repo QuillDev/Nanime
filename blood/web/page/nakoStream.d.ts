@@ -22,6 +22,7 @@ export function streamHost<F extends Found>(options: {
   readonly resolve: (want: { source: string; position: number; signal: AbortSignal }) => Promise<F>;
   readonly hls?: () => Promise<typeof Hls>;
   readonly captions?: (want: { source: string; track: string; offset: number }) => string;
+  readonly styled?: (want: { source: string; track: string; offset: number; video: HTMLVideoElement; signal: AbortSignal }) => Promise<boolean>;
   readonly recover?: (problem: Problem<F>) => boolean | string;
   readonly surface?: HTMLElement;
 }): (json: string) => void;
