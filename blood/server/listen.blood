@@ -27,6 +27,20 @@ priv struct Conn {
     sent: u64 = 0
     file: Option<Sending> = .None
     keep: bool = true
+    /// When it last did anything.
+    active: i64
+}
+
+/// How long a client may say nothing between requests, and how long one may leave a reply unread, as a paused player does.
+priv const QUIET_MS: i64 = 120_000
+priv const STALLED_MS: i64 = 1_800_000
+
+/// Whether a connection has been left for dead. A worker that is still answering is never cut off.
+priv fn is_dead(stage: Stage, active: i64, now: i64) -> bool { match stage { .Reading => now - active > QUIET_MS, .Working => false, .Writing => now - active > STALLED_MS } }
+
+test "a silent client is dropped, but not one that is waiting or has paused" {
+    assert is_dead(.Reading, 0, 120_001) && !is_dead(.Reading, 0, 120_000)
+    assert !is_dead(.Working, 0, 9_000_000) && !is_dead(.Writing, 0, 600_000) && is_dead(.Writing, 0, 1_800_001)
 }
 
 priv enum Read { More, Refused { status: u16 }, Whole { request: Request, keep: bool, used: u64 } }
@@ -72,7 +86,7 @@ pub fn wake_token() -> std.sys.Token { std.sys.Token { raw: WAKE } }
 
 /// Serves until a stop signal. Jobs go out on `jobs`, and their answers come back on `done` with a wake.
 pub fn serve(host: str, port: u16, mut poll: std.sys.Poller, signals: std.sys.SignalWatcher, jobs: std.sync.Channel<Job>, done: std.sync.Channel<Done>)
-    needs { C, std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Signals } fails { std.sys.IoError, std.Malformed }
+    needs { C, std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Signals } fails { std.sys.IoError, std.Malformed }
 {
     let listener = std.sys.Net.listen(std.sys.SocketAddr.parse_ip(host, port)?, std.sys.ListenOptions { backlog: 512 })?
     defer std.sys.Net.close_quiet(move listener)
@@ -80,6 +94,7 @@ pub fn serve(host: str, port: u16, mut poll: std.sys.Poller, signals: std.sys.Si
     std.sys.Poll.register(mut poll, listener.borrow().raw_fd(), std.sys.Token { raw: LISTENER }, reading())?
     let conns: Map<u64, Conn> = Map.new()
     let last: u64 = WAKE
+    let looked = now_ms()
     let ready: Vec<std.sys.PollEvent> = []
     while std.sys.Signals.try_recv(signals)? is .None {
         let _ = std.sys.Poll.wait(mut poll, mut ready, .Some(250_000_000))?
@@ -89,17 +104,23 @@ pub fn serve(host: str, port: u16, mut poll: std.sys.Poller, signals: std.sys.Si
             step(event.token.raw, mut poll, mut conns, jobs)
         }
         while done.try_recv() is .Ok(answer) { answered(answer, mut poll, mut conns, jobs) }
+        let now = now_ms()
+        if now - looked < 10_000 { continue }
+        looked = now
+        let dead: Vec<u64> = []
+        for id in conns.keys() { if conns.get_view(id) is .Some(c) && is_dead(c.stage, c.active, now) { dead.push(id) } }
+        for id in dead { drop_conn(id, mut poll, mut conns) }
     }
     for id in conns.keys() { drop_conn(id, mut poll, mut conns) }
 }
 
-priv fn accept_all(listener: std.os.Fd, mut poll: std.sys.Poller, mut conns: Map<u64, Conn>, mut last: u64) needs { C, std.sys.Net, std.sys.Poll } {
+priv fn accept_all(listener: std.os.Fd, mut poll: std.sys.Poller, mut conns: Map<u64, Conn>, mut last: u64) needs { C, std.sys.Net, std.sys.Poll, std.sys.Clock } {
     while true {
         let fd = std.sys.Net.accept_nonblocking(listener) ?? return
         let raw = std.os.into_raw(move fd)
         last += 1
         if (try std.sys.Poll.register(mut poll, raw, std.sys.Token { raw: last }, reading())) is .Err(_) { std.sys.Net.close_quiet(std.os.from_raw(raw)); continue }
-        conns.insert(last, Conn { raw, address: peer_address(raw), rx: std.bytes.Bytes.new(), tx: std.bytes.Bytes.new(), stage: .Reading })
+        conns.insert(last, Conn { raw, address: peer_address(raw), rx: std.bytes.Bytes.new(), tx: std.bytes.Bytes.new(), stage: .Reading, active: now_ms() })
     }
 }
 
@@ -111,9 +132,9 @@ priv fn drop_conn(id: u64, mut poll: std.sys.Poller, mut conns: Map<u64, Conn>) 
 }
 
 /// Does what a connection can do now, and closes it when it is over.
-priv fn step(id: u64, mut poll: std.sys.Poller, mut conns: Map<u64, Conn>, jobs: std.sync.Channel<Job>) needs { std.sys.Net, std.sys.Poll, std.sys.Fs } {
+priv fn step(id: u64, mut poll: std.sys.Poller, mut conns: Map<u64, Conn>, jobs: std.sync.Channel<Job>) needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock } {
     let open = true
-    let _ = conns.modify(id, { mut c => open = advance(id, mut c, mut poll, jobs) })
+    let _ = conns.modify(id, { mut c => c.active = now_ms(); open = advance(id, mut c, mut poll, jobs) })
     if !open { drop_conn(id, mut poll, mut conns) }
 }
 
@@ -168,10 +189,11 @@ priv fn expects_continue(rx: [u8]) -> bool {
     http.next_head(rx, mut scanned, LIMITS) is .Whole { head, .. } && head.expect_continue
 }
 
-priv fn answered(answer: Done, mut poll: std.sys.Poller, mut conns: Map<u64, Conn>, jobs: std.sync.Channel<Job>) needs { std.sys.Net, std.sys.Poll, std.sys.Fs } {
+priv fn answered(answer: Done, mut poll: std.sys.Poller, mut conns: Map<u64, Conn>, jobs: std.sync.Channel<Job>) needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock } {
     let id = answer.conn
     let open = true
     let _ = conns.modify(id, { mut c =>
+        c.active = now_ms()
         start(mut c, answer)
         open = (try std.sys.Poll.register(mut poll, c.raw, std.sys.Token { raw: id }, writing())).is_ok() && send(id, mut c, mut poll, jobs)
     })
