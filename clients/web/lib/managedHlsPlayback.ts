@@ -73,7 +73,7 @@ interface SessionDetails {
   readonly transcodeRequired: boolean;
 }
 
-async function sessionDetails(url: string): Promise<SessionDetails> {
+export async function sessionDetails(url: string): Promise<SessionDetails> {
   const response = await fetch(url, { credentials: "same-origin" });
   if (!response.ok) {
     return {
@@ -130,7 +130,7 @@ async function openRenewedSession(
   }
 }
 
-function createSessionRenewal(options: SessionRenewalOptions): HlsSessionRenewal {
+export function createSessionRenewal(options: SessionRenewalOptions): HlsSessionRenewal {
   let credentials = options.initial;
   let inFlight: Promise<HlsSessionCredentials | null> | null = null;
   const startRenewal = async (startAt?: number): Promise<HlsSessionCredentials | null> => {
@@ -206,7 +206,7 @@ async function resolvedAttachment(options: ResolveAttachmentOptions): Promise<Re
   };
 }
 
-async function releaseSafely(lease: HlsPlaybackLease): Promise<void> {
+export async function releaseSafely(lease: HlsPlaybackLease): Promise<void> {
   try {
     await releaseHlsPlayback(lease);
   } catch {

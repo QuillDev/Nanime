@@ -1,0 +1,16 @@
+namespace nanime
+
+test "arrows walk the player's rows the way the remote always has" {
+    let r = Reach { more: true }
+    assert arrow_spot("play", .Down, r) == "intro" && arrow_spot("intro", .Down, r) == "timeline" && arrow_spot("timeline", .Down, r) == "episodes"
+    assert arrow_spot("speed", .Up, r) == "timeline" && arrow_spot("timeline", .Up, r) == "intro" && arrow_spot("play", .Up, r) == "back"
+    assert arrow_spot("rewind", .Left, r) == "rewind" && arrow_spot("volume", .Right, r) == "next"
+    // The last episode has no next button, so the arrow passes over it.
+    assert arrow_spot("volume", .Right, Reach {}) == "fullscreen"
+}
+
+test "someone following a party only reaches what they can use" {
+    let r = Reach { guest: true, more: true }
+    assert arrow_spot("tracks", .Right, r) == "volume" && arrow_spot("volume", .Up, r) == "party" && arrow_spot("party", .Down, r) == "tracks"
+    assert arrow_spot("party", .Down, Reach { guest: true, waiting: true }) == "enable"
+}

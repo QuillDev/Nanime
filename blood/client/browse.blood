@@ -1,0 +1,469 @@
+/// The home page and a show's page.
+namespace nanime
+
+const MUTED_INK: u32 = 0xadadb7
+priv const FILTERS: [(Filter, str); 5] = [(.All, "All shows"), (.Watching, "Watching"), (.New, "Not started"), (.Finished, "Finished"), (.Movies, "Movies")]
+priv const SORTS: [(Sort, str); 4] = [(.Added, "Recently added"), (.Title, "A–Z"), (.Year, "Release year"), (.Score, "Score")]
+priv const PAGE: u64 = 72
+
+@derive(Copy)
+struct Layout { w: f32, h: f32, edge: f32, top: f32 }
+fn App.layout(s: App) -> Layout { Layout { w: s.w, h: s.h, edge: std.num.max(std.num.max((s.w - 1232.0) * 0.5, if s.w < 640.0 { 18.0 } else { 32.0 }), std.num.max(s.safe.left, s.safe.right) + 8.0), top: s.safe.top } }
+fn Layout.narrow(l: Layout) -> bool { l.w < 640.0 }
+fn Layout.wide(l: Layout) -> bool { l.w >= 1024.0 }
+fn Layout.inner(l: Layout) -> f32 { std.num.max(l.w - 2.0 * l.edge, 1.0) }
+fn Layout.hero(l: Layout, detail: bool) -> f32 {
+    if detail && l.narrow() { return l.top + std.num.clamp(l.h * 0.47, 360.0, 460.0) }
+    l.top + (if l.narrow() { std.num.clamp(l.h * 0.66, 425.0, 600.0) } else { std.num.clamp(l.h * 0.63, 350.0, 560.0) })
+}
+fn Layout.still(l: Layout) -> f32 { std.num.clamp(l.inner() * 0.32, 100.0, 176.0) }
+/// How many posters go in a row, how wide each is, and the gap between them.
+fn Layout.tiles(l: Layout, search: bool) -> (u64, f32, f32) {
+    let width = if l.wide() && !search { l.inner() - 208.0 } else { l.inner() }
+    let gap: f32 = if l.narrow() { 12.0 } else { 16.0 }
+    let n: u64 = if l.narrow() { 3 } else { std.num.clamp(((width + 16.0) / 168.0).to_u64(), 4, 8) }
+    (n, (width + gap) / n.to_f32() - gap, gap)
+}
+
+fn wanted(source: Option<str>, width: u32, rel: str, w: f32, h: f32) -> Wanted {
+    let path = art_path(source, width, rel)
+    Wanted { key: "$path ${w.to_u64()} ${h.to_u64()}", path, w: std.num.max(w, 1.0).to_u32(), h: std.num.max(h, 1.0).to_u32() }
+}
+
+fn Layout.hero_art(l: Layout, show: Show, episode: u64, detail: bool) -> Wanted {
+    let banner = show.media.banner_image.clone()
+    let cover = show.media.cover()
+    let own = if l.narrow() { if cover is .Some(_) { cover } else { banner } } else if banner is .Some(_) { banner } else { cover }
+    let e = show.episodes[if detail { 0 } else { episode }]
+    if own is .None { own = e.still.clone() }
+    wanted(own, if l.narrow() { 640 } else if l.w <= 960.0 { 960 } else { 1280 }, e.rel, l.w, l.hero(detail))
+}
+fn cover_art(show: Show, w: f32) -> Wanted { wanted(show.media.cover(), 320, show.episodes[0].rel, w, w * 1.5) }
+fn season_art(show: Show, season: Season, w: f32) -> Wanted { wanted(season.cover, 160, show.episodes[season.from].rel, w, w * 1.5) }
+fn still_art(e: Episode, w: f32) -> Wanted { wanted(e.still, 480, e.rel, w, w * 0.5625) }
+
+fn panel_still(w: f32) -> f32 { if w >= 1024.0 { 124.0 } else { 92.0 } }
+fn panel_art(e: Episode, w: f32) -> Wanted { wanted(e.still, 320, e.rel, panel_still(w), panel_still(w) * 0.5625) }
+
+/// The pictures the page on show needs.
+pub fn App.wants(s: App) -> Vec<Wanted> {
+    let out: Vec<Wanted> = []
+    if s.profile && s.player is .None { return s.profile_wants() }
+    if s.admin.open && s.player is .None { return s.find_wants() }
+    if s.lib.shows.len() == 0 { return out }
+    if s.player is .Some(p) {
+        if p.panel is .Some(.Episodes) && s.lib.locate(p.rel) is .Some(at) {
+            let show = s.lib.shows[at.0]
+            for j in show.seasons[p.tab].from..show.seasons[p.tab].to { out.push(panel_art(show.episodes[j], s.w)) }
+        }
+        return out
+    }
+    let l = s.layout()
+    if s.lib.selected is .Some(i) {
+        let show = s.lib.shows[i]
+        let season = show.seasons[s.lib.current(show)]
+        out.push(l.hero_art(show, 0, true))
+        if show.seasons.len() > 1 { for one in show.seasons { out.push(season_art(show, one, if l.wide() { 44.0 } else { 36.0 })) } }
+        for j in season.from..season.to { out.push(still_art(show.episodes[j], l.still())) }
+    } else {
+        let features = s.lib.features()
+        let f = features[std.num.min(s.lib.slide, features.len() - 1)]
+        if !s.lib.search { out.push(l.hero_art(s.lib.shows[f.show], f.episode, false)) }
+        let all = s.lib.filtered()
+        for i in 0..std.num.min(all.len(), (s.lib.page + 1) * PAGE) { out.push(cover_art(s.lib.shows[all[i]], l.tiles(s.lib.search).1)) }
+    }
+    out.truncate(MOST_ART)
+    out
+}
+
+fn App.picture(s: App, mut v: ui.View<Msg>, w: Wanted, wide: f32, tall: f32, radius: f32) {
+    v.stack("art", ui.Box { w: .Fixed(wide), h: .Fixed(tall), style: v.style(ui.Style { bg: .Some(white(0.05)), radius, clip_children: true }) }) { mut v =>
+        if s.art.find(w.key) is .Some(i) && !s.art.pieces[i].image.is_none() { v.image("picture", ui.Size { w: wide, h: tall }, s.art.pieces[i].image) }
+    }
+}
+
+/// Breaks text into at most `most` lines, ending the last with dots when more follows. 0 is no limit.
+fn lines(mut v: ui.View<Msg>, text: str, font: ui.Font, room: f32, most: u64) -> Vec<str> {
+    let all = caption_lines(text, { line => v.measure_text(line, font) }, room)
+    if most > 0 && all.len() > most { all.truncate(most); all[most - 1].push("…") }
+    all
+}
+
+fn paragraph(mut v: ui.View<Msg>, key: str, text: str, size: f32, face: u8, ink: ui.Color, room: f32, leading: f32, most: u64) {
+    let font = sized_font(size, face)
+    let look = v.style(ui.Style { font, color: .Some(ink) })
+    let all = lines(mut v, text, font, room, most)
+    v.col(key, ui.Box { w: .Fixed(room) }) { mut v => for i in 0..all.len() { v.col_ix(i, ui.Box {}) { mut v => v.text_box("line", all[i], .Fixed(room), .Fixed(leading), look) } } }
+}
+
+fn heading_text(mut v: ui.View<Msg>, key: str, text: str, size: f32, room: f32, most: u64) { paragraph(mut v, key, text, size, HEADING, white(1.0), room, size * 1.12, most) }
+
+/// A plain area to press that lights up under the pointer.
+fn area(mut v: ui.View<Msg>, key: str, label: str, b: ui.Box, radius: f32, fill: Option<ui.Color>, msg: Msg, body: |mut ui.View<Msg>| -> ()) {
+    let look = v.style(ui.Style { radius, bg: fill })
+    v.stack(key, ui.Box { w: b.w, h: b.h }) { mut v =>
+        v.row("face", ui.Box { style: look, ..b }) { mut v => body(mut v) }
+        hit(mut v, label, radius, white(0.1), white(0.16), msg)
+    }
+}
+
+fn icon_press(mut v: ui.View<Msg>, key: str, label: str, path: str, fill: Option<ui.Color>, msg: Msg) {
+    area(mut v, key, label, ui.Box { w: .Fixed(40.0), h: .Fixed(40.0), align: .Center, justify: .Center }, 20.0, fill, msg) { mut v => glyph(mut v, path, 20.0, white(1.0)) }
+}
+
+fn pads(left: f32, top: f32, right: f32, bottom: f32) -> ui.Insets { ui.Insets { left, top, right, bottom } }
+
+fn bar(mut v: ui.View<Msg>, key: str, w: f32, part: f32) {
+    v.stack(key, ui.Box.fixed(w, 3.0)) { mut v =>
+        v.rect("all", ui.Box { w: .Fixed(w), h: .Fixed(3.0), style: v.style(ui.Style { bg: .Some(white(0.2)), radius: 1.5 }) })
+        v.rect("done", ui.Box { w: .Fixed(w * std.num.clamp(part, 0.0, 1.0)), h: .Fixed(3.0), style: v.style(ui.Style { bg: .Some(rgb(PINK)), radius: 1.5 }) })
+    }
+}
+
+fn done_mark(mut v: ui.View<Msg>) {
+    v.col("done", ui.Box { pad: ui.Insets.all(8.0) }) { mut v =>
+        v.row("mark", ui.Box { w: .Fixed(24.0), h: .Fixed(24.0), align: .Center, justify: .Center, style: v.style(ui.Style { bg: .Some(black(0.8)), radius: 12.0 }) }) { mut v => glyph(mut v, CHECK, 16.0, white(1.0)) }
+    }
+}
+
+fn facts(show: Show, detail: bool) -> str {
+    let m = show.media
+    let parts: Vec<str> = []
+    if m.year() is .Some(y) { parts.push("$y") }
+    if m.is_movie() { parts.push("Movie") } else if detail { parts.push("${show.episodes.len()} episodes") } else if m.episodes is .Some(n) { parts.push("$n eps") }
+    if detail && m.average_score is .Some(n) { parts.push("$n% score") }
+    std.text.join(parts, "  ·  ")
+}
+
+fn App.browse(s: App, mut v: ui.View<Msg>) {
+    let l = s.layout()
+    v.stack("browse", ui.Box { w: .Fill, h: .Fill, style: v.style(ui.Style { bg: .Some(black(1.0)) }) }) { mut v =>
+        if s.lib.selected is .Some(_) { v.key(.Escape, ui.Mods {}, .Home) }
+        if s.lib.shows.len() == 0 {
+            v.col("empty", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center, gap: 20.0 }) { mut v =>
+                if s.lib.pending { spinner(mut v, 34.0) } else if !s.lib.error.is_empty() {
+                    words(mut v, "why", s.lib.error, 14.0, 1, white(1.0))
+                    area(mut v, "again", "Try again", ui.Box { w: .Hug, h: .Fixed(36.0), align: .Center, pad: ui.Insets.xy(12.0, 0.0) }, 8.0, .None, .Reload) { mut v => words(mut v, "label", "Try again", 14.0, 1, white(1.0)) }
+                    area(mut v, "out", "Sign out", ui.Box { w: .Hug, h: .Fixed(36.0), align: .Center, pad: ui.Insets.xy(12.0, 0.0) }, 8.0, .None, .SignOut) { mut v => words(mut v, "label", "Sign out", 14.0, 1, white(1.0)) }
+                } else { words(mut v, "none", if s.lib.entries.len() == 0 { "No videos found yet." } else { "No mapped shows available yet." }, 14.0, 1, white(1.0)) }
+            }
+            v.col("head", ui.Box {}) { mut v => s.header(mut v, l) }
+            s.overlays(mut v)
+            return
+        }
+        if s.lib.search && s.lib.selected is .None {
+            v.key(.Escape, ui.Mods {}, .CloseSearch)
+            v.scroll("search", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+                v.col("page", ui.Box { pad: pads(0.0, 0.0, 0.0, 40.0 + s.safe.bottom) }) { mut v =>
+                    s.search_bar(mut v, l)
+                    v.col("shows", ui.Box { pad: ui.Insets.xy(l.edge, 0.0) }) { mut v => s.grid(mut v, l) }
+                }
+            }
+            s.overlays(mut v)
+            return
+        }
+        v.scroll(if s.lib.selected is .Some(_) { "show" } else { "home" }, ui.Box { w: .Fill, h: .Fill }) { mut v =>
+            v.stack("page", ui.Box {}) { mut v =>
+                v.col("body", ui.Box { pad: pads(0.0, 0.0, 0.0, 40.0 + s.safe.bottom) }) { mut v => if s.lib.selected is .Some(i) { s.show_page(mut v, l, i) } else { s.home(mut v, l) } }
+                v.col("head", ui.Box {}) { mut v => s.header(mut v, l) }
+            }
+        }
+        s.menu_panel(mut v)
+        s.overlays(mut v)
+    }
+}
+
+fn App.header(s: App, mut v: ui.View<Msg>, l: Layout) {
+    v.row("bar", ui.Box { h: .Fixed(70.0 + l.top), align: .Center, gap: 6.0, pad: pads(l.edge - 8.0, l.top, l.edge, 0.0) }) { mut v =>
+        area(mut v, "home", "Go to library", ui.Box { w: .Hug, h: .Fixed(40.0), align: .Center, pad: ui.Insets.xy(8.0, 0.0) }, 8.0, .None, .Home) { mut v =>
+            words(mut v, "na", "ナ", 26.0, 17, rgb(PINK))
+            words(mut v, "nime", "ニメ", 26.0, 17, white(1.0))
+        }
+        v.spacer("gap", .Fill, .Fixed(1.0))
+        icon_press(mut v, "search", "Search", FIND, .None, .Search)
+        s.party_button(mut v, false)
+        s.bell(mut v)
+        if s.is_admin() { icon_press(mut v, "admin", "Admin", GEAR, .None, .Admin) }
+        icon_press(mut v, "profile", "Profile", PERSON, .None, .Profile)
+    }
+}
+
+const PERSON: str = "M19 21v-2a4 4 0 0 0-4-4H9a4 4 0 0 0-4 4v2M8 7a4 4 0 1 0 8 0a4 4 0 1 0 -8 0"
+const FIND: str = "m21 21-4.34-4.34M3 11a8 8 0 1 0 16 0a8 8 0 1 0 -16 0"
+
+fn query_id() -> ui.Id { ui.key("browse").child("search").child("page").child("bar").child("field").child("query") }
+
+/// The first show a search found, for moving to it from the keyboard.
+fn App.first_result(s: App) -> Option<ui.Id> {
+    let all = s.lib.filtered()
+    if all.len() == 0 { return .None }
+    .Some(ui.key("browse").child("search").child("page").child("shows").child("grid").child("line").index(0).child(s.lib.shows[all[0]].key).child("hit"))
+}
+
+fn App.search_bar(s: App, mut v: ui.View<Msg>, l: Layout) {
+    let empty = s.lib.query.value.is_empty()
+    v.row("bar", ui.Box { h: .Fixed(70.0 + l.top), align: .Center, gap: 6.0, pad: pads(l.edge, l.top, l.edge, 0.0) }) { mut v =>
+        v.stack("field", ui.Box { w: .Fixed(l.inner() - 46.0), h: .Fixed(36.0) }) { mut v =>
+            let look = v.style(ui.Style { font: sized_font(13.0, 0), radius: 18.0, bg: .Some(rgb(0x09090b)), border_w: 0.5, border: .Some(white(0.08)), pad: pads(36.0, 9.0, 14.0, 9.0), color: .Some(if empty { rgb(0x63636e) } else { rgb(0xfafafa) }), caret_ink: .Some(rgb(0xfafafa)) })
+            v.text_field("query", "Search your library", s.lib.query, .{ h: .Fixed(36.0), style: look }) { move change => Msg.Query(change) }
+            v.on_key(.Enter, ui.Mods {}, .Results)
+            v.on_key(.Down, ui.Mods {}, .Results)
+            v.row("mark", ui.Box { w: .Hug, h: .Fill, align: .Center, pad: pads(13.0, 0.0, 0.0, 0.0) }) { mut v => v.decorative(); glyph(mut v, FIND, 15.0, rgb(0x8e8e99)) }
+        }
+        icon_press(mut v, "close", "Close search", CROSS, .None, .CloseSearch)
+    }
+}
+
+fn App.hero(s: App, mut v: ui.View<Msg>, l: Layout, f: Feature, detail: bool, count: u64) {
+    let show = s.lib.shows[f.show]
+    let e = show.episodes[f.episode]
+    let h = l.hero(detail)
+    v.stack("hero", ui.Box { h: .Fixed(h) }) { mut v =>
+        s.picture(mut v, l.hero_art(show, f.episode, detail), l.w, h, 0.0)
+        if !l.narrow() {
+            v.row("side", ui.Box { h: .Fill }) { mut v =>
+                for (key, w, from, to) in [("a", 0.33f32, 0.94f32, 0.76f32), ("b", 0.42f32, 0.76f32, 0.07f32), ("c", 0.25f32, 0.07f32, 0.0f32)] {
+                    v.rect(key, ui.Box { w: .Fixed(l.w * w), h: .Fixed(h), style: v.style(ui.Style { gradient: .Some(ui.Gradient { from: black(from), to: black(to) }) }) })
+                }
+            }
+        }
+        v.col("fade", ui.Box {}) { mut v =>
+            fade(mut v, "a", h * 0.25, 0.8, 0.0)
+            v.spacer("b", .Fill, .Fixed(h * 0.18))
+            fade(mut v, "c", h * 0.37, 0.0, 0.8)
+            fade(mut v, "d", h * 0.2, 0.8, 1.0)
+        }
+        let pad = if !detail && !l.narrow() { std.num.max(l.edge, 80.0) } else { l.edge }
+        let room = if l.narrow() { l.inner() } else { std.num.min(l.w - pad * 2.0, if detail { 690.0 } else { 580.0 }) }
+        v.col("copy", ui.Box { h: .Fill, justify: .End, gap: 13.0, pad: pads(pad, 0.0, 0.0, 20.0) }) { mut v =>
+            heading_text(mut v, "name", show.media.name(), if l.narrow() { 36.0 } else if l.h < 600.0 { 44.0 } else { 58.0 }, room, 3)
+            if detail {
+                words(mut v, "facts", facts(show, true), 14.0, 1, rgb(MUTED_INK))
+                if !l.narrow() { s.about(mut v, show, room) }
+            } else if f.saved is .Some(at) && s.lib.saved(show.episodes[at].rel) is .Some(p) {
+                let left = std.num.max(p.duration - p.position, 0.0)
+                v.row("next", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+                    words(mut v, "episode", if e.code.is_empty() { e.name.clone() } else { "${e.code} · ${e.name}" }, 14.0, 1, white(1.0))
+                    words(mut v, "left", if p.completed { "·  Up next" } else { "·  ${clock(left)} left" }, 14.0, 1, rgb(MUTED_INK))
+                }
+                if !p.completed && p.duration > 0.0 { bar(mut v, "progress", std.num.min(room, 290.0), (p.position / p.duration).to_f32()) }
+            } else { words(mut v, "facts", facts(show, false), 14.0, 1, rgb(MUTED_INK)) }
+            s.actions(mut v, f, detail)
+        }
+        if detail {
+            v.col("back", ui.Box { w: .Hug, pad: pads(if l.narrow() { l.edge } else { l.edge - 10.0 }, 76.0 + l.top, 0.0, 0.0) }) { mut v =>
+                area(mut v, "all", "All titles", ui.Box { w: .Hug, h: .Fixed(36.0), align: .Center, gap: 8.0, pad: ui.Insets.xy(if l.narrow() { 12.0 } else { 10.0 }, 0.0) }, 18.0, if l.narrow() { .Some(black(0.6)) } else { .None }, .Home) { mut v =>
+                    glyph(mut v, LEFT, 16.0, white(1.0))
+                    words(mut v, "label", "All titles", 14.0, 1, white(1.0))
+                }
+            }
+        } else if count > 1 {
+            let i = std.num.min(s.lib.slide, count - 1)
+            let side: f32 = if l.narrow() { 12.0 } else { 18.0 }
+            v.row("slides", ui.Box { justify: .SpaceBetween, pad: pads(side, l.top + (if l.narrow() { 84.0 } else { (h - l.top) * 0.44 }), side, 0.0) }) { mut v =>
+                icon_press(mut v, "previous", "Previous show", "m15 18-6-6 6-6", .Some(black(0.5)), .Slide((i + count - 1) % count))
+                icon_press(mut v, "next", "Next show", "m9 18 6-6-6-6", .Some(black(0.5)), .Slide((i + 1) % count))
+            }
+        }
+    }
+}
+
+fn App.actions(s: App, mut v: ui.View<Msg>, f: Feature, detail: bool) {
+    let show = s.lib.shows[f.show]
+    let e = show.episodes[f.episode]
+    let label = "Play"
+    if f.saved is .Some(at) && !s.lib.is_done(show.episodes[at].rel) { label = "Resume" }
+    if detail {
+        if s.lib.is_done(e.rel) { label = "Watch again" } else if s.lib.latest(show) is .Some(_) { label = "Continue" }
+        if !e.code.is_empty() { label = "$label: ${e.code}" }
+    }
+    v.row("actions", ui.Box { gap: 10.0, align: .Center, pad: pads(0.0, 9.0, 0.0, 0.0) }) { mut v =>
+        press(mut v, "play", label, .Hug, 44.0, 18.0, .Some(white(1.0)), .Play { rel: e.rel.clone() }) { mut v =>
+            v.canvas_static("mark", ui.Size { w: 14.0, h: 16.0 }) { mut c => c.tri_solid(ui.canvas.Pt.new(1.0, 1.0), ui.canvas.Pt.new(14.0, 8.0), ui.canvas.Pt.new(1.0, 15.0), black(1.0), 0) }
+            words(mut v, "label", label, 14.0, 1, black(1.0))
+        }
+        if !detail {
+            area(mut v, "episodes", "Episodes", ui.Box { w: .Hug, h: .Fixed(44.0), align: .Center, pad: ui.Insets.xy(18.0, 0.0) }, 22.0, .Some(white(0.13)), .Pick(f.show)) { mut v => words(mut v, "label", "Episodes", 14.0, 1, white(1.0)) }
+            if f.saved is .Some(at) { icon_press(mut v, "dismiss", "Remove from Continue Watching", CROSS, .None, .Dismiss { rel: show.episodes[at].rel.clone() }) }
+        }
+    }
+}
+
+fn App.about(s: App, mut v: ui.View<Msg>, show: Show, room: f32) {
+    v.col("about", ui.Box { w: .Fixed(room), gap: 8.0 }) { mut v =>
+        if show.media.genres.len() > 0 { paragraph(mut v, "genres", std.text.join(show.media.genres, "  ·  "), 14.0, 1, white(1.0), room, 20.0, 1) }
+        if show.media.description is .Some(text) {
+            let long = text.len() > 180
+            paragraph(mut v, "text", text, 14.0, 0, rgb(MUTED_INK), room, 21.0, if long && !s.lib.expanded { 2 } else { 0 })
+            if long {
+                let label = if s.lib.expanded { "Less" } else { "More" }
+                area(mut v, "more", label, ui.Box { w: .Hug, h: .Fixed(36.0), align: .Center, pad: ui.Insets.xy(12.0, 0.0) }, 8.0, .None, .Expand) { mut v => words(mut v, "label", label, 14.0, 1, white(1.0)) }
+            }
+        }
+    }
+}
+
+fn App.home(s: App, mut v: ui.View<Msg>, l: Layout) {
+    let features = s.lib.features()
+    s.hero(mut v, l, features[std.num.min(s.lib.slide, features.len() - 1)], false, features.len())
+    if s.lib.dismiss_failed { v.col("undismissed", ui.Box { pad: pads(l.edge, 24.0, l.edge, 0.0) }) { mut v => words(mut v, "why", "Could not remove this episode. Try again.", 14.0, 1, white(1.0)) } }
+    if l.wide() {
+        v.row("wall", ui.Box { gap: 40.0, pad: pads(l.edge - 10.0, 24.0, l.edge, 0.0) }) { mut v =>
+            v.col("filters", ui.Box { w: .Fixed(178.0), gap: 6.0 }) { mut v => s.filters(mut v) }
+            s.grid(mut v, l)
+        }
+    } else {
+        v.col("wall", ui.Box { gap: 14.0, pad: pads(0.0, 24.0, 0.0, 0.0) }) { mut v =>
+            strip(mut v, "filters", l, l.edge - 10.0, 52.0, 8.0) { mut v => s.filters(mut v) }
+            v.col("shows", ui.Box { pad: ui.Insets.xy(l.edge, 0.0) }) { mut v => s.grid(mut v, l) }
+        }
+    }
+}
+
+/// A row that scrolls sideways across the whole window, with its first item in line with the page.
+fn strip(mut v: ui.View<Msg>, key: str, l: Layout, inset: f32, h: f32, gap: f32, body: |mut ui.View<Msg>| -> ()) {
+    v.scroll(key, ui.Box { w: .Fixed(l.w), h: .Fixed(h), style: v.style(ui.Style { scroll_x: true }) }) { mut v =>
+        v.row("items", ui.Box { w: .Hug, h: .Fixed(h), gap, align: .Center, pad: ui.Insets.xy(inset, 0.0) }) { mut v => body(mut v) }
+    }
+}
+
+fn App.filters(s: App, mut v: ui.View<Msg>) { for (filter, label) in FILTERS { s.filter_item(mut v, filter, label) } }
+
+fn App.filter_item(s: App, mut v: ui.View<Msg>, filter: Filter, label: str) {
+    let on = s.lib.filter == filter
+    area(mut v, label, label, ui.Box { w: .Hug, h: .Fixed(40.0), align: .Center, pad: ui.Insets.xy(10.0, 0.0) }, 8.0, .None, .Filter(filter)) { mut v => words(mut v, "label", label, if on { 20.0 } else { 17.0 }, HEADING, if on { white(1.0) } else { rgb(MUTED_INK) }) }
+}
+
+fn App.sorts(s: App, mut v: ui.View<Msg>) {
+    v.row("sorts", ui.Box { w: .Hug, gap: 8.0 }) { mut v =>
+        for (sort, label) in SORTS {
+            let on = s.lib.sort == sort
+            let font = sized_font(13.0, 1)
+            let w = v.measure_text(label, font) + 2.0
+            area(mut v, label, label, ui.Box { w: .Hug, pad: pads(8.0, 8.0, 8.0, 4.0) }, 8.0, .None, .Sort(sort)) { mut v =>
+                v.col("tab", ui.Box { w: .Fixed(w), gap: 6.0 }) { mut v =>
+                    words(mut v, "label", label, 13.0, 1, if on { white(1.0) } else { rgb(MUTED_INK) })
+                    v.rect("line", ui.Box { w: .Fixed(w), h: .Fixed(2.0), style: v.style(ui.Style { bg: .Some(if on { rgb(PINK) } else { ui.Color.clear() }), radius: 1.0 }) })
+                }
+            }
+        }
+    }
+}
+
+fn App.grid(s: App, mut v: ui.View<Msg>, l: Layout) {
+    let (n, w, gap) = l.tiles(s.lib.search)
+    let width = (w + gap) * n.to_f32() - gap
+    let title = if s.lib.search { "Results" } else { "All shows" }
+    if !s.lib.search { for (filter, label) in FILTERS { if filter == s.lib.filter { title = label.clone() } } }
+    let sorted = s.lib.search || !(s.lib.filter is .Watching)
+    v.col("grid", ui.Box { w: .Fixed(width), gap: 18.0 }) { mut v =>
+        if width < 540.0 {
+            v.col("top", ui.Box { gap: 5.0 }) { mut v => words(mut v, "title", title, 25.0, HEADING, white(1.0)); if sorted { s.sorts(mut v) } }
+        } else {
+            v.row("top", ui.Box { align: .Center, justify: .SpaceBetween }) { mut v => words(mut v, "title", title, 25.0, HEADING, white(1.0)); if sorted { s.sorts(mut v) } }
+        }
+        let all = s.lib.filtered()
+        if all.len() == 0 { words(mut v, "none", if s.lib.search { "No matches for your search." } else { "Nothing here yet." }, 14.0, 1, rgb(MUTED_INK)) }
+        let end = std.num.min(all.len(), (s.lib.page + 1) * PAGE)
+        for r in 0..(end + n - 1) / n {
+            v.row_at("line", r, ui.Box { gap }) { mut v => for i in r * n..std.num.min(end, (r + 1) * n) { s.tile(mut v, all[i], w) } }
+        }
+        if all.len() > end { area(mut v, "more", "Show more", ui.Box { w: .Hug, h: .Fixed(36.0), align: .Center, pad: ui.Insets.xy(12.0, 0.0) }, 8.0, .None, .More) { mut v => words(mut v, "label", "Show more", 14.0, 1, white(1.0)) } }
+    }
+}
+
+fn App.tile(s: App, mut v: ui.View<Msg>, i: u64, w: f32) {
+    let show = s.lib.shows[i]
+    area(mut v, show.key, show.media.name(), ui.Box { w: .Fixed(w) }, 10.0, .None, .Pick(i)) { mut v =>
+        v.col("tile", ui.Box { w: .Fixed(w), gap: 4.0 }) { mut v =>
+            v.stack("cover", ui.Box.fixed(w, w * 1.5)) { mut v =>
+                s.picture(mut v, cover_art(show, w), w, w * 1.5, 10.0)
+                if s.lib.all_done(show, 0, show.episodes.len()) { done_mark(mut v) }
+            }
+            paragraph(mut v, "name", show.media.name(), 14.0, 1, white(1.0), w, 22.0, 1)
+            paragraph(mut v, "facts", facts(show, false), 12.0, 0, rgb(MUTED_INK), w, 16.0, 1)
+        }
+    }
+}
+
+fn App.show_page(s: App, mut v: ui.View<Msg>, l: Layout, index: u64) {
+    let show = s.lib.shows[index]
+    let picked = s.lib.current(show)
+    let season = show.seasons[picked]
+    let next = season.from
+    for i in season.from..season.to { if !s.lib.is_done(show.episodes[i].rel) { next = i; break } }
+    s.hero(mut v, l, Feature { show: index, episode: next, saved: .None }, true, 0)
+    let many = show.seasons.len() > 1
+    let title = if many { season.title.clone() } else if show.media.is_movie() { "Movie" } else { "Episodes" }
+    if l.wide() {
+        v.row("body", ui.Box { gap: 32.0, pad: pads(l.edge, 16.0, l.edge, 0.0) }) { mut v =>
+            if many { v.col("seasons", ui.Box { w: .Fixed(230.0), gap: 10.0, pad: ui.Insets.xy(0.0, 6.0) }) { mut v => for i in 0..show.seasons.len() { s.season_item(mut v, show, i, picked, 230.0, 44.0) } } }
+            s.episode_list(mut v, l, show, season, title, if many { l.inner() - 262.0 } else { l.inner() })
+        }
+    } else {
+        v.col("body", ui.Box { gap: 20.0, pad: pads(0.0, 16.0, 0.0, 0.0) }) { mut v =>
+            if l.narrow() { v.col("info", ui.Box { pad: ui.Insets.xy(l.edge, 0.0) }) { mut v => s.about(mut v, show, l.inner()) } }
+            if many { strip(mut v, "seasons", l, l.edge, 82.0, 10.0) { mut v => for i in 0..show.seasons.len() { s.season_item(mut v, show, i, picked, 156.0, 36.0) } } }
+            v.col("episodes", ui.Box { pad: ui.Insets.xy(l.edge, 0.0) }) { mut v => s.episode_list(mut v, l, show, season, title, l.inner()) }
+        }
+    }
+}
+
+/// The strip of seasons on the page now and the season picked in it, or `.None` when there is no strip.
+fn App.season_strip(s: App) -> Option<(ui.Id, ui.Id)> {
+    if s.player is .Some(_) || s.user is .None || s.linking is .Some(_) || s.forbidden || s.profile || s.admin.open || s.layout().wide() { return .None }
+    let .Some(i) = s.lib.selected else { return .None }
+    let show = s.lib.shows[i]
+    if show.seasons.len() < 2 { return .None }
+    let part = ui.key("browse").child("show").child("page").child("body").child("body").child("seasons")
+    .Some((part, part.child("items").child(show.seasons[s.lib.current(show)].key)))
+}
+
+fn App.season_item(s: App, mut v: ui.View<Msg>, show: Show, i: u64, picked: u64, w: f32, cover: f32) {
+    let season = show.seasons[i]
+    let seen: u64 = 0
+    for j in season.from..season.to { if s.lib.is_done(show.episodes[j].rel) { seen += 1 } }
+    let all = season.to - season.from
+    let room = w - 26.0 - cover - (if seen == all { 26.0 } else { 0.0 })
+    area(mut v, season.key, season.title, ui.Box { w: .Fixed(w), align: .Center, gap: 10.0, pad: ui.Insets.all(8.0) }, 12.0, if i == picked { .Some(white(0.14)) } else { .None }, .Season(i)) { mut v =>
+        s.picture(mut v, season_art(show, season, cover), cover, cover * 1.5, 6.0)
+        v.col("info", ui.Box { w: .Fixed(room), gap: 6.0 }) { mut v =>
+            heading_text(mut v, "title", season.title, if w > 200.0 { 17.0 } else { 15.0 }, room, 2)
+            if seen > 0 && seen < all { bar(mut v, "seen", room, seen.to_f32() / all.to_f32()) }
+        }
+        if seen == all { glyph(mut v, CHECK, 16.0, rgb(PINK)) }
+    }
+}
+
+fn App.episode_list(s: App, mut v: ui.View<Msg>, l: Layout, show: Show, season: Season, title: str, w: f32) {
+    let still = l.still()
+    let tall = still * 0.5625
+    let wide = w - 46.0
+    let room = wide - still - 14.0
+    v.col("list", ui.Box { w: .Fixed(w), gap: 14.0 }) { mut v =>
+        v.row("head", ui.Box { align: .Center, gap: 6.0 }) { mut v =>
+            heading_text(mut v, "title", title, 25.0, wide, 0)
+            dots(mut v, "more", "Season actions", .None)
+        }
+        s.list_controls(mut v, season, w)
+        s.mark_status(mut v, show, season)
+        for i in season.from..season.to {
+            let e = show.episodes[i]
+            v.row_at("episode", i, ui.Box { align: .Center, gap: 6.0 }) { mut v =>
+                area(mut v, e.rel, "${e.code} ${e.name}", ui.Box { w: .Fixed(wide), align: .Center, gap: 14.0 }, 9.0, .None, .Play { rel: e.rel.clone() }) { mut v =>
+                    v.stack("still", ui.Box.fixed(still, tall)) { mut v =>
+                        s.picture(mut v, still_art(e, still), still, tall, 9.0)
+                        if s.lib.saved(e.rel) is .Some(p) {
+                            if p.completed { done_mark(mut v) } else if p.duration > 0.0 { v.col("part", ui.Box { pad: pads(7.0, tall - 9.0, 0.0, 0.0) }) { mut v => bar(mut v, "bar", still - 14.0, (p.position / p.duration).to_f32()) } }
+                        }
+                    }
+                    v.col("info", ui.Box { w: .Fixed(room), gap: 4.0 }) { mut v =>
+                        if !e.code.is_empty() { words(mut v, "code", e.code, 14.0, 1, rgb(MUTED_INK)) }
+                        heading_text(mut v, "name", e.name, if still < 140.0 { 16.0 } else { 19.0 }, room, 2)
+                    }
+                }
+                dots(mut v, "more", "Episode actions", .Some(i))
+            }
+        }
+    }
+}

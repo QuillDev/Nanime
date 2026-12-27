@@ -1,0 +1,200 @@
+/// The library's state: what is on the server, what has been watched and what is being looked at.
+namespace nanime
+
+@derive(std.Json) @std.Json(rename_all: "camelCase")
+pub struct Progress { pub rel: str, pub position: f64, pub duration: f64, pub completed: bool, pub updated_at: i64, pub dismissed_at: Option<i64> }
+
+@derive(Copy, Eq)
+pub enum Filter { All, Watching, New, Finished, Movies }
+@derive(Copy, Eq)
+pub enum Sort { Added, Title, Year, Score }
+
+pub struct Library {
+    pub entries: Vec<Entry> = []
+    pub shows: Vec<Show> = []
+    pub progress: Map<str, Progress> = Map.new<str, Progress>()
+    metadata: Option<Map<str, Media>> = .None
+    has_entries: bool = false
+    has_progress: bool = false
+    pub pending: bool = false
+    pub error: str = ""
+    pub selected: Option<u64> = .None
+    pub season: Option<u64> = .None
+    pub filter: Filter = .All
+    pub sort: Sort = .Added
+    pub page: u64 = 0
+    pub slide: u64 = 0
+    pub expanded: bool = false
+    pub search: bool = false
+    pub query: ui.TextField = ui.TextField {}
+    pub menu: Option<Menu> = .None
+    batch: Batch = Batch {}
+    /// Time to ask whether anything changed, which `revision` answers.
+    stale: bool = false
+    refreshing: Option<u32> = .None
+    /// An episode could not be taken off Continue Watching.
+    dismiss_failed: bool = false
+    revision: str = ""
+    /// For admins: shows with no match, and how many files each has.
+    unmatched: Vec<(str, u64)> = []
+}
+
+fn Library.leave_search(mut l: Library) { l.search = false; l.query = ui.TextField {}; l.page = 0 }
+
+/// A show on the banner, with the episode it would play.
+@derive(Copy)
+struct Feature { show: u64, episode: u64, saved: Option<u64> }
+
+fn Library.saved(l: Library, rel: str) -> Option<view Progress> { l.progress.get_view(rel) }
+fn Library.is_done(l: Library, rel: str) -> bool { if l.saved(rel) is .Some(p) { p.completed } else { false } }
+
+fn Library.latest(l: Library, show: Show) -> Option<i64> {
+    let at: Option<i64> = .None
+    for e in show.episodes { if l.saved(e.rel) is .Some(p) && p.updated_at > (at ?? std.i64.MIN) { at = .Some(p.updated_at) } }
+    at
+}
+
+fn Library.all_done(l: Library, show: Show, from: u64, to: u64) -> bool {
+    for i in from..to { if !l.is_done(show.episodes[i].rel) { return false } }
+    true
+}
+
+/// Where to pick a show up again, with the episode whose progress says so.
+fn Library.resume(l: Library, index: u64) -> Option<Feature> {
+    let eps = l.shows[index].episodes.view_of()
+    let last: Option<u64> = .None
+    let at = std.i64.MIN
+    for i in 0..eps.len { if l.saved(eps[i].rel) is .Some(p) && p.updated_at >= at { at = p.updated_at; last = .Some(i) } }
+    let .Some(i) = last else { return .None }
+    let .Some(p) = l.saved(eps[i].rel) else { return .None }
+    if p.dismissed_at is .Some(gone) && gone >= p.updated_at { return .None }
+    if !p.completed { return if p.position > 30.0 { .Some(Feature { show: index, episode: i, saved: .Some(i) }) } else { .None } }
+    for j in i + 1..eps.len {
+        if l.is_done(eps[j].rel) { continue }
+        let own = if l.saved(eps[j].rel) is .Some(q) { q.position > 30.0 } else { false }
+        return .Some(Feature { show: index, episode: j, saved: .Some(if own { j } else { i }) })
+    }
+    .None
+}
+
+fn Library.touched(l: Library, f: Feature) -> i64 {
+    if f.saved is .Some(i) && l.saved(l.shows[f.show].episodes[i].rel) is .Some(p) { p.updated_at } else { 0 }
+}
+
+fn Library.features(l: Library) -> Vec<Feature> {
+    let items: Vec<Feature> = []
+    for i in 0..l.shows.len() { if l.resume(i) is .Some(f) { items.push(f) } }
+    if items.len() == 0 {
+        for i in 0..l.shows.len() { if l.latest(l.shows[i]) is .None { items.push(Feature { show: i, episode: 0, saved: .None }) } }
+        if items.len() == 0 { items.push(Feature { show: 0, episode: 0, saved: .None }) }
+        items.sort_by { a, b => l.shows[b.show].added.cmp(l.shows[a.show].added) }
+    } else { items.sort_by { a, b => l.touched(b).cmp(l.touched(a)) } }
+    items.truncate(8)
+    items
+}
+
+/// The season being looked at: the one picked, or the one to carry on with.
+fn Library.current(l: Library, show: Show) -> u64 {
+    if l.season is .Some(i) { return i }
+    let last: Option<u64> = .None
+    let at = std.i64.MIN
+    for i in 0..show.seasons.len() {
+        for j in show.seasons[i].from..show.seasons[i].to { if l.saved(show.episodes[j].rel) is .Some(p) && p.updated_at >= at { at = p.updated_at; last = .Some(i) } }
+    }
+    let .Some(from) = last else { return 0 }
+    for i in from..show.seasons.len() { if !l.all_done(show, show.seasons[i].from, show.seasons[i].to) { return i } }
+    from
+}
+
+fn Library.rank(l: Library, i: u64) -> i64 {
+    let show = l.shows[i]
+    if l.filter is .Watching && !l.search { return l.latest(show) ?? 0 }
+    match l.sort { .Added => show.added, .Title => 0, .Year => show.media.year() ?? 0, .Score => show.media.average_score ?? 0 }
+}
+
+fn Library.filtered(l: Library) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let query = std.text.lower(l.query.value.trim())
+    for i in 0..l.shows.len() {
+        let show = l.shows[i]
+        let n = show.episodes.len()
+        let keep = if l.search { show.search.contains(query) } else { match l.filter {
+            .All => true
+            .Watching => l.latest(show) is .Some(_) && !l.all_done(show, 0, n)
+            .New => l.latest(show) is .None
+            .Finished => l.all_done(show, 0, n)
+            .Movies => show.media.is_movie()
+        } }
+        if keep { out.push(i) }
+    }
+    out.sort_by { a, b => l.rank(b).cmp(l.rank(a)) }
+    out
+}
+
+fn Library.apply(mut l: Library, p: Progress) {
+    if l.saved(p.rel) is .Some(old) && old.updated_at > p.updated_at { return }
+    l.progress.insert(p.rel.clone(), p.clone())
+}
+
+/// Builds the shows once every part of the library is here.
+fn Library.join(mut l: Library) {
+    if !l.has_entries || !l.has_progress { return }
+    let .Some(m) = l.metadata.clone() else { return }
+    l.shows = catalog(l.entries, m)
+    l.metadata = .None
+    l.pending = false
+}
+
+pub fn App.load(mut s: App) {
+    s.lib = Library { pending: true }
+    s.ask("GET", "/api/list", .None, .Entries)
+    s.ask("GET", "/api/metadata", .None, .Metadata)
+    s.ask("GET", "/api/progress", .None, .Progress)
+}
+
+fn App.library_in(mut s: App, want: Want, status: u32, body: [u8]) {
+    if !s.lib.pending { return }
+    let ok = status == 200
+    if ok {
+        try {
+            match want {
+                .Entries => { s.lib.entries = std.json.decode_bytes<Vec<Entry>>(body)?; s.lib.has_entries = true }
+                .Metadata => { s.lib.metadata = .Some(std.json.decode_bytes<Map<str, Media>>(body)?) }
+                _ => { for p in std.json.decode_bytes<Vec<Progress>>(body)? { s.lib.apply(p) }; s.lib.has_progress = true }
+            }
+        } catch { std.json.Bad { .. } => { ok = false } }
+    }
+    if !ok { s.lib.pending = false; s.lib.error = if status == 401 { "Your session expired. Sign in again." } else { "Could not load your library." }; return }
+    s.lib.join()
+    if !s.lib.pending { s.count_unmatched() }
+}
+
+/// The show and episode a file belongs to.
+fn Library.locate(l: Library, rel: str) -> Option<(u64, u64)> {
+    for i in 0..l.shows.len() { for j in 0..l.shows[i].episodes.len() { if l.shows[i].episodes[j].rel == rel { return .Some((i, j)) } } }
+    .None
+}
+
+fn Show.season_of(show: Show, episode: u64) -> u64 {
+    for i in 0..show.seasons.len() { if episode >= show.seasons[i].from && episode < show.seasons[i].to { return i } }
+    0
+}
+
+/// Plays a file, with its show's details when it has them.
+fn App.play(mut s: App, rel: str) {
+    let found: Option<Player> = .None
+    for file in s.lib.entries { if file.rel == rel { found = .Some(Player { id: 0, rel: rel.clone(), title: file.name.clone(), identity: file.media_identity.clone(), direct: file.direct }) } }
+    let .Some(p) = found else { return }
+    for show in s.lib.shows {
+        for i in 0..show.episodes.len() {
+            let e = show.episodes[i]
+            if e.rel != rel { continue }
+            p.title = show.media.name()
+            p.detail = if e.code.is_empty() { e.name.clone() } else { "${e.code} · ${e.name}" }
+            p.show = e.show.clone()
+            p.place = e.place
+            for season in show.seasons { if i >= season.from && i < season.to { p.media_title = season.media_title.clone() } }
+        }
+    }
+    s.start(move p)
+}

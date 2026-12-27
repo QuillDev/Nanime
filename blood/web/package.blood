@@ -1,0 +1,11 @@
+/// Nanime in a browser, driven one turn at a time by the page.
+Package {
+    name: "nanime.web"
+    ffi: Ffi { symbols: ["nanime_*"], common: Link { ld_flags: ["--allow-undefined"] } }
+    deps: [
+        Dep { name: "ui.app", allow_ffi: true }
+        Dep { name: "nako.native", allow_ffi: true }
+        Dep { name: "nako.platform", allow_ffi: true }
+        Dep { name: "nanime", allow_ffi: true }
+    ]
+}

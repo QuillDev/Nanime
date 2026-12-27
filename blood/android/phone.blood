@@ -1,0 +1,65 @@
+/// Messages start with a letter for their kind. Numbers in them are 32 bits, low byte first.
+namespace nanime.android
+
+/// `p` and an order for the player.
+layer PhoneStreams: nako.platform.Streams needs { std.Unsafe, android_view.Bridge } {
+    fn send(message: [u8]) { post('p', message) }
+}
+
+fn post(kind: u8, body: [u8]) needs { std.Unsafe, android_view.Bridge } {
+    let all: Vec<u8> = [kind]
+    for b in body { all.push(b) }
+    let _ = android_view.send(all)
+}
+
+fn clock() -> f64 needs { ui.WindowHost } { ui.WindowHost.now_ns().to_f64() / 1000000.0 }
+
+fn number(b: [u8], at: u64) -> u32 { b[at].to_u32() | (b[at + 1].to_u32() << 8) | (b[at + 2].to_u32() << 16) | (b[at + 3].to_u32() << 24) }
+
+/// `e` JSON event, `r` reply to a request: id, status and body, `a` picture: width, height, length of its key, key and RGBA.
+fn hear(mut app: nanime.App, mut r: ui.app.Runner<ui.app.Main, nanime.Msg>, b: [u8]) needs { ui.WindowHost } {
+    if b.len == 0 { return }
+    if b[0] == 'e' { app.event(std.text.from_utf8_lossy(b[1..b.len])) }
+    else if b[0] == 'r' && b.len >= 9 { app.reply(number(b, 1), number(b, 5), b[9..b.len]) }
+    else if b[0] == 'a' && b.len >= 13 {
+        let from = 13 + number(b, 9).to_u64()
+        app.painted(mut r, std.text.from_utf8_lossy(b[13..from]), number(b, 1), number(b, 5), b[from..b.len])
+    }
+}
+
+/// The window's size decides the layout, so a new one is drawn again.
+fn fit(mut app: nanime.App, mut r: ui.app.Runner<ui.app.Main, nanime.Msg>) {
+    let .Some(slot) = r.find_slot(ui.app.MAIN) else { return }
+    if r.take_slot(slot) is .Some(w) {
+        let (wide, tall) = (w.session.scene.slab.v.vw, w.session.scene.slab.v.vh)
+        r.restore_slot(slot, move w)
+        if wide == app.w && tall == app.h { return }
+        app.w = wide
+        app.h = tall
+        r.invalidate_all()
+        r.wake_now()
+    }
+}
+
+fn start() needs { std.Unsafe, android_view.Bridge, nako.native.Window, nako.platform.Streams } {
+    // The activity's first message is where the fonts are.
+    let folder = std.text.from_utf8_lossy(android_view.receive() ?? [])
+    let r = ui.app.Runner.open<ui.app.Main, nanime.Msg>()
+    defer r.close()
+    for (face, name) in nanime.FONTS { r.font(face, "$folder/$name.ttf") }
+    let app = nanime.App { now: clock() }
+    loop {
+        while android_view.receive() is .Some(b) {
+            app.now = clock()
+            hear(mut app, mut r, b)
+            r.invalidate_all()
+        }
+        app.now = clock()
+        let running = app.turn(mut r)
+        fit(mut app, mut r)
+        app.carry_out()
+        for json in app.out { post('c', std.bytes.of_str(json)) }
+        app.out.clear()
+        if !running { return }
+    }
+}

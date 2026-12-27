@@ -1,0 +1,289 @@
+/// Signing in: a password, a setup or reset link, or a code approved on another device.
+namespace nanime
+
+@derive(std.Json) @std.Json(rename_all: "camelCase")
+pub struct User { pub id: u64, pub username: str, pub is_admin: bool, pub preferred_audio_language: Option<str> = .None }
+
+@derive(Copy, Eq)
+pub enum Entrance { Server, Name, Code, Pass, Again }
+
+@derive(Copy, Eq)
+enum Mode { Login, Manual, Retry, Invite, Reset }
+
+@derive(std.Json) @std.Json(rename_all: "camelCase")
+struct Codes { device_code: str, user_code: str, interval: f64 }
+
+struct Link { codes: Codes, code: Option<Qr>, next: f64 }
+
+@derive(std.Json) @std.Json(rename_all: "camelCase")
+struct Credentials { username: str, password: str, setup_token: Option<str> = .None }
+@derive(std.Json) @std.Json(rename_all: "camelCase")
+struct DeviceCode { device_code: str }
+@derive(std.Json)
+struct Polled { status: str = "", user: Option<User> = .None }
+@derive(std.Json)
+struct AniListConfig { enabled: bool }
+@derive(std.Json)
+struct Leave { op: str = "leave", path: str }
+
+pub struct Auth {
+    server: ui.TextField = ui.TextField {}
+    name: ui.TextField = ui.TextField {}
+    code: ui.TextField = ui.TextField {}
+    pass: ui.TextField = ui.TextField {}
+    again: ui.TextField = ui.TextField {}
+    mode: Mode = .Login
+    anilist: bool = false
+    /// Asking whether this browser is already signed in.
+    checking: bool = false
+    pending: bool = false
+    pub error: str = ""
+    link: Option<Link> = .None
+    pairing: Option<Pairing> = .None
+}
+
+fn Auth.linked(a: Auth) -> bool { a.mode is .Invite || a.mode is .Reset }
+fn Auth.clear_secrets(mut a: Auth) { a.pass = ui.TextField {}; a.again = ui.TextField {}; a.code = ui.TextField {} }
+fn Auth.edit(mut a: Auth, at: Entrance, change: ui.FieldChange) {
+    if a.pending { return }
+    let _ = match at { .Server => a.server.apply_change(change), .Name => a.name.apply_change(change), .Code => a.code.apply_change(change), .Pass => a.pass.apply_change(change), .Again => a.again.apply_change(change) }
+}
+
+/// What a setup link carries after its `#`.
+pub fn App.invite(mut s: App, name: str, token: str, reset: bool) {
+    s.auth.mode = if reset { .Reset } else { .Invite }
+    s.auth.name.set(name)
+    s.auth.code.set(token)
+}
+
+/// Checks for a session. A setup link comes first, even when someone is signed in.
+pub fn App.restore(mut s: App) {
+    if s.auth.linked() { return }
+    s.auth.checking = true
+    s.ask("GET", "/api/auth/me", .None, .Me)
+}
+
+fn App.enter(mut s: App, user: User) {
+    s.stop_pairing()
+    s.auth = Auth {}
+    s.language = user.preferred_audio_language.clone() ?? ""
+    s.user = .Some(user.clone())
+    s.recall()
+    s.load()
+    s.recall_party()
+    s.check_tracker()
+}
+
+fn read_user(body: [u8]) -> Option<User> { std.json.decode_bytes<Option<User>>(body) catch { std.json.Bad { .. } => .None } }
+
+/// Why the form can't be sent yet.
+fn Auth.problem(a: Auth) -> str {
+    let setup = !(a.mode is .Login)
+    let long = ui.edit_utf16(a.pass.value, 0, a.pass.value.len, a.pass.value.len)
+    if a.name.value.trim().is_empty() { "Enter your username." }
+    else if setup && a.code.value.trim().is_empty() { "Enter your one-time setup code." }
+    else if setup && (long < 15 || long > 256) { "Use 15 to 256 characters for your password." }
+    else if setup && a.pass.value != a.again.value { "Passwords do not match." }
+    else { "" }
+}
+
+fn App.sign_in(mut s: App) {
+    if s.auth.pending || s.auth.link is .Some(_) || s.auth.pairing is .Some(_) || s.user is .Some(_) { return }
+    s.auth.error = s.auth.problem()
+    if !s.auth.error.is_empty() || !s.use_server() { return }
+    let setup = !(s.auth.mode is .Login)
+    let sent = Credentials { username: s.auth.name.value.trim(), password: s.auth.pass.value.clone(), setup_token: if setup { .Some(s.auth.code.value.trim()) } else { .None } }
+    s.auth.pending = true
+    s.auth.clear_secrets()
+    s.ask("POST", if setup { "/api/auth/setup" } else { "/api/auth/login" }, .Some(std.json.encode<Credentials>(sent)), .SignedIn { setup })
+}
+
+fn App.toggle_setup(mut s: App) {
+    if s.auth.pending { return }
+    s.auth.clear_secrets()
+    s.auth.error = ""
+    if s.auth.mode is .Login { s.auth.mode = .Manual; return }
+    let linked = s.auth.linked() || s.auth.mode is .Retry
+    s.auth.mode = .Login
+    if linked { s.auth.name = ui.TextField {}; if !s.phone { s.restore() } }
+}
+
+fn App.device(mut s: App) {
+    if s.auth.pending || s.auth.link is .Some(_) || s.auth.pairing is .Some(_) || s.user is .Some(_) { return }
+    s.auth.error = ""
+    s.auth.pass = ui.TextField {}
+    // Without a server, a signed-in phone nearby can send its own.
+    if s.phone && s.auth.server.value.trim().is_empty() { s.auth.pairing = .Some(Pairing {}); s.plain("startPairing"); return }
+    if !s.use_server() { return }
+    s.auth.pending = true
+    s.ask("POST", "/api/auth/device", .None, .Device)
+}
+
+/// Asks whether the code was approved, no faster than the server allows.
+fn App.poll(mut s: App) {
+    let .Some(link) = s.auth.link.clone() else { return }
+    if s.auth.pending || s.now < link.next { return }
+    link.next = s.now + std.num.max(link.codes.interval, 2.0) * 1000.0
+    let body = std.json.encode<DeviceCode>(DeviceCode { device_code: link.codes.device_code.clone() })
+    s.auth.link = .Some(move link)
+    s.auth.pending = true
+    s.ask("POST", "/api/auth/device/poll", .Some(body), .Polled)
+}
+
+/// Whether a save is waiting to be tried again.
+pub fn App.holds(s: App) -> bool { s.saves.retry_at is .Some(_) }
+
+pub fn App.waits(s: App) -> bool { s.auth.link is .Some(_) }
+
+fn App.auth_in(mut s: App, want: Want, status: u32, body: [u8]) {
+    if s.user is .Some(_) { return }
+    let ok = status == 200
+    match want {
+        .Me => {
+            s.auth.checking = false
+            if ok && read_user(body) is .Some(user) { s.enter(user); return }
+            if s.phone { s.phone_session(status); return }
+            s.ask("GET", "/api/auth/anilist/config", .None, .AniList)
+        }
+        .AniList => if ok { let c = std.json.decode_bytes<AniListConfig>(body) catch { std.json.Bad { .. } => return }; s.auth.anilist = c.enabled }
+        .SignedIn { setup } => {
+            s.auth.pending = false
+            if ok && read_user(body) is .Some(user) { s.enter(user); return }
+            // The token is gone by now, so a new code can be typed in.
+            if s.auth.linked() { s.auth.mode = .Retry }
+            s.auth.error = if setup && (status == 401 || status == 409) { "This link is invalid or already used. Sign in or ask for a new link." }
+                else if setup && status == 400 { "Check your username, setup code and password." }
+                else if status == 401 || status == 400 { "Check your username and password." }
+                else if status == 429 { "Too many attempts. Try again later." }
+                else if setup { "Could not set your password. Reopen the link or enter the code again." }
+                else { "Could not sign in. Check your connection." }
+        }
+        .Device => {
+            s.auth.pending = false
+            let codes: Option<Codes> = if ok { try std.json.decode_bytes<Codes>(body) } else { .None }
+            let .Some(c) = codes else { s.auth.error = "Could not get a sign-in code."; return }
+            s.auth.link = .Some(Link { code: qr("${s.origin}/link?code=${c.user_code}"), next: s.now, codes: c.clone() })
+        }
+        .Polled => {
+            s.auth.pending = false
+            if s.auth.link is .None { return }
+            let got = std.json.decode_bytes<Polled>(body) catch { std.json.Bad { .. } => return }
+            if got.status == "approved" && got.user is .Some(user) { s.enter(user) }
+            else if got.status == "expired" { s.auth.link = .None; s.auth.error = "Code expired. Get a new code." }
+        }
+        _ => {}
+    }
+}
+
+fn brand(mut v: ui.View<Msg>) {
+    v.row("brand", ui.Box { h: .Fixed(32.0), align: .Center }) { mut v =>
+        words(mut v, "na", "ナ", 26.0, 17, rgb(PINK))
+        words(mut v, "nime", "ニメ", 26.0, 17, white(1.0))
+    }
+}
+
+fn wide_press(mut v: ui.View<Msg>, key: str, label: str, primary: bool, msg: Msg) {
+    press(mut v, key, label, .Fill, 40.0, 18.0, if primary { .Some(rgb(0xdb2777)) } else { .None }, msg) { mut v => words(mut v, "label", label, 13.0, 1, if primary { white(1.0) } else { rgb(0x8e8e99) }) }
+}
+
+fn entry(mut v: ui.View<Msg>, at: Entrance, key: str, label: str, f: ui.TextField, secret: bool, locked: bool) {
+    let own = f.clone()
+    own.read_only = locked
+    let empty = f.value.is_empty()
+    let look = v.style(ui.Style { font: sized_font(13.0, 0), radius: 18.0, bg: .Some(rgb(0x09090b)), border_w: 0.5, border: .Some(white(0.08)), pad: ui.Insets.xy(14.0, 12.0), color: .Some(if empty { rgb(0x63636e) } else { rgb(0xfafafa) }), caret_ink: .Some(rgb(0xfafafa)) })
+    v.text_field(key, label, own, .{ h: .Fixed(42.0), style: look, secret }) { move change => Msg.Typed { at, change } }
+    v.on_key(.Enter, ui.Mods {}, .SignIn)
+}
+
+/// The form in the middle of the page, which scrolls when the window is short.
+fn App.form(s: App, mut v: ui.View<Msg>, w: f32, gap: f32, body: |mut ui.View<Msg>| -> ()) {
+    v.scroll("auth", ui.Box { w: .Fill, h: .Fill, style: v.style(ui.Style { bg: .Some(black(1.0)) }) }) { mut v =>
+        v.col("page", ui.Box { min_h: s.h, align: .Center, justify: .Center, pad: pads(24.0, 24.0 + s.safe.top, 24.0, 24.0 + s.safe.bottom) }) { mut v => v.col("form", ui.Box { w: .Fixed(w), gap }) { mut v => body(mut v) } }
+    }
+}
+
+fn App.sign_in_page(s: App, mut v: ui.View<Msg>) {
+    let a = s.auth
+    let small = std.num.min(s.w - 48.0, 344.0)
+    if a.checking { v.col("checking", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center, style: v.style(ui.Style { bg: .Some(black(1.0)) }) }) { mut v => spinner(mut v, 34.0) }; return }
+    if a.link is .Some(link) { s.code_page(mut v, link.code, link.codes.user_code, small); return }
+    if a.pairing is .Some(p) { s.code_page(mut v, p.code, "", small); return }
+    let setup = !(a.mode is .Login)
+    s.form(mut v, small, 14.0) { mut v =>
+        if setup { v.key(.Escape, ui.Mods {}, .Setup) }
+        brand(mut v)
+        paragraph(mut v, "prompt", match a.mode { .Login => if s.arrival is .Some(.Device { .. }) { "Sign in to connect your device" } else { "Sign in to continue" }, .Reset => "Choose a new password for your account.", _ => "Set a password to activate your account." }, 13.0, 0, rgb(MUTED_INK), small, 17.0, 0)
+        if !setup && s.is_android && s.arrival is .Some(.Device { code }) && !code.is_empty() { wide_press(mut v, "app", "Open in the Nanime app", true, .OpenApp) }
+        if s.phone { entry(mut v, .Server, "server", "Server address", a.server, false, a.pending) }
+        entry(mut v, .Name, "name", "Username", a.name, false, a.pending || a.linked())
+        if a.mode is .Manual || a.mode is .Retry { entry(mut v, .Code, "code", "One-time setup code", a.code, true, a.pending) }
+        entry(mut v, .Pass, "pass", if setup { "Create password" } else { "Password" }, a.pass, true, a.pending)
+        if setup {
+            words(mut v, "rule", "Use at least 15 characters.", 13.0, 0, rgb(MUTED_INK))
+            entry(mut v, .Again, "again", "Confirm password", a.again, true, a.pending)
+        }
+        wide_press(mut v, "go", if a.pending { "Please wait…" } else { match a.mode { .Login => "Sign in", .Reset => "Reset password", _ => "Activate account" } }, true, .SignIn)
+        if setup { wide_press(mut v, "back", "Back to sign in", false, .Setup) } else {
+            if a.anilist { wide_press(mut v, "anilist", "Sign in with AniList", false, .AniList) }
+            wide_press(mut v, "qr", "Sign in with QR code", false, .Device)
+            wide_press(mut v, "setup", "Activate a provisioned account", false, .Setup)
+        }
+        if !a.error.is_empty() { paragraph(mut v, "error", a.error, 13.0, 0, rgb(0xfb7185), small, 17.0, 0) }
+    }
+}
+
+fn code_box(mut v: ui.View<Msg>, code: Option<Qr>, side: f32) {
+    v.stack("code", ui.Box { w: .Fixed(side), h: .Fixed(side), style: v.style(ui.Style { bg: .Some(if code is .Some(_) { white(1.0) } else { rgb(0x18181b) }), radius: 12.0 }) }) { mut v =>
+        let .Some(q) = code else { return }
+        let one = side / (q.side + 8).to_f32()
+        for y in 0..q.side {
+            let from: u64 = 0
+            for x in 0..q.side + 1 {
+                if x < q.side && q.at(x, y) { continue }
+                // Rows overlap a little so no light line shows between them.
+                if x > from { let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new((from + 4).to_f32() * one, (y + 4).to_f32() * one, (x - from).to_f32() * one, one + 0.5), fill: black(1.0) }) }
+                from = x + 1
+            }
+        }
+    }
+}
+
+fn code_words(mut v: ui.View<Msg>, about: str, shown: str, room: f32, wide: bool) {
+    v.col("about", ui.Box { w: .Fixed(room), gap: 12.0 }) { mut v =>
+        heading_text(mut v, "title", "Sign in with QR code", 28.0, room, 0)
+        paragraph(mut v, "how", about, 13.0, 0, rgb(MUTED_INK), room, 17.0, 0)
+        if !shown.is_empty() { words(mut v, "letters", shown, 30.0, 3, rgb(PINK)) }
+        press(mut v, "password", "Use password", if wide { .Hug } else { .Fill }, 40.0, 20.0, .None, .Password) { mut v => words(mut v, "label", "Use password", 13.0, 1, rgb(0x8e8e99)) }
+    }
+}
+
+/// A code to scan. Without letters to type instead, it sends a server to this device.
+fn App.code_page(s: App, mut v: ui.View<Msg>, code: Option<Qr>, c: str, small: f32) {
+    let wide = s.w >= 600.0
+    let side: f32 = if wide { 208.0 } else { 196.0 }
+    let room = if wide { std.num.min(s.w - 48.0 - side - 32.0, 380.0) } else { small }
+    let shown = if c.len == 8 { "${c[0..4]}-${c[4..8]}" } else { c.clone() }
+    let host = s.origin.replace("https://", "").replace("http://", "")
+    let about = if !c.is_empty() { "Scan with your phone, or go to $host/link and enter" } else if code is .Some(_) { "Scan with a signed-in phone on the same Wi-Fi to send your server and sign in." } else { "Preparing QR code…" }
+    s.form(mut v, if wide { side + 32.0 + room } else { small }, 20.0) { mut v =>
+        v.key(.Escape, ui.Mods {}, .Password)
+        brand(mut v)
+        if wide { v.row("both", ui.Box { gap: 32.0, align: .Center }) { mut v => code_box(mut v, code, side); code_words(mut v, about, shown, room, wide) } } else {
+            v.row("middle", ui.Box { justify: .Center }) { mut v => code_box(mut v, code, side) }
+            code_words(mut v, about, shown, room, wide)
+        }
+        if !s.auth.error.is_empty() { paragraph(mut v, "error", s.auth.error, 13.0, 0, rgb(0xfb7185), small, 17.0, 0) }
+    }
+}
+
+/// What AniList's sign-in said when it came back without signing in.
+pub fn anilist_error(code: str) -> str {
+    match code {
+        "invalid-state" => "The AniList sign-in response could not be verified. Please try again."
+        "expired-state" => "The AniList sign-in request expired. Please try again."
+        "not-linked" => "That AniList account is not linked to a provisioned Nanime user."
+        "already-linked" => "That AniList account is already linked to another user."
+        "failed" => "AniList sign-in failed. Please try again."
+        _ => ""
+    }
+}

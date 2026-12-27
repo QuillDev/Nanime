@@ -1,0 +1,488 @@
+namespace nanime
+
+@derive(Copy, Eq)
+pub enum Panel { Episodes, Tracks, Speed }
+
+pub enum Msg {
+    Tick
+    /// An arrow in the player.
+    Arrow(ui.KeyIn)
+    /// Enter in the player, with no control to press.
+    Press
+    Scrim
+    Back
+    Toggle
+    Retry
+    Skip(f64)
+    Scrub { part: f32, done: bool }
+    Mute
+    Loud(f32)
+    Show(Panel)
+    Close
+    Rate(f64)
+    Voice(i32)
+    Caption(Option<i32>)
+    Fullscreen
+    Home
+    Reload
+    More
+    Expand
+    Slide(u64)
+    Pick(u64)
+    Season(u64)
+    Filter(Filter)
+    Sort(Sort)
+    Play { rel: str }
+    Dismiss { rel: str }
+    Typed { at: Entrance, change: ui.FieldChange }
+    SignIn
+    Setup
+    Device
+    Password
+    Poll
+    AniList
+    Resend
+    Search
+    CloseSearch
+    Query(ui.FieldChange)
+    Results
+    Menu { button: ui.Id, episode: Option<u64> }
+    CloseMenu
+    Mark { episode: Option<u64>, watched: bool }
+    RetryMarks
+    Visit { url: str }
+    Refresh
+    /// A season's tab in the player's episode list.
+    Tab(u64)
+    Profile
+    ProfileBack
+    LeaveProfile
+    Section(Section)
+    Language(u64)
+    ReloadLink
+    Unlink
+    ReadHistory
+    Older
+    Undo(u64)
+    SignOut
+    CodeTyped(ui.FieldChange)
+    CheckCode
+    ApproveCode
+    CancelCode
+    LeaveLink
+    OpenApp
+    Party
+    CloseParty
+    PartyTick
+    StartParty
+    JoinParty
+    InviteTyped(ui.FieldChange)
+    LinkTouched(ui.FieldChange)
+    Invite
+    AskLeave
+    LeaveParty
+    EndParty
+    StayInParty
+    RemoveMember { id: str }
+    StartFollowing
+    StatusMenu { button: ui.Id }
+    PickStatus(u64)
+    ListTyped { score: bool, change: ui.FieldChange }
+    SaveList
+    RetryList
+    PickScore(u64)
+    SaveScore
+    CloseScore
+    Admin
+    AdminTab(Desktab)
+    AdminBack
+    LeaveAdmin
+    ReloadAdmin
+    AdminTick
+    RunJob(Job)
+    LeaveForbidden
+    TurnPage(u64)
+    Drag(f32)
+    EditAccount { step: Step, id: u64, name: str, off: bool }
+    AccountStep(Step)
+    AccountTyped(ui.FieldChange)
+    AccountAdmin
+    SubmitAccount
+    CloseEditor
+    PickAgent(u64)
+    CopyOut
+    Bell
+    CloseBell
+    SeeDownloads
+    Match { key: str, title: str }
+    MatchTyped { at: MatchBox, change: ui.FieldChange }
+    MatchProvider(bool)
+    MatchSearch
+    MatchManual
+    LinkMatch { id: i64, manual: bool }
+    CloseMatch
+    Activity
+    MagnetTyped(ui.FieldChange)
+    AddMagnet
+    PickFiles
+    Steer { id: str, action: str }
+    AskRemoval(str)
+    RemovalFiles
+    KeepDownload
+    RemoveDownload
+    OpenPicker { what: PickFor, button: ui.Id }
+    PickerTyped(ui.FieldChange)
+    ChooseOption(str)
+    ClosePicker
+    FindTyped(ui.FieldChange)
+    FindGo
+    FindMore
+    FindOpen(u64)
+    FindBack
+    FindTick(u64)
+    FindAll
+    FindQueue
+    RepoTyped(ui.FieldChange)
+    AddRepo
+    RefreshSources
+    RemoveRepo(str)
+    InstallSource(str)
+    UninstallSource(str)
+    SourceSettings { id: str, name: str }
+    CloseSettings
+    SettingOn(u64)
+    SettingMany { at: u64, choice: str }
+    SettingTyped { at: u64, change: ui.FieldChange }
+    SettingSave(u64)
+    OpenFolder(str)
+    FileQuery(ui.FieldChange)
+    AskFileTimes
+    TickFile(str)
+    TickAllFiles
+    ClearFiles
+    StartFile { act: FileAct, path: Option<str> }
+    FileName(ui.FieldChange)
+    SubmitFile
+    CloseFile
+    UndoFile
+    TickVideos(Vec<str>)
+    ClearVideos
+    ScanVideos
+    PruneVideos(bool)
+    DropTracks(Vec<(str, i32)>)
+    AddSubtitles
+    VideoOffset(ui.FieldChange)
+    PickSubtitle
+    RenameVideos { paths: Vec<str>, single: bool }
+    VideoTitle(ui.FieldChange)
+    DeleteVideos
+    SubmitVideo
+    CloseVideo
+}
+
+@derive(std.Json)
+struct RelBody { rel: str }
+
+pub struct App {
+    pub w: f32 = 1280.0
+    pub h: f32 = 800.0
+    /// Milliseconds on the host's steady clock.
+    pub now: f64 = 0.0
+    pub player: Option<Player> = .None
+    pub next_id: u32 = 0
+    asked: Vec<Asked> = []
+    pub user: Option<User> = .None
+    pub auth: Auth = Auth {}
+    /// Where the server is, such as `https://anime.example.com`.
+    pub origin: str = ""
+    /// Different every time the app starts, so save ids never repeat.
+    pub seed: str = ""
+    saves: Saves = Saves {}
+    /// What the address asks for, until the library is here to show it.
+    arrival: Option<Page> = .None
+    /// What the address says now.
+    shown: Page = .Home
+    /// How much of the window the page blurs behind the player's side panel.
+    frosted: f64 = 0.0
+    /// Nobody can see the page.
+    hidden: bool = false
+    pub lib: Library = Library {}
+    pub profile: bool = false
+    account: Account = Account {}
+    pub party: Party = Party {}
+    pub admin: Admin = Admin {}
+    /// The address asked for an admin page, but this account has none.
+    forbidden: bool = false
+    tracker: Tracker = Tracker {}
+    /// The code of a device asking to sign in, while its page is open.
+    linking: Option<str> = .None
+    /// Days and times the host has put in the reader's time zone.
+    moments: Map<i64, Moment> = Map.new<i64, Moment>()
+    /// An Android browser, which can hand a link to the app.
+    pub is_android: bool = false
+    /// The Android app itself, which picks its own server and has no address bar.
+    phone: bool = false
+    television: bool = false
+    pub safe: Safe = Safe {}
+    /// What the host should move the keyboard to next.
+    pub focus: Option<ui.Id> = .None
+    /// The control the keyboard is on, when that shows.
+    at: ui.Id = ui.Id.none()
+    /// A control to move to and scroll to once it is drawn.
+    landing: Option<ui.Id> = .None
+    /// When to stop waiting for it, or 0 before the first look.
+    land_by: f64 = 0.0
+    /// Whether the strip of seasons on the page has been brought to the picked one.
+    season_shown: bool = false
+    pub art: Art = Art {}
+    /// The voice language the account prefers.
+    language: str = ""
+    /// JSON commands for the host, oldest first.
+    pub out: Vec<str> = []
+    /// Waiting for the player, oldest first.
+    orders: Vec<Reel> = []
+}
+
+pub fn App.sample(mut s: App) {
+    s.next_id += 1
+    let p = Player { id: s.next_id, episode: s.next_id, title: "Lantern Street Detectives", detail: "S1 E5 · The Quiet Apprentice", sample: true, tracks: Tracks.preview() }
+    p.launch(s.now, true, mut s.orders)
+    s.player = .Some(move p)
+}
+
+pub fn App.event(mut s: App, json: str) {
+    if json.starts_with("{\"recalled\"") { let kept = std.json.decode<Kept>(json) catch { std.json.Bad { .. } => return }; s.recalled(kept); return }
+    if json.starts_with("{\"routeChange\"") { let to = std.json.decode<Moved>(json) catch { std.json.Bad { .. } => return }; s.arrive(to.routeChange); return }
+    if json.starts_with("{\"hidden\"") { let now = std.json.decode<Sight>(json) catch { std.json.Bad { .. } => return }; if s.hidden && !now.hidden { s.lib.stale = true }; s.hidden = now.hidden; return }
+    if json.starts_with("{\"when\"") { let all = std.json.decode<Moments>(json) catch { std.json.Bad { .. } => return }; for m in all.when { s.moments.insert(m.at, m.clone()) }; return }
+    if json.starts_with("{\"party\"") { let got = std.json.decode<PartyReply>(json) catch { std.json.Bad { .. } => return }; s.party_kept(got.party); return }
+    if json.starts_with("{\"ticket\"") { let got = std.json.decode<TicketReply>(json) catch { std.json.Bad { .. } => return }; s.ticket_in(got.ticket); return }
+    if json.starts_with("{\"copiedInvite\"") { let got = std.json.decode<Copied>(json) catch { std.json.Bad { .. } => return }; if s.party.open && s.party.active() { s.party.copied = .Some(got.copiedInvite) }; return }
+    if json.starts_with("{\"uploadEvent\"") { let got = std.json.decode<UploadNews>(json) catch { std.json.Bad { .. } => return }; s.uploaded(got.uploadEvent); return }
+    if json.starts_with("{\"copiedText\"") { let got = std.json.decode<CopiedText>(json) catch { std.json.Bad { .. } => return }; s.copied_out(got); return }
+    if json == "{\"online\":true}" { s.saves.retry_at = .None; s.resend(); return }
+    let .Some(status) = nako.native.stream_status(json) else { let _ = s.phone_event(json); return }
+    let now = s.now
+    if s.player is .Some(p) && p.opened && p.id == status.id {
+        let next = p.clone()
+        let was_ended = next.ended
+        let landed = next.update(status, now)
+        let sample = next.sample
+        s.player = .Some(move next)
+        if !sample { s.watch(was_ended, landed) }
+    }
+}
+
+/// The mouse moved anywhere in the window, over a control or not. True when that brings the controls back.
+pub fn App.pointed(mut s: App, x: f32, y: f32) -> bool {
+    let .Some(p) = s.player.clone() else { return false }
+    let hidden = !p.visible
+    p.moved(x, y, s.now)
+    let woke = hidden && p.visible
+    s.player = .Some(move p)
+    woke
+}
+
+pub fn App.on(mut s: App, msg: Msg) {
+    match msg {
+        .Arrow(key) => { s.player_arrow(key); return }
+        .Press => { s.player_enter(); return }
+        .Home => { s.lib.selected = .None; s.lib.expanded = false; s.lib.season = .None; return }
+        .Search => { s.lib.selected = .None; s.lib.expanded = false; s.lib.season = .None; s.lib.search = true; s.lib.page = 0; s.focus = .Some(query_id()); return }
+        .CloseSearch => { s.lib.leave_search(); return }
+        .Query(change) => { let _ = s.lib.query.apply_change(change); s.lib.page = 0; return }
+        .Results => { s.focus = s.first_result(); return }
+        .Menu { button, episode } => { s.lib.menu = .Some(Menu { button, episode }); return }
+        .CloseMenu => { s.lib.menu = .None; return }
+        .Mark { episode, watched } => { s.lib.menu = .None; s.mark(episode, watched); return }
+        .RetryMarks => { s.send_mark(); return }
+        .Visit { url } => { s.lib.menu = .None; put(Visit { url: url.clone() }, mut s.out); return }
+        .Reload => { s.load(); return }
+        .Profile => { s.open_profile(); return }
+        .ProfileBack => { if s.auth.pending { return }; if s.account.open is .Some(_) { s.account.open = .None } else { s.profile = false }; return }
+        .LeaveProfile => { if !s.auth.pending { s.profile = false }; return }
+        .Section(one) => { s.toggle_section(one); return }
+        .Language(i) => { s.pick_language(i); return }
+        .ReloadLink => { s.load_link(); return }
+        .Unlink => { s.unlink(); return }
+        .ReadHistory => { s.read_history(); return }
+        .Older => { s.account.limit += 8; return }
+        .Undo(id) => { s.undo(id); return }
+        .SignOut => { s.sign_out(); return }
+        .CodeTyped(change) => { let _ = s.account.device.code.apply_change(change); return }
+        .CheckCode => { s.check_code(); return }
+        .ApproveCode => { s.approve_code(); return }
+        .CancelCode => { if s.linking is .Some(_) { s.close_link() } else { s.account.device = DeviceForm {} }; return }
+        .LeaveLink => { s.close_link(); return }
+        .OpenApp => { if s.arrival is .Some(.Device { code }) { put(OpenApp { code: code.clone() }, mut s.out) }; return }
+        .Refresh => { s.lib.stale = true; return }
+        .More => { s.lib.page += 1; return }
+        .Expand => { s.lib.expanded = !s.lib.expanded; return }
+        .Slide(i) => { s.lib.slide = i; return }
+        .Pick(i) => { s.lib.selected = .Some(i); s.lib.season = .None; if !s.at.is_none() { s.landing = .Some(ui.key("browse").child("show").child("page").child("body").child("hero").child("copy").child("actions").child("play").child("hit")) }; return }
+        .Season(i) => { s.lib.season = .Some(i); return }
+        .Filter(f) => { s.lib.filter = f; s.lib.page = 0; return }
+        .Sort(o) => { s.lib.sort = o; s.lib.page = 0; return }
+        .Play { rel } => { s.choose(rel); return }
+        .Party => { s.open_party(); return }
+        .CloseParty => { s.close_party(); return }
+        .PartyTick => { s.tend_party(); return }
+        .StartParty => { s.start_party(); return }
+        .JoinParty => { s.join_party(); return }
+        .InviteTyped(change) => { let _ = s.party.input.apply_change(change); return }
+        // The link can be selected and copied, but not edited.
+        .LinkTouched(change) => { if change.operation is .Select { let _ = s.party.link.apply_change(change) }; return }
+        .Invite => { put(CopyInvite { url: s.party.link.value.clone() }, mut s.out); return }
+        .AskLeave => { if s.party.leading { s.party.confirm = true } else { s.leave_party() }; return }
+        .LeaveParty => { s.leave_party(); return }
+        .EndParty => { s.order(.None); return }
+        .StayInParty => { s.party.confirm = false; return }
+        .RemoveMember { id } => { s.order(.Some(id.clone())); return }
+        .StartFollowing => { s.start_following(); return }
+        .StatusMenu { button } => { if !s.tracker.saving { s.lib.menu = .Some(Menu { button, episode: .None, status: true }) }; return }
+        .PickStatus(i) => { s.lib.menu = .None; s.tracker.status = STATES[i].0.clone(); s.tracker.edited(); return }
+        .ListTyped { score, change } => {
+            let action = if score { s.tracker.score.apply_change(change) } else { s.tracker.progress.apply_change(change) }
+            if action is .Changed { s.tracker.edited() }
+            return
+        }
+        .SaveList => { s.save_list(); return }
+        .RetryList => { s.reload_list(); return }
+        .PickScore(n) => { if s.tracker.prompt.clone() is .Some(p) { if !p.saving { p.score = .Some(n); s.tracker.prompt = .Some(move p) } }; return }
+        .SaveScore => { s.save_score(); return }
+        .CloseScore => { s.close_score(); return }
+        .Admin => { s.open_tab(.System); return }
+        .AdminTab(tab) => { if s.admin.tab != tab { s.open_tab(tab) }; return }
+        .AdminBack => { if !s.find_back() && !s.files_up() { s.leave_admin() }; return }
+        .LeaveAdmin => { s.leave_admin(); return }
+        .ReloadAdmin => { let tab = s.admin.tab; let (folder, query) = (s.admin.filer.folder.clone(), s.admin.filer.query.clone()); s.open_tab(tab); s.admin.filer.folder = folder; s.admin.filer.query = query; return }
+        .AdminTick => { s.tend_admin(); return }
+        .RunJob(job) => { s.run_job(job, true); return }
+        .TurnPage(n) => { s.admin.page = n; s.ask_file_times(); return }
+        .Drag(x) => { s.admin.slide = x; return }
+        .EditAccount { step, id, name, off } => { s.edit_account(step, id, name, off); return }
+        .AccountStep(step) => { s.admin.slide = 0.0; s.admin.editor.step = .Some(step); return }
+        .AccountTyped(change) => { let _ = s.admin.editor.input.apply_change(change); return }
+        .AccountAdmin => { if !s.admin.editor.busy { s.admin.editor.admin = !s.admin.editor.admin }; return }
+        .SubmitAccount => { s.submit_account(); return }
+        .CloseEditor => { s.close_editor(); return }
+        .PickAgent(i) => { s.pick_agent(i); return }
+        .CopyOut => { s.copy_out(); return }
+        .Bell => { s.admin.bell = true; return }
+        .CloseBell => { s.admin.bell = false; return }
+        .SeeDownloads => { s.profile = false; s.open_tab(.Downloads); return }
+        .Activity => { s.profile = false; s.open_tab(.History); return }
+        .Match { key, title } => { s.open_match(key, title); return }
+        .MatchTyped { at, change } => { let _ = match at { .Query => s.admin.matcher.query.apply_change(change), .Id => s.admin.matcher.id.apply_change(change), .Title => s.admin.matcher.title.apply_change(change) }; return }
+        .MatchProvider(tv) => { if s.admin.matcher.tv != tv && !s.admin.matcher.linking { s.admin.matcher.tv = tv; s.search_match() }; return }
+        .MatchSearch => { s.search_match(); return }
+        .MatchManual => { s.admin.matcher.manual = !s.admin.matcher.manual; return }
+        .LinkMatch { id, manual } => { if id > 0 { s.link_match(id, manual) }; return }
+        .CloseMatch => { s.close_match(); return }
+        .MagnetTyped(change) => { let _ = s.admin.media.magnet.apply_change(change); return }
+        .AddMagnet => { s.add_magnet(); return }
+        .PickFiles => { s.pick_files(); return }
+        .Steer { id, action } => { s.steer(id, action); return }
+        .AskRemoval(id) => { s.ask_removal(id); return }
+        .RemovalFiles => { if s.admin.media.removal.clone() is .Some(r) { let next = r.clone(); next.files = !next.files; s.admin.media.removal = .Some(move next) }; return }
+        .KeepDownload => { s.keep_download(); return }
+        .RemoveDownload => { s.remove_download(); return }
+        .OpenPicker { what, button } => { s.admin.picker = .Some(Picker { what, button }); return }
+        .PickerTyped(change) => { if s.admin.picker.clone() is .Some(p) { let next = p.clone(); let _ = next.query.apply_change(change); s.admin.picker = .Some(move next) }; return }
+        .ChooseOption(id) => { s.choose_option(id); return }
+        .ClosePicker => { s.admin.picker = .None; return }
+        .FindTyped(change) => { let _ = s.admin.find.query.apply_change(change); return }
+        .FindGo => { s.find_shows(1); return }
+        .FindMore => { let next = s.admin.find.page + 1; s.find_shows(next); return }
+        .FindOpen(i) => { s.open_hit(i); return }
+        .FindBack => { let _ = s.find_back(); return }
+        .FindTick(i) => { s.admin.find.skipped[i] = !s.admin.find.skipped[i]; return }
+        .FindAll => { let all = s.admin.find.chosen() == s.admin.find.skipped.len(); s.admin.find.skipped = [all for _ in s.admin.find.skipped]; return }
+        .FindQueue => { s.queue_episodes(); return }
+        .RepoTyped(change) => { let _ = s.admin.find.repo.apply_change(change); return }
+        .AddRepo => { s.add_repo(); return }
+        .RefreshSources => { s.load_sources(true); return }
+        .RemoveRepo(url) => { s.change_sources("repos/remove", std.json.encode<ByUrl>(ByUrl { url: url.clone() }), ""); return }
+        .InstallSource(id) => { s.change_sources("install", std.json.encode<ById>(ById { id: id.clone() }), ""); return }
+        .UninstallSource(id) => { s.change_sources("uninstall", std.json.encode<ById>(ById { id: id.clone() }), ""); return }
+        .SourceSettings { id, name } => { s.open_settings(id, name); return }
+        .CloseSettings => { s.close_settings(); return }
+        .SettingOn(i) => { if s.admin.find.settings.clone() is .Some(own) { s.keep_setting(i, .On(!own.fields[i].on)) }; return }
+        .SettingMany { at, choice } => { s.toggle_choice(at, choice); return }
+        .SettingTyped { at, change } => { if s.admin.find.settings.clone() is .Some(own) { let next = own.clone(); let _ = next.fields[at].edit.apply_change(change); s.admin.find.settings = .Some(move next) }; return }
+        .SettingSave(i) => { if s.admin.find.settings.clone() is .Some(own) && own.fields[i].edit.value != own.fields[i].text { s.keep_setting(i, .Text(own.fields[i].edit.value.clone())) }; return }
+        .OpenFolder(path) => { s.open_folder(path); return }
+        .FileQuery(change) => { let _ = s.admin.filer.query.apply_change(change); s.admin.page = 0; s.admin.filer.ticked = []; s.ask_file_times(); return }
+        .AskFileTimes => { s.ask_file_times(); return }
+        .TickFile(path) => { s.tick_file(path); return }
+        .TickAllFiles => { s.tick_all_files(); return }
+        .ClearFiles => { s.admin.filer.ticked = []; return }
+        .StartFile { act, path } => { s.start_file(act, path); return }
+        .FileName(change) => { let _ = s.admin.filer.name.apply_change(change); return }
+        .SubmitFile => { s.submit_file(); return }
+        .CloseFile => { s.close_file(); return }
+        .UndoFile => { if s.admin.filer.undo.clone() is .Some(id) { s.change_files("operations/$id/revert", .None) }; return }
+        .TickVideos(paths) => { s.tick_videos(paths); return }
+        .ClearVideos => { s.admin.videos.ticked = []; return }
+        .ScanVideos => { s.scan_videos(); return }
+        .PruneVideos(subs) => { if !s.admin.filer.busy { s.ask_video(.Prune { subs }) }; return }
+        .DropTracks(at) => { s.drop_tracks(at); return }
+        .AddSubtitles => { s.ask_video(.Upload); return }
+        .VideoOffset(change) => { let _ = s.admin.videos.offset.apply_change(change); return }
+        .PickSubtitle => { s.pick_subtitle(); return }
+        .RenameVideos { paths, single } => { s.plan_names(paths, single); return }
+        .VideoTitle(change) => { let _ = s.admin.videos.title.apply_change(change); return }
+        .DeleteVideos => { s.ask_video(.Delete); return }
+        .SubmitVideo => { s.submit_video(); return }
+        .CloseVideo => { s.close_video(); return }
+        .LeaveForbidden => { s.forbidden = false; return }
+        .Dismiss { rel } => { s.lib.dismiss_failed = false; s.ask("POST", "/api/progress/dismiss", .Some(std.json.encode<RelBody>(RelBody { rel: rel.clone() })), .Dismissed); return }
+        .Typed { at, change } => { s.auth.edit(at, change); return }
+        .SignIn => { s.sign_in(); return }
+        .Setup => { s.toggle_setup(); return }
+        .Device => { s.device(); return }
+        .Password => { s.stop_pairing(); s.auth.link = .None; return }
+        .Poll => { s.poll(); return }
+        .Resend => { s.retry_saves(); return }
+        .AniList => { if !s.auth.pending { put(Leave { path: "/api/auth/anilist/start" }, mut s.out) }; return }
+        _ => {}
+    }
+    if s.party.following() {
+        // Only the host moves the video.
+        if msg is .Back && s.player is .Some(p) && p.panel is .None { s.open_party(); return }
+        if msg is .Toggle || msg is .Skip(_) || msg is .Scrub { .. } || msg is .Rate(_) || msg is .Show(.Speed) || msg is .Show(.Episodes) || msg is .Tab(_) { return }
+    }
+    if msg is .Back && s.player is .Some(p) && p.panel is .None { s.stop_watching() }
+    let .Some(p) = s.player.clone() else { return }
+    let now = s.now
+    match msg {
+        .Tick => if !s.party.open { p.rest(now) }
+        .Scrim => p.tap(now)
+        .Back => if p.panel is .Some(_) { p.dismiss(now) } else { p.tell(.Close(p.id), mut s.orders); s.player = .None; return }
+        .Toggle => p.toggle(now, mut s.orders)
+        .Retry => { s.next_id += 1; p.id = s.next_id; p.launch(now, !s.party.following() || p.follow_play, mut s.orders) }
+        .Skip(by) => p.seek(p.position + by, now, mut s.orders)
+        .Scrub { part, done } => {
+            let to = part.to_f64() * p.length()
+            p.wake(now)
+            p.scrub = if done { .None } else { .Some(to) }
+            if done { p.seek(to, now, mut s.orders) }
+        }
+        .Mute => if p.volume == 0.0 { p.loud(1.0, false, now, mut s.orders) } else { p.loud(p.volume, !p.muted, now, mut s.orders) }
+        .Loud(level) => p.loud(level.to_f64(), false, now, mut s.orders)
+        .Show(panel) => {
+            p.panel = .Some(panel)
+            p.wake(now)
+            if s.lib.locate(p.rel) is .Some(at) { p.tab = s.lib.shows[at.0].season_of(at.1) }
+        }
+        .Tab(i) => { p.tab = i; p.wake(now) }
+        .Close => p.dismiss(now)
+        .Rate(rate) => { p.dismiss(now); p.set_rate(rate, mut s.orders) }
+        .Voice(index) => { p.dismiss(now); p.keep_voice(index, mut s); if p.tracks.voice() != .Some(index) { p.tracks.audio = .Some(index); s.next_id += 1; p.id = s.next_id; p.launch(now, p.playing, mut s.orders) } }
+        .Caption(index) => { p.dismiss(now); p.keep_caption(index, mut s); p.tracks.subtitle = index; p.caption = ""; p.tell(.Captions { id: p.id, track: named(index) }, mut s.orders) }
+        .Fullscreen => { p.wake(now); p.tell(.Fullscreen(p.id), mut s.orders) }
+        _ => return
+    }
+    s.player = .Some(move p)
+    if msg is .Show(_) || msg is .Tab(_) { s.land_in_panel() }
+}

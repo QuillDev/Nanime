@@ -1,0 +1,441 @@
+/// The find page: searching sources, queueing episodes, and managing the sources themselves.
+namespace nanime
+
+@derive(std.Json) @std.Json(rename_all: "camelCase")
+struct Origin { id: str, name: str, lang: str, version: str, installed_version: Option<str> = .None, nsfw: bool }
+@derive(std.Json)
+struct Repo { url: str, sources: Vec<Origin>, error: Option<str> = .None }
+@derive(std.Json)
+struct Overview { sources: Vec<Origin> = [], repos: Vec<Repo> = [] }
+@derive(std.Json) @std.Json(rename_all: "camelCase")
+struct Hit { name: str, link: str, description: Option<str> = .None, image_url: Option<str> = .None }
+@derive(std.Json) @std.Json(rename_all: "camelCase")
+struct Hits { results: Vec<Hit>, has_next_page: bool }
+@derive(std.Json)
+struct Chapter { name: str, number: f64, url: str }
+@derive(std.Json) @std.Json(rename_all: "camelCase")
+struct Offer { name: str, description: Option<str> = .None, image_url: Option<str> = .None, genres: Vec<str>, episodes: Vec<Chapter> }
+
+@derive(std.Json)
+struct Pick { url: str, number: f64 }
+@derive(std.Json) @std.Json(rename_all: "camelCase")
+struct Queue { id: str, show_folder: str, episodes: Vec<Pick> }
+@derive(std.Json)
+struct Queued { added: u64 }
+@derive(std.Json)
+struct ById { id: str }
+@derive(std.Json)
+struct ByUrl { url: str }
+
+@derive(std.Json)
+struct Offered { label: str, value: str }
+/// A source's own setting. Which of `text`, `on` and `many` counts depends on `kind`.
+struct Setting { key: str, title: str, summary: str, kind: str, options: Vec<Offered>, text: str = "", on: bool = false, many: Vec<str> = [], edit: ui.TextField = ui.TextField {} }
+enum Chosen { Text(str), On(bool), Many(Vec<str>) }
+@derive(std.Json)
+struct KeepSetting<T> { id: str, key: str, value: T }
+
+struct SourceSettings { id: str, name: str, busy: bool = true, fields: Vec<Setting> = [], said: str = "", failed: bool = false }
+
+/// What a reply on the find page is for.
+enum Quest { Overview, Changed { repo: str }, Search { page: u64 }, Detail { index: u64 }, Queued, Settings, Kept { index: u64, value: Chosen } }
+
+pub struct Finder {
+    all: Overview = Overview {}
+    managing: bool = false
+    error: str = ""
+    repo: ui.TextField = ui.TextField {}
+    source: str = ""
+    query: ui.TextField = ui.TextField {}
+    asked: str = ""
+    page: u64 = 0
+    hits: Vec<Hit> = []
+    more: bool = false
+    busy: bool = false
+    trouble: str = ""
+    show: Option<Offer> = .None
+    skipped: Vec<bool> = []
+    folder: str = ""
+    said: str = ""
+    failed: bool = false
+    settings: Option<SourceSettings> = .None
+}
+
+fn Finder.forget(mut f: Finder) { f.asked = ""; f.page = 0; f.hits = []; f.more = false; f.busy = false; f.trouble = ""; f.show = .None; f.skipped = []; f.folder = ""; f.said = "" }
+
+fn App.quest(mut s: App, method: str, path: str, body: Option<str>, move what: Quest) { s.ask(method, path, body, .Find { visit: s.admin.visit, what: move what }) }
+
+fn App.load_sources(mut s: App, fresh: bool) {
+    s.admin.find.managing = true
+    s.admin.find.error = ""
+    s.quest("GET", if fresh { "/api/sources?refresh=1" } else { "/api/sources" }, .None, .Overview)
+}
+
+fn App.change_sources(mut s: App, route: str, body: str, repo: str) {
+    if s.admin.find.managing || s.admin.find.busy { return }
+    s.admin.find.managing = true
+    s.admin.find.error = ""
+    s.quest("POST", "/api/sources/$route", .Some(body.clone()), .Changed { repo: repo.clone() })
+}
+
+fn App.add_repo(mut s: App) { let url = s.admin.find.repo.value.trim().clone(); if !url.is_empty() { s.change_sources("repos", std.json.encode<ByUrl>(ByUrl { url: url.clone() }), url) } }
+
+fn App.find_shows(mut s: App, page: u64) {
+    let f = s.admin.find
+    if f.busy || f.managing || f.source.is_empty() { return }
+    if page == 1 {
+        let q = f.query.value.trim().clone()
+        if q.is_empty() { return }
+        s.admin.find.forget()
+        s.admin.find.asked = q
+    }
+    s.admin.find.busy = true
+    s.admin.find.trouble = ""
+    let path = "/api/sources/search?id=${escaped(s.admin.find.source)}&q=${escaped(s.admin.find.asked)}&page=$page"
+    s.quest("GET", path, .None, .Search { page })
+}
+
+fn App.open_hit(mut s: App, index: u64) {
+    let f = s.admin.find
+    if f.busy || f.managing || index >= f.hits.len() { return }
+    let path = "/api/sources/detail?id=${escaped(f.source)}&url=${escaped(f.hits[index].link)}"
+    s.admin.find.busy = true
+    s.admin.find.trouble = ""
+    s.quest("GET", path, .None, .Detail { index })
+}
+
+/// True when there was a show to go back from.
+fn App.find_back(mut s: App) -> bool {
+    if s.admin.find.show is .None { return false }
+    if !s.admin.find.busy { s.admin.find.show = .None }
+    true
+}
+
+fn Finder.chosen(f: Finder) -> u64 { let n: u64 = 0; for one in f.skipped { if !one { n += 1 } }; n }
+
+fn App.queue_episodes(mut s: App) {
+    let f = s.admin.find
+    let .Some(show) = f.show else { return }
+    let n = f.chosen()
+    if f.busy || f.managing || n == 0 || n > 500 { return }
+    let episodes: Vec<Pick> = []
+    for i in 0..show.episodes.len() { if !f.skipped[i] { episodes.push(Pick { url: show.episodes[i].url.clone(), number: show.episodes[i].number }) } }
+    // Episodes need a real folder, even for a new show.
+    let body = std.json.encode<Queue>(Queue { id: f.source.clone(), show_folder: if f.folder.is_empty() { show.name.trim().clone() } else { f.folder.clone() }, episodes })
+    s.admin.find.busy = true
+    s.admin.find.said = ""
+    s.quest("POST", "/api/sources/download", .Some(body), .Queued)
+}
+
+fn App.open_settings(mut s: App, id: str, name: str) {
+    s.admin.find.settings = .Some(SourceSettings { id: id.clone(), name: name.clone() })
+    s.quest("GET", "/api/sources/settings?id=${escaped(id)}", .None, .Settings)
+}
+fn App.close_settings(mut s: App) { if s.admin.find.settings is .Some(own) && !own.busy { s.admin.find.settings = .None } }
+
+fn read_setting(c: std.json.Cursor) -> Setting fails { std.json.Bad } {
+    let kind = c.field("kind")?.as_str()?
+    let out = Setting { key: c.field("key")?.as_str()?, title: c.field("title")?.as_str()?, summary: c.field("summary")?.as_str()?, kind: kind.clone(), options: c.field("options")?.decode<Vec<Offered>>()? }
+    let value = c.field("value")?
+    match kind {
+        "toggle" => out.on = value.decode<Option<bool>>()? ?? false
+        "multi" => out.many = value.decode<Option<Vec<str>>>()? ?? []
+        _ => { out.text = value.decode<Option<str>>()? ?? ""; out.edit.set(out.text) }
+    }
+    out
+}
+
+fn read_settings(body: [u8]) -> Vec<Setting> fails { std.json.Bad } {
+    let c = std.json.Cursor.new(body)
+    let out: Vec<Setting> = []
+    while c.next_elem()? is .Some(one) { out.push(read_setting(one)?) }
+    out
+}
+
+fn App.keep_setting(mut s: App, i: u64, value: Chosen) {
+    let .Some(own) = s.admin.find.settings.clone() else { return }
+    if own.busy || i >= own.fields.len() { return }
+    let key = own.fields[i].key.clone()
+    let body = match value {
+        .Text(v) => std.json.encode<KeepSetting<str>>(KeepSetting { id: own.id.clone(), key, value: v.clone() })
+        .On(v) => std.json.encode<KeepSetting<bool>>(KeepSetting { id: own.id.clone(), key, value: v })
+        .Many(v) => std.json.encode<KeepSetting<Vec<str>>>(KeepSetting { id: own.id.clone(), key, value: v.clone() })
+    }
+    own.busy = true
+    own.said = ""
+    s.admin.find.settings = .Some(move own)
+    s.quest("POST", "/api/sources/settings", .Some(body), .Kept { index: i, value: value.clone() })
+}
+
+fn App.toggle_choice(mut s: App, i: u64, choice: str) {
+    let .Some(own) = s.admin.find.settings.clone() else { return }
+    let next = [one.clone() for one in own.fields[i].many if one != choice]
+    if next.len() == own.fields[i].many.len() { next.push(choice.clone()) }
+    s.keep_setting(i, .Many(next))
+}
+
+fn App.find_in(mut s: App, visit: u32, what: Quest, status: u32, body: [u8]) {
+    if !s.is_admin() || s.admin.visit != visit { return }
+    let ok = status >= 200 && status < 300
+    let why = if ok { "Unexpected server response." } else { refusal(status, body) }
+    match what {
+        .Overview => {
+            s.admin.find.managing = false
+            let got: Option<Overview> = if ok { try std.json.decode_bytes<Overview>(body) } else { .None }
+            let .Some(all) = got else { s.admin.find.error = why; return }
+            let here = false
+            for one in all.sources { if one.id == s.admin.find.source { here = true } }
+            if !here { s.admin.find.forget(); s.admin.find.source = if all.sources.len() > 0 { all.sources[0].id.clone() } else { "" } }
+            s.admin.find.all = all.clone()
+        }
+        .Changed { repo } => {
+            s.admin.find.managing = false
+            if !ok { s.admin.find.error = why; return }
+            if !repo.is_empty() && s.admin.find.repo.value.trim() == repo { s.admin.find.repo = ui.TextField {} }
+            s.load_sources(false)
+        }
+        .Search { page } => {
+            s.admin.find.busy = false
+            let got: Option<Hits> = if ok { try std.json.decode_bytes<Hits>(body) } else { .None }
+            let .Some(all) = got else { s.admin.find.trouble = why; return }
+            s.admin.find.page = page
+            s.admin.find.more = all.has_next_page && page < 1000
+            for one in all.results { s.admin.find.hits.push(one.clone()) }
+        }
+        .Detail { index } => {
+            s.admin.find.busy = false
+            let got: Option<Offer> = if ok { try std.json.decode_bytes<Offer>(body) } else { .None }
+            let .Some(own) = got else { s.admin.find.trouble = why; return }
+            if index >= s.admin.find.hits.len() { return }
+            let show = own.clone()
+            let hit = s.admin.find.hits[index].clone()
+            if show.name.trim().is_empty() { show.name = hit.name.clone() }
+            if show.image_url is .None { show.image_url = hit.image_url.clone() }
+            s.admin.find.folder = ""
+            let title = std.text.lower(show.name.trim())
+            for name in s.top_folders() { if std.text.lower(name) == title { s.admin.find.folder = name.clone() } }
+            s.admin.find.said = ""
+            s.admin.find.skipped = [false for _ in show.episodes]
+            s.admin.find.show = .Some(move show)
+        }
+        .Queued => {
+            s.admin.find.busy = false
+            let got: Option<Queued> = if ok { try std.json.decode_bytes<Queued>(body) } else { .None }
+            s.admin.find.failed = got is .None
+            s.admin.find.said = if got is .Some(q) { "Queued ${q.added} episode${if q.added == 1 { "" } else { "s" }}." } else { why }
+            if got is .Some(_) { s.admin.find.skipped = [true for _ in s.admin.find.skipped] }
+            s.read_downloads()
+        }
+        .Settings => {
+            let .Some(own) = s.admin.find.settings.clone() else { return }
+            own.busy = false
+            let got: Option<Vec<Setting>> = if ok { try read_settings(body) } else { .None }
+            if got is .Some(all) { own.fields = all.clone() } else { own.failed = true; own.said = why }
+            s.admin.find.settings = .Some(move own)
+        }
+        .Kept { index, value } => {
+            let .Some(own) = s.admin.find.settings.clone() else { return }
+            own.busy = false
+            own.failed = !ok
+            own.said = if ok { "Saved." } else { why }
+            if ok { match value { .Text(v) => own.fields[index].text = v.clone(), .On(v) => own.fields[index].on = v, .Many(v) => own.fields[index].many = v.clone() } }
+            s.admin.find.settings = .Some(move own)
+        }
+    }
+}
+
+fn hit_art(one: Hit) -> Wanted { wanted(one.image_url, 160, one.link, 44.0, 66.0) }
+fn offer_art(one: Offer) -> Wanted { wanted(one.image_url, 160, one.name, 76.0, 114.0) }
+
+/// Sources may give pictures the page can show. Rows without one just leave the room to the words.
+fn App.find_wants(s: App) -> Vec<Wanted> {
+    let out: Vec<Wanted> = []
+    if !(s.admin.tab is .Find) { return out }
+    if s.admin.find.show is .Some(show) { if show.image_url is .Some(_) { out.push(offer_art(show)) }; return out }
+    for one in s.admin.find.hits { if one.image_url is .Some(_) { out.push(hit_art(one)) } }
+    out.truncate(MOST_ART)
+    out
+}
+
+fn solid() -> Option<ui.Color> { .Some(white(1.0)) }
+
+fn App.find_bar(s: App, mut v: ui.View<Msg>, b: Bench) {
+    let f = s.admin.find
+    let busy = f.busy || f.managing
+    let name = ""
+    for one in f.all.sources { if one.id == f.source { name = one.name.clone() } }
+    let short = lines(mut v, name, sized_font(13.0, 0), 200.0, 1)
+    let pick = v.measure_text(if short.len() > 0 { short[0].clone() } else { "" }, sized_font(13.0, 0)) + 48.0
+    let go = tool_width(mut v, "Search", false)
+    let room = b.w - go - 8.0 - (if b.narrow { 0.0 } else { pick + 10.0 })
+    v.col("bar", ui.Box { w: .Fixed(b.w), gap: 10.0 }) { mut v =>
+        if b.narrow { s.picker_button(mut v, "source", "Source", .Source, busy) }
+        v.row("line", ui.Box { w: .Fixed(b.w), align: .Center, gap: 8.0 }) { mut v =>
+            if !b.narrow { s.picker_button(mut v, "source", "Source", .Source, busy) }
+            looking(mut v, "title", "Show title", "Search for a show", f.query, room, .FindGo) { move change => Msg.FindTyped(change) }
+            tool(mut v, "go", "Search", "", solid(), black(1.0), busy || f.query.value.trim().is_empty(), .FindGo)
+        }
+    }
+}
+
+fn App.find_results(s: App, mut v: ui.View<Msg>, b: Bench) {
+    let f = s.admin.find
+    v.col("results", ui.Box { w: .Fixed(b.w) }) { mut v =>
+        if f.busy { note(mut v, "busy", "Loading…", b.w, MUTED_INK) }
+        if !f.trouble.is_empty() { note(mut v, "trouble", f.trouble, b.w, AMBER) } else if f.page > 0 && f.hits.len() == 0 { note(mut v, "none", "No matches.", b.w, MUTED_INK) }
+        for i in 0..f.hits.len() {
+            let one = f.hits[i]
+            let room = b.w - 36.0 - (if one.image_url is .Some(_) { 58.0 } else { 0.0 })
+            area(mut v, "hit$i", one.name, ui.Box { w: .Fixed(b.w), align: .Center, gap: 14.0, pad: pads(0.0, 12.0, 6.0, 12.0) }, 8.0, .None, .FindOpen(i)) { mut v =>
+                if one.image_url is .Some(_) { s.picture(mut v, hit_art(one), 44.0, 66.0, 6.0) }
+                v.col("words", ui.Box { w: .Fixed(room), gap: 4.0 }) { mut v => label(mut v, "name", one.name, room); if one.description is .Some(about) { note(mut v, "about", about, room, MUTED_INK) } }
+                glyph(mut v, RIGHT, 16.0, rgb(MUTED_INK))
+            }
+            rule(mut v, "rule$i", b.w)
+        }
+        if f.more { tool(mut v, "more", "Load more", "", .None, quiet(), f.busy, .FindMore) }
+    }
+}
+
+fn episode_number(n: f64) -> str { nako.ui.digits(n, if n == n.to_i64().to_f64() { 0 } else { 1 }, false) }
+
+fn App.offer_panel(s: App, mut v: ui.View<Msg>, b: Bench, show: Offer) {
+    let f = s.admin.find
+    let n = f.chosen()
+    let all = n == show.episodes.len()
+    let room = b.w - (if show.image_url is .Some(_) { 92.0 } else { 0.0 })
+    v.col("offer", ui.Box { w: .Fixed(b.w), gap: 14.0 }) { mut v =>
+        tool(mut v, "back", "Back to results", LEFT, .None, quiet(), f.busy, .FindBack)
+        v.row("head", ui.Box { w: .Fixed(b.w), align: .Center, gap: 16.0 }) { mut v =>
+            if show.image_url is .Some(_) { s.picture(mut v, offer_art(show), 76.0, 114.0, 6.0) }
+            v.col("words", ui.Box { w: .Fixed(room), gap: 6.0 }) { mut v =>
+                heading_text(mut v, "name", show.name, 24.0, room, 0)
+                if show.genres.len() > 0 { note(mut v, "genres", std.text.join(show.genres, " · "), room, MUTED_INK) }
+                if show.description is .Some(about) { note(mut v, "about", about, room, MUTED_INK) }
+            }
+        }
+        if show.episodes.len() == 0 { note(mut v, "none", "This source lists no episodes for the show.", b.w, MUTED_INK); return }
+        let go = if f.busy { "Queueing…" } else { "Queue selected ($n)" }
+        let off = f.busy || f.managing || n == 0 || n > 500
+        if b.narrow {
+            v.col("queue", ui.Box { gap: 10.0 }) { mut v => s.picker_button(mut v, "folder", "Destination", .FindFolder, false); tool(mut v, "go", go, "M12 17V3M6 11l6 6 6-6M19 21H5", pink(), black(1.0), off, .FindQueue) }
+        } else {
+            v.row("queue", ui.Box { align: .Center, gap: 10.0 }) { mut v => s.picker_button(mut v, "folder", "Destination", .FindFolder, false); tool(mut v, "go", go, "M12 17V3M6 11l6 6 6-6M19 21H5", pink(), black(1.0), off, .FindQueue) }
+        }
+        if n > 500 { note(mut v, "many", "Choose up to 500 episodes at a time.", b.w, AMBER) }
+        if !f.said.is_empty() { note(mut v, "said", f.said, b.w, if f.failed { AMBER } else { MUTED_INK }) }
+        v.col("list", ui.Box { w: .Fixed(b.w) }) { mut v =>
+            v.row("title", ui.Box { w: .Fixed(b.w), align: .Center, justify: .SpaceBetween }) { mut v => words(mut v, "name", "Episodes", 20.0, HEADING, white(1.0)); tool(mut v, "all", if all { "Unselect all" } else { "Select all" }, "", .None, quiet(), f.busy, .FindAll) }
+            rule(mut v, "first", b.w)
+            for i in 0..show.episodes.len() {
+                let e = show.episodes[i]
+                let on = !f.skipped[i]
+                let code = "E${episode_number(e.number)}"
+                v.stack("episode$i", ui.Box { w: .Fixed(b.w) }) { mut v =>
+                    v.row("face", ui.Box { w: .Fixed(b.w), align: .Center, gap: 12.0, pad: ui.Insets.xy(0.0, 12.0) }) { mut v => tick_mark(mut v, on, false); v.text_box("code", code, .Fixed(45.0), .Fixed(19.0), v.style(ui.Style { font: sized_font(14.0, 0), color: .Some(rgb(MUTED_INK)) })); label(mut v, "name", e.name, b.w - 87.0) }
+                    if !f.busy { hit(mut v, "$code ${e.name}", 8.0, white(0.1), white(0.16), .FindTick(i)); v.describe(ui.SELECTABLE | (if on { ui.SELECTED } else { 0 }), "") }
+                }
+                rule(mut v, "rule$i", b.w)
+            }
+        }
+    }
+}
+
+fn App.source_row(s: App, mut v: ui.View<Msg>, b: Bench, key: str, one: Origin, installed: Option<str>, busy: bool) {
+    let has = installed is .Some(_)
+    let now = installed ?? one.version
+    let about = "${one.lang} · $now"
+    if now != one.version { about.push(" → ${one.version}") }
+    if one.nsfw { about.push(" · 18+") }
+    let fresh = has && now == one.version
+    let go = if has { "Update" } else { "Install" }
+    let side: f32 = (if fresh { 0.0 } else { tool_width(mut v, go, false) + 4.0 }) + (if has { tool_width(mut v, "Settings", false) + tool_width(mut v, "Uninstall", false) + 8.0 } else { 0.0 })
+    let stacked = b.narrow && has
+    let room = if stacked { b.w } else { b.w - side - 12.0 }
+    let look = ui.Box { w: .Fixed(b.w), gap: 10.0, align: if stacked { .Start } else { .Center }, pad: ui.Insets.xy(0.0, 12.0) }
+    if stacked { v.col(key, look) { mut v => source_words(mut v, one, about, room); source_actions(mut v, one, go, fresh, has, busy) } }
+    else { v.row(key, look) { mut v => source_words(mut v, one, about, room); source_actions(mut v, one, go, fresh, has, busy) } }
+}
+
+fn source_words(mut v: ui.View<Msg>, one: Origin, about: str, room: f32) {
+    v.col("words", ui.Box { w: .Fixed(room), gap: 3.0 }) { mut v => label(mut v, "name", one.name, room); small(mut v, "about", about, room) }
+}
+
+fn source_actions(mut v: ui.View<Msg>, one: Origin, go: str, fresh: bool, has: bool, busy: bool) {
+    v.row("actions", ui.Box { w: .Hug, align: .Center, gap: 2.0 }) { mut v =>
+        if !fresh { tool(mut v, "go", go, "", solid(), black(1.0), busy, .InstallSource(one.id.clone())) }
+        if has {
+            tool(mut v, "settings", "Settings", "", .None, quiet(), busy, .SourceSettings { id: one.id.clone(), name: one.name.clone() })
+            tool(mut v, "remove", "Uninstall", "", .None, quiet(), busy, .UninstallSource(one.id.clone()))
+        }
+    }
+}
+
+fn App.source_manager(s: App, mut v: ui.View<Msg>, b: Bench) {
+    let f = s.admin.find
+    let busy = f.managing || f.busy
+    v.col("sources", ui.Box { w: .Fixed(b.w), gap: 12.0, pad: pads(0.0, 20.0, 0.0, 0.0) }) { mut v =>
+        v.row("title", ui.Box { w: .Fixed(b.w), align: .Center, justify: .SpaceBetween }) { mut v => words(mut v, "name", "Sources", 24.0, HEADING, white(1.0)); tool(mut v, "refresh", if f.managing { "Loading…" } else { "Refresh" }, REFRESH, .None, quiet(), busy, .RefreshSources) }
+        let add = tool_width(mut v, "Add", false)
+        v.row("add", ui.Box { w: .Fixed(b.w), align: .Center, gap: 8.0 }) { mut v =>
+            typing(mut v, "url", "Repository URL", "Repository index URL", f.repo, b.w - add - 8.0, false, false, .AddRepo) { move change => Msg.RepoTyped(change) }
+            tool(mut v, "go", "Add", "", solid(), black(1.0), busy || f.repo.value.trim().is_empty(), .AddRepo)
+        }
+        if !f.error.is_empty() { note(mut v, "error", f.error, b.w, AMBER) }
+        let listed = Map.new<str, bool>()
+        for r in 0..f.all.repos.len() {
+            let repo = f.all.repos[r]
+            let side = tool_width(mut v, "Remove repo", false)
+            v.col("repo$r", ui.Box { w: .Fixed(b.w) }) { mut v =>
+                v.row("head", ui.Box { w: .Fixed(b.w), align: .Center, gap: 8.0 }) { mut v => small(mut v, "url", repo.url, b.w - side - 8.0); tool(mut v, "remove", "Remove repo", "", .None, quiet(), busy, .RemoveRepo(repo.url.clone())) }
+                rule(mut v, "first", b.w)
+                if repo.error is .Some(why) { note(mut v, "error", why, b.w, AMBER) } else if repo.sources.len() == 0 { note(mut v, "none", "No supported sources.", b.w, MUTED_INK) }
+                for i in 0..repo.sources.len() { s.source_row(mut v, b, "source$i", repo.sources[i], repo.sources[i].installed_version, busy); rule(mut v, "rule$i", b.w) }
+            }
+            for one in repo.sources { listed.insert(one.id.clone(), true) }
+        }
+        // A source stays manageable when its repository is gone or offline.
+        for i in 0..f.all.sources.len() {
+            let one = f.all.sources[i]
+            if listed.contains(one.id) { continue }
+            v.col("own$i", ui.Box { w: .Fixed(b.w) }) { mut v => s.source_row(mut v, b, "source", one, .Some(one.version.clone()), busy); rule(mut v, "rule", b.w) }
+        }
+    }
+}
+
+fn App.find_tab(s: App, mut v: ui.View<Msg>, b: Bench) {
+    let f = s.admin.find
+    if f.show is .Some(show) { s.offer_panel(mut v, b, show) }
+    else if f.all.sources.len() > 0 { v.col("search", ui.Box { w: .Fixed(b.w), gap: 20.0 }) { mut v => s.find_bar(mut v, b); s.find_results(mut v, b) } }
+    else if !f.managing { note(mut v, "empty", "Add a repository and install a source to search for shows.", b.w, MUTED_INK) }
+    s.source_manager(mut v, b)
+}
+
+fn App.settings_dialog(s: App, mut v: ui.View<Msg>, own: SourceSettings) {
+    let w = s.inside(480.0)
+    s.dialog(mut v, "settings", "Source settings", own.name, 480.0, .CloseSettings, { mut v =>
+        for i in 0..own.fields.len() {
+            let one = own.fields[i]
+            if i > 0 { rule(mut v, "rule$i", w) }
+            v.col("setting$i", ui.Box { w: .Fixed(w), gap: 6.0 }) { mut v =>
+                if one.kind != "toggle" { label(mut v, "title", one.title, w) }
+                match one.kind {
+                    "toggle" => tick_box(mut v, "tick", one.title, one.on, false, own.busy, w, .SettingOn(i))
+                    "multi" => for j in 0..one.options.len() { tick_box(mut v, "tick$j", one.options[j].label, one.many.contains(one.options[j].value), false, own.busy, w, .SettingMany { at: i, choice: one.options[j].value.clone() }) }
+                    "list" => s.picker_button(mut v, "list", one.title, .Setting(i), own.busy)
+                    _ => {
+                        let save = tool_width(mut v, "Save", false)
+                        v.row("line", ui.Box { w: .Fixed(w), align: .Center, gap: 8.0 }) { mut v =>
+                            typing(mut v, "text", one.title, "", one.edit, w - save - 8.0, false, own.busy, .SettingSave(i)) { move change => Msg.SettingTyped { at: i, change } }
+                            tool(mut v, "save", "Save", "", solid(), black(1.0), own.busy || one.edit.value == one.text, .SettingSave(i))
+                        }
+                    }
+                }
+                if !one.summary.is_empty() { small(mut v, "summary", one.summary, w) }
+            }
+        }
+        if !own.said.is_empty() { note(mut v, "said", own.said, w, if own.failed { AMBER } else { MUTED_INK }) }
+        else if own.busy { note(mut v, "busy", if own.fields.len() == 0 { "Loading…" } else { "Saving…" }, w, MUTED_INK) }
+        else if own.fields.len() == 0 { note(mut v, "none", "This source has no settings.", w, MUTED_INK) }
+    }, { mut v => })
+}

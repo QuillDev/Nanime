@@ -1,0 +1,292 @@
+/// A season's place on the reader's AniList, and asking for a score when a series is finished.
+namespace nanime
+
+const STATES: [(str, str); 7] = [("NONE", "None"), ("CURRENT", "Watching"), ("PLANNING", "Planning"), ("COMPLETED", "Completed"), ("PAUSED", "Paused"), ("DROPPED", "Dropped"), ("REPEATING", "Rewatching")]
+
+@derive(std.Json)
+struct ListEntry { status: str, progress: i64, score: Option<f64> = .None }
+@derive(std.Json)
+struct ListSave { status: str, progress: i64, score: f64 }
+
+/// A finished series waiting for a score.
+struct Finished { id: i64, total: i64, title: str, score: Option<u64> = .None, saving: bool = false, failed: bool = false }
+
+pub struct Tracker {
+    connected: Option<bool> = .None
+    checking: bool = false
+    account_failed: bool = false
+    /// The season on show, by its AniList id.
+    selected: Option<i64> = .None
+    /// Goes up with every read or save, so an older answer is ignored.
+    revision: u64 = 0
+    loaded: bool = false
+    status: str = "NONE"
+    progress: ui.TextField = ui.TextField {}
+    score: ui.TextField = ui.TextField {}
+    saving: bool = false
+    saved: bool = false
+    error: str = ""
+    /// Finished before anyone knew whether the account is linked.
+    waiting: Option<Finished> = .None
+    prompt: Option<Finished> = .None
+}
+
+fn Tracker.blank(mut t: Tracker) {
+    t.loaded = false
+    t.status = "NONE"
+    t.progress = ui.TextField {}
+    t.score = ui.TextField {}
+    t.saving = false
+    t.saved = false
+    t.error = ""
+}
+
+fn Tracker.fill(mut t: Tracker, entry: Option<ListEntry>) {
+    t.blank()
+    t.loaded = true
+    let e = if entry is .Some(own) { own.clone() } else { ListEntry { status: "NONE", progress: 0 } }
+    let score = e.score ?? 0.0
+    t.status = e.status.clone()
+    t.progress.set("${e.progress}")
+    t.score.set(nako.ui.digits(score, if score == score.to_i64().to_f64() { 0 } else { 1 }, false))
+}
+
+fn Tracker.edited(mut t: Tracker) { t.saved = false; t.error = "" }
+
+fn App.check_tracker(mut s: App) {
+    if s.tracker.checking || s.user is .None { return }
+    s.tracker.checking = true
+    s.tracker.account_failed = false
+    s.ask("GET", "/api/anilist/account", .None, .Tracked)
+}
+
+/// The season whose controls are on show, if it is on AniList.
+fn App.tracked_season(s: App) -> Option<i64> {
+    if s.player is .Some(_) || s.profile || s.admin.open || s.linking is .Some(_) { return .None }
+    let .Some(i) = s.lib.selected else { return .None }
+    let show = s.lib.shows[i]
+    show.seasons[s.lib.current(show)].anilist_id
+}
+
+/// Reads the list again whenever another season comes on show.
+fn App.follow_season(mut s: App) {
+    let now = s.tracked_season()
+    if now == s.tracker.selected { return }
+    s.tracker.selected = now
+    if now is .Some(_) { s.reload_list() }
+}
+
+fn App.reload_list(mut s: App) {
+    s.tracker.blank()
+    if s.tracker.connected is .None { s.check_tracker() } else { s.refresh_list() }
+}
+
+fn App.refresh_list(mut s: App) { if s.tracker.selected is .Some(id) && !s.tracker.saving { s.read_list(id, .None) } }
+
+fn App.read_list(mut s: App, id: i64, done: Option<Finished>) {
+    if s.tracker.connected != .Some(true) { return }
+    if s.tracker.selected == .Some(id) && !s.tracker.saving { s.tracker.revision += 1 }
+    s.ask("GET", "/api/anilist/list/$id", .None, .Listed { id, revision: s.tracker.revision, done: done.clone() })
+}
+
+/// Offers a score when that was the last episode. True when it was.
+fn App.finished(mut s: App, media: Option<i64>, episode: Option<i64>, total: Option<i64>, title: str) -> bool {
+    let .Some(id) = media else { return false }
+    let .Some(n) = episode else { return false }
+    let .Some(all) = total else { return false }
+    if n < all || all < 1 { return false }
+    let done = Finished { id, total: all, title: title.clone() }
+    if s.tracker.connected == .Some(true) { s.read_list(id, .Some(done)) }
+    else if s.tracker.connected is .None { s.tracker.waiting = .Some(done); s.check_tracker() }
+    true
+}
+
+fn App.save_list(mut s: App) {
+    let .Some(id) = s.tracker.selected else { return }
+    if s.tracker.saving || !s.tracker.loaded { return }
+    let total: Option<i64> = .None
+    if s.lib.selected is .Some(i) { let show = s.lib.shows[i]; total = show.seasons[s.lib.current(show)].total }
+    let episode = whole(s.tracker.progress.value.trim()) ?? -1
+    if episode < 0 || episode > (total ?? std.i64.MAX) { s.tracker.error = "Enter a whole episode number within the series."; return }
+    let typed: Option<f64> = try std.num.parse_f64(s.tracker.score.value.trim().replace(",", "."))
+    let score = typed ?? -1.0
+    if !(score >= 0.0 && score <= 10.0) || score * 2.0 != (score * 2.0).to_i64().to_f64() { s.tracker.error = "Enter a score from 0 to 10 in steps of 0.5."; return }
+    s.tracker.edited()
+    s.tracker.saving = true
+    s.tracker.revision += 1
+    s.ask("PUT", "/api/anilist/list/$id", .Some(std.json.encode<ListSave>(ListSave { status: s.tracker.status.clone(), progress: episode, score })), .ListKept { id, revision: s.tracker.revision })
+}
+
+fn App.save_score(mut s: App) {
+    let .Some(p) = s.tracker.prompt.clone() else { return }
+    let .Some(score) = p.score else { return }
+    if p.saving { return }
+    p.saving = true
+    p.failed = false
+    s.ask("PUT", "/api/anilist/list/${p.id}", .Some(std.json.encode<ListSave>(ListSave { status: "COMPLETED", progress: p.total, score: score.to_f64() })), .Scored { id: p.id })
+    s.tracker.prompt = .Some(move p)
+}
+
+fn App.close_score(mut s: App) { if s.tracker.prompt is .Some(p) && !p.saving { s.tracker.prompt = .None } }
+
+fn App.tracker_in(mut s: App, want: Want, status: u32, body: [u8]) {
+    let ok = status == 200
+    match want {
+        .Tracked => {
+            s.tracker.checking = false
+            let got: Option<LinkState> = if ok { try std.json.decode_bytes<LinkState>(body) } else { .None }
+            let .Some(link) = got else { s.tracker.connected = .None; s.tracker.account_failed = true; return }
+            s.tracker.connected = .Some(link.connected)
+            let done = std.mem.replace(mut s.tracker.waiting, .None)
+            if !link.connected { return }
+            if done is .Some(one) {
+                s.read_list(one.id, done)
+                if s.tracker.selected == .Some(one.id) { return }
+            }
+            s.refresh_list()
+        }
+        .Listed { id, revision, done } => {
+            if s.tracker.connected != .Some(true) { return }
+            let current = s.tracker.selected == .Some(id) && !s.tracker.saving && s.tracker.revision == revision
+            let bad = !ok
+            let entry: Option<ListEntry> = .None
+            if ok { entry = std.json.decode_bytes<Option<ListEntry>>(body) catch { std.json.Bad { .. } => { bad = true; .None } } }
+            if bad { if current { s.tracker.error = "Could not load your AniList status." }; return }
+            let score: f64 = if entry is .Some(e) { e.score ?? 0.0 } else { 0.0 }
+            if done is .Some(_) && score == 0.0 { s.tracker.prompt = done.clone() }
+            if current { s.tracker.fill(entry) }
+        }
+        .ListKept { id, revision } => {
+            if s.tracker.revision != revision || s.tracker.selected != .Some(id) { return }
+            s.tracker.saving = false
+            let bad = !ok
+            let entry: Option<ListEntry> = .None
+            if ok { entry = std.json.decode_bytes<Option<ListEntry>>(body) catch { std.json.Bad { .. } => { bad = true; .None } } }
+            if bad { s.tracker.error = "Could not save to AniList. Try again."; return }
+            s.tracker.fill(entry)
+            s.tracker.saved = true
+        }
+        .Scored { id } => {
+            let .Some(p) = s.tracker.prompt.clone() else { return }
+            if p.id != id { return }
+            if !ok { p.saving = false; p.failed = true; s.tracker.prompt = .Some(move p); return }
+            s.tracker.prompt = .None
+            let entry: Option<ListEntry> = try std.json.decode_bytes<ListEntry>(body)
+            if s.tracker.selected == .Some(id) && entry is .Some(_) { s.tracker.revision += 1; s.tracker.fill(entry) }
+        }
+        _ => {}
+    }
+}
+
+fn App.number_box(s: App, mut v: ui.View<Msg>, key: str, label: str, f: ui.TextField, w: f32, score: bool) {
+    let own = f.clone()
+    own.read_only = s.tracker.saving
+    let look = v.style(ui.Style { font: sized_font(13.0, 0), radius: 17.0, bg: .Some(rgb(0x09090b)), border_w: 0.5, border: .Some(white(0.08)), pad: ui.Insets.xy(14.0, 8.0), color: .Some(if f.value.is_empty() { ui.Color.clear() } else { rgb(0xfafafa) }), caret_ink: .Some(rgb(0xfafafa)) })
+    words(mut v, "$key label", label, 13.0, 1, rgb(MUTED_INK))
+    v.text_field(key, label, own, .{ w: .Fixed(w), h: .Fixed(34.0), style: look }) { move change => Msg.ListTyped { score, change } }
+    v.on_key(.Enter, ui.Mods {}, .SaveList)
+}
+
+fn App.status_box(s: App, mut v: ui.View<Msg>) {
+    let name = s.tracker.status.clone()
+    for (code, title) in STATES { if code == s.tracker.status { name = title.clone() } }
+    let button = v.scope_id().child("status").child("hit")
+    v.stack("status", ui.Box { w: .Hug, h: .Fixed(30.0) }) { mut v =>
+        v.row("face", ui.Box { w: .Hug, h: .Fixed(30.0), align: .Center, gap: 6.0, style: v.style(ui.Style { bg: .Some(rgb(0x111114)), radius: 15.0, border_w: 1.0, border: .Some(rgb(0x27272a)), pad: ui.Insets.xy(12.0, 0.0) }) }) { mut v =>
+            words(mut v, "name", name, 13.0, 0, white(1.0))
+            glyph(mut v, "m6 9 6 6 6-6", 14.0, quiet())
+        }
+        hit(mut v, "AniList status: $name", 15.0, white(0.06), white(0.1), .StatusMenu { button })
+    }
+}
+
+fn App.list_first(s: App, mut v: ui.View<Msg>) {
+    v.row("first", ui.Box { w: .Hug, align: .Center, gap: 10.0 }) { mut v =>
+        words(mut v, "site", "AniList", 13.0, 1, white(1.0))
+        words(mut v, "label", "Status", 13.0, 1, rgb(MUTED_INK))
+        s.status_box(mut v)
+    }
+}
+
+fn App.list_second(s: App, mut v: ui.View<Msg>) {
+    let t = s.tracker
+    v.row("second", ui.Box { w: .Hug, align: .Center, gap: 8.0 }) { mut v =>
+        s.number_box(mut v, "episode", "Episode", t.progress, 66.0, false)
+        s.number_box(mut v, "score", "Score", t.score, 58.0, true)
+        v.spacer("space", .Fixed(0.0), .Fixed(1.0))
+        press(mut v, "save", if t.saving { "Saving…" } else if t.saved { "Saved" } else { "Save" }, .Hug, 28.0, 14.0, .Some(rgb(0xdb2777)), .SaveList) { mut v => words(mut v, "label", if t.saving { "Saving…" } else if t.saved { "Saved" } else { "Save" }, 13.0, 1, white(1.0)) }
+    }
+}
+
+fn App.list_controls(s: App, mut v: ui.View<Msg>, season: Season, w: f32) {
+    let t = s.tracker
+    if season.anilist_id is .None || t.connected == .Some(false) { return }
+    if t.account_failed || (!t.loaded && !t.error.is_empty()) {
+        v.row("list", ui.Box { align: .Center, gap: 10.0 }) { mut v =>
+            words(mut v, "why", "Could not load AniList.", 13.0, 1, rgb(MUTED_INK))
+            press(mut v, "retry", "Retry AniList", .Hug, 28.0, 14.0, plain(), .RetryList) { mut v => words(mut v, "label", "Retry", 13.0, 1, white(1.0)) }
+        }
+        return
+    }
+    if !t.loaded || t.selected != season.anilist_id { words(mut v, "list", "Loading your AniList status…", 13.0, 1, rgb(MUTED_INK)); return }
+    v.col("list", ui.Box { w: .Fixed(w), gap: 8.0 }) { mut v =>
+        if w >= 560.0 { v.row("line", ui.Box { align: .Center, gap: 14.0 }) { mut v => s.list_first(mut v); s.list_second(mut v) } }
+        else { v.col("line", ui.Box { gap: 14.0 }) { mut v => s.list_first(mut v); s.list_second(mut v) } }
+        if !t.error.is_empty() { paragraph(mut v, "error", t.error, 13.0, 1, rgb(AMBER), w, 17.0, 0) }
+    }
+}
+
+fn App.status_menu(s: App, mut v: ui.View<Msg>, at: ui.Rect) {
+    let h: f32 = 264.0
+    let below = at.y + at.h + 4.0
+    let y = if below + h > s.h - 8.0 - s.safe.bottom { std.num.max(at.y - h - 4.0, 8.0) } else { below }
+    let look = ui.Style { bg: .Some(rgb(0x18181b)), radius: 14.0, border_w: 1.0, border: .Some(white(0.1)), pad: ui.Insets.all(6.0), shadow_blur: 18.0, shadow_dy: 6.0, shadow_alpha: 0.5 }
+    nako.ui.popup(mut v, "menu", at.x, y, 210.0, true, .None, look, Msg.CloseMenu) { mut v => for i in 0..STATES.len() { menu_row(mut v, STATES[i].0, STATES[i].1, false, .PickStatus(i)) } }
+}
+
+fn App.score_prompt(s: App, mut v: ui.View<Msg>) {
+    let .Some(p) = s.tracker.prompt else { return }
+    let wide = std.num.min(s.w - 32.0, 440.0)
+    let w = wide - 42.0
+    let one = (w - 32.0) / 5.0
+    v.stack("complete", ui.Box { w: .Fill, h: .Fill, style: v.style(ui.Style { overlay: true, blocks_input: true, bg: .Some(black(0.3)) }) }) { mut v =>
+        v.key(.Escape, ui.Mods {}, .CloseScore)
+        v.rect("behind", ui.Box { w: .Fill, h: .Fill, style: v.style(ui.Style { bg: .Some(ui.Color.clear()), tab_stop: .Skip }) })
+        v.on_click(.CloseScore)
+        v.decorative()
+        v.col("place", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center, pad: pads(0.0, s.safe.top, 0.0, s.safe.bottom) }) { mut v =>
+            let look = v.style(ui.Style { overlay: true, blocks_input: true, bg: .Some(rgb(0x111114)), radius: 20.0, border_w: 1.0, border: .Some(white(0.08)), pad: ui.Insets.all(20.0) })
+            v.col("card", ui.Box { w: .Fixed(wide), gap: 8.0, style: look }) { mut v =>
+                v.key(.Escape, ui.Mods {}, .CloseScore)
+                v.row("head", ui.Box { align: .Center }) { mut v =>
+                    words(mut v, "title", "Series complete", 15.0, 1, white(1.0))
+                    v.spacer("gap", .Fill, .Fixed(1.0))
+                    press(mut v, "close", "Close", .Fixed(28.0), 28.0, 0.0, .None, .CloseScore) { mut v => glyph(mut v, CROSS, 16.0, white(1.0)) }
+                }
+                paragraph(mut v, "ask", "You finished ${p.title}. What score would you give it?", 14.0, 0, quiet(), w, 18.0, 0)
+                v.spacer("space", .Fixed(1.0), .Fixed(4.0))
+                for r in 0..2u64 {
+                    v.row_at("scores", r, ui.Box { gap: 8.0 }) { mut v =>
+                        for i in 0..5u64 {
+                            let n = r * 5 + i + 1
+                            let on = p.score == .Some(n)
+                            v.stack("n$n", ui.Box.fixed(one, 48.0)) { mut v =>
+                                v.row("face", ui.Box { w: .Fixed(one), h: .Fixed(48.0), align: .Center, justify: .Center, style: v.style(ui.Style { bg: .Some(if on { rgb(PINK) } else { black(1.0) }), radius: 10.0, border_w: 1.0, border: .Some(rgb(if on { PINK } else { LINE })) }) }) { mut v => words(mut v, "one", "$n", 16.0, 2, if on { black(1.0) } else { white(1.0) }) }
+                                hit(mut v, "$n out of 10", 10.0, white(0.12), white(0.2), .PickScore(n))
+                                v.describe(ui.SELECTABLE | (if on { ui.SELECTED } else { 0 }), "")
+                            }
+                        }
+                    }
+                }
+                if p.failed { words(mut v, "failed", "Could not save that score. Try again.", 13.0, 1, rgb(AMBER)) }
+                v.row("foot", ui.Box { justify: .End, gap: 10.0, pad: pads(0.0, 12.0, 0.0, 0.0) }) { mut v =>
+                    pill(mut v, "later", "Not now", .None, quiet(), p.saving, .CloseScore)
+                    pill(mut v, "save", if p.saving { "Saving…" } else { "Save score" }, .Some(rgb(0xdb2777)), white(1.0), p.saving || p.score is .None, .SaveScore)
+                }
+            }
+        }
+    }
+}
+
+/// What can cover any page.
+fn App.overlays(s: App, mut v: ui.View<Msg>) { s.admin_overlays(mut v); s.party_panel(mut v); s.score_prompt(mut v) }

@@ -1,0 +1,562 @@
+/// The videos page: scanning, removing tracks, adding subtitles, renaming episodes and deleting.
+namespace nanime
+
+@derive(std.Json) @std.Json(rename_all: "camelCase")
+struct VideoScan { source_path: str, status: str, video_codec: Option<str> = .None, height: Option<f64> = .None, error: Option<str> = .None }
+@derive(std.Json) @std.Json(rename_all: "camelCase")
+struct VideoTrack { index: i32, label: str, size_bytes: Option<u64> = .None }
+
+@derive(std.Json)
+struct VideoPaths { paths: Vec<str> }
+@derive(std.Json) @std.Json(rename_all: "camelCase")
+struct Pruning { path: str, audio_indices: Vec<i32>, subtitle_indices: Vec<i32> }
+@derive(std.Json)
+struct Prunings { operations: Vec<Pruning> }
+@derive(std.Json) @std.Json(rename_all: "camelCase")
+struct PickSubtitle { op: str = "pickUpload", kind: str = "subtitle", path: str, offset_seconds: f64 }
+@derive(std.Json)
+struct NewName { rel: str, name: str }
+@derive(std.Json) @std.Json(rename_all: "camelCase")
+struct NewNames { folder: str, show_folder: Option<str>, season_folder: Option<str>, episodes: Vec<NewName> }
+
+struct Renaming { rel: str, number: i64, title: str }
+/// What renaming would do, before anything is written.
+struct NamePlan { folder: str, show_folder: Option<str> = .None, season_folder: Option<str> = .None, episodes: Vec<Renaming> = [], single: bool }
+
+enum VideoAsk { Delete, Upload, Prune { subs: bool }, Rename(NamePlan) }
+
+pub struct VideoDesk {
+    ticked: Vec<str> = []
+    scans: Map<str, VideoScan> = Map.new<str, VideoScan>()
+    scan_error: str = ""
+    /// Goes up with every change, so what was read before it is ignored.
+    revision: u32 = 0
+    fetching: bool = false
+    next: f64 = 0.0
+    /// By `track_key`.
+    tracks: Map<str, Read<Vec<VideoTrack>>> = Map.new<str, Read<Vec<VideoTrack>>>()
+    ask: Option<VideoAsk> = .None
+    offset: ui.TextField = ui.TextField {}
+    title: ui.TextField = ui.TextField {}
+    upload: str = ""
+    removals: Map<str, Vec<i32>> = Map.new<str, Vec<i32>>()
+}
+
+priv const MOST: u64 = 100
+priv const AT_ONCE: u64 = 4
+
+fn has(all: [str], one: str) -> bool { for own in all { if own == one { return true } }; false }
+
+fn track_key(path: str, subs: bool) -> str { "${if subs { "s" } else { "a" }} $path" }
+
+fn App.load_scans(mut s: App) {
+    if s.admin.videos.fetching { return }
+    s.admin.videos.fetching = true
+    s.ask("GET", "/api/media/scans", .None, .Scans { visit: s.admin.visit, revision: s.admin.videos.revision })
+}
+
+fn App.scans_in(mut s: App, visit: u32, revision: u32, status: u32, body: [u8]) {
+    if !s.is_admin() || s.admin.visit != visit || s.admin.videos.revision != revision { return }
+    s.admin.videos.fetching = false
+    let got: Option<Vec<VideoScan>> = if status == 200 { try std.json.decode_bytes<Vec<VideoScan>>(body) } else { .None }
+    let .Some(all) = got else { s.admin.videos.scan_error = "Could not load media scans."; return }
+    let next = Map.new<str, VideoScan>()
+    for one in all { next.insert(one.source_path.clone(), one.clone()) }
+    s.admin.videos.scans = next
+    s.admin.videos.scan_error = ""
+    s.tend_videos()
+}
+
+/// Drops what was read about `paths`, and whatever is still on its way.
+fn App.forget_videos(mut s: App, paths: [str]) {
+    s.admin.videos.revision += 1
+    s.admin.videos.fetching = false
+    let kept = Map.new<str, Read<Vec<VideoTrack>>>()
+    for key in s.admin.videos.tracks.keys() {
+        if has(paths, key[2..key.len()]) { continue }
+        if s.admin.videos.tracks.get_cloned(key) is .Some(own) && !(own is .Loading) { kept.insert(key.clone(), own) }
+    }
+    s.admin.videos.tracks = kept
+}
+
+/// The videos the search leaves, folder by folder.
+fn App.videos_shown(s: App) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let .Some(all) = s.file_list() else { return out }
+    let query = std.text.lower(s.admin.filer.query.value.trim())
+    for i in 0..all.items.len() { if all.items[i].media == .Some("video") && (query.is_empty() || std.text.lower(all.items[i].path).contains(query)) { out.push(i) } }
+    out.sort_by { a, b => parent(all.items[a].path).cmp(parent(all.items[b].path)).then(a.cmp(b)) }
+    out
+}
+
+/// Follows scans that are running, and reads the tracks of what is on show a few at a time.
+fn App.tend_videos(mut s: App) {
+    if !s.admin.open || !(s.admin.tab is .Videos) { return }
+    let moving = false
+    for path in s.admin.videos.scans.keys() { if s.admin.videos.scans.get_view(path) is .Some(one) && (one.status == "queued" || one.status == "scanning") { moving = true } }
+    if moving && !s.admin.videos.fetching && s.now >= s.admin.videos.next { s.admin.videos.next = s.now + 2000.0; s.load_scans() }
+    let going: u64 = 0
+    for key in s.admin.videos.tracks.keys() { if s.admin.videos.tracks.get_view(key) is .Some(own) && own is .Loading { going += 1 } }
+    let want: Vec<(str, bool)> = []
+    match s.admin.videos.ask {
+        .Some(.Prune { subs }) => for path in s.admin.videos.ticked { want.push((path.clone(), subs)) }
+        .Some(.Upload) => for path in s.admin.videos.ticked { want.push((path.clone(), true)) }
+        _ => if s.file_list() is .Some(all) {
+            let shown = s.videos_shown()
+            let (from, to) = s.admin.rows(shown.len())
+            for i in from..to {
+                let path = all.items[shown[i]].path.clone()
+                if s.admin.videos.scans.get_view(path) is .Some(one) && one.status == "complete" { want.push((path.clone(), false)); want.push((path, true)) }
+            }
+        }
+    }
+    for (path, subs) in want {
+        if going >= AT_ONCE { return }
+        let key = track_key(path, subs)
+        if s.admin.videos.tracks.contains(key) { continue }
+        going += 1
+        s.admin.videos.tracks.insert(key.clone(), .Loading)
+        s.ask("GET", "/api/${if subs { "subtitles" } else { "audio-tracks" }}?path=${escaped(path)}", .None, .VideoTracks { visit: s.admin.visit, revision: s.admin.videos.revision, key: key.clone() })
+    }
+}
+
+fn App.video_tracks_in(mut s: App, visit: u32, revision: u32, key: str, status: u32, body: [u8]) {
+    if !s.is_admin() || s.admin.visit != visit || s.admin.videos.revision != revision { return }
+    let got: Option<Vec<VideoTrack>> = if status == 200 { try std.json.decode_bytes<Vec<VideoTrack>>(body) } else { .None }
+    s.admin.videos.tracks.insert(key.clone(), if got is .Some(all) { .Ready(all.clone()) } else if status == 200 { .Failed("Invalid tracks.") } else { .Failed("Could not load tracks. Reload and try again.") })
+    s.tend_videos()
+}
+
+fn App.scan_videos(mut s: App) {
+    if s.admin.filer.busy || s.admin.videos.ticked.len() == 0 { return }
+    s.admin.filer.busy = true
+    s.admin.filer.error = ""
+    let paths = s.admin.videos.ticked.clone()
+    s.ask("POST", "/api/media/scans", .Some(std.json.encode<VideoPaths>(VideoPaths { paths: paths.clone() })), .Scanned { visit: s.admin.visit, paths })
+}
+
+fn App.scanned(mut s: App, visit: u32, paths: [str], status: u32, body: [u8]) {
+    if !s.is_admin() || s.admin.visit != visit { return }
+    s.admin.filer.busy = false
+    if status < 200 || status >= 300 { s.admin.filer.error = file_refusal(status, body); return }
+    s.forget_videos(paths)
+    s.load_scans()
+}
+
+/// Ticks them all, or clears them when they already are.
+fn App.tick_videos(mut s: App, paths: [str]) {
+    let clear = true
+    for one in paths { if !s.admin.videos.ticked.contains(one) { clear = false } }
+    if clear { s.admin.videos.ticked = [one.clone() for one in s.admin.videos.ticked if !has(paths, one)]; return }
+    for one in paths { if s.admin.videos.ticked.len() < MOST && !s.admin.videos.ticked.contains(one) { s.admin.videos.ticked.push(one.clone()) } }
+}
+
+fn App.ask_video(mut s: App, move what: VideoAsk) {
+    s.admin.slide = 0.0
+    s.admin.filer.error = ""
+    s.admin.videos.upload = ""
+    s.admin.videos.removals = Map.new<str, Vec<i32>>()
+    if what is .Upload { s.admin.videos.offset.set("0") }
+    if what is .Prune { subs } {
+        // Indexes must be current, so read them again.
+        for path in s.admin.videos.ticked.clone() {
+            let key = track_key(path, subs)
+            let loading = if s.admin.videos.tracks.get_view(key) is .Some(own) { own is .Loading } else { true }
+            if !loading { let _ = s.admin.videos.tracks.remove(key) }
+        }
+    }
+    s.admin.videos.ask = .Some(move what)
+    s.tend_videos()
+}
+
+fn App.close_video(mut s: App) { if !s.admin.filer.busy { s.admin.videos.ask = .None; s.admin.videos.upload = ""; s.admin.filer.error = ""; s.admin.slide = 0.0 } }
+
+/// `003. A Title`, as a file or folder name.
+fn numbered(n: i64, title: str) -> str {
+    let out = ""
+    for word in title.split(" ") { if !word.trim().is_empty() { if !out.is_empty() { out.push(" ") }; out.push(word.trim()) } }
+    while out.ends_with(" ") || out.ends_with(".") { out = out[0..out.len() - 1].clone() }
+    out = out.replace("\\", "/")
+    while out.contains("//") { out = out.replace("//", "/") }
+    out = out.replace("/", "-")
+    if out.is_empty() { return "" }
+    let digits = "$n"
+    while digits.len() < 3 { digits = "0$digits" }
+    "$digits. $out"
+}
+
+fn App.plan_names(mut s: App, paths: [str], single: bool) {
+    if !s.is_admin() || paths.len() == 0 { return }
+    s.lib.menu = .None
+    let folder = parent(paths[0])
+    let here = [e.rel.clone() for e in s.lib.entries if e.folder == folder]
+    let plan = NamePlan { folder: folder.clone(), single }
+    let place = s.lib.locate(paths[0])
+    let entire = !single
+    for rel in here { if !has(paths, rel) { entire = false } }
+    if entire && place is .Some(at) {
+        let show = s.lib.shows[at.0]
+        let i = show.season_of(at.1)
+        let season = show.seasons[i]
+        let named = show.episodes[season.from].show.clone()
+        if !folder.contains("/") && named != folder { plan.show_folder = .Some(named) }
+        if folder.contains("/") || plan.show_folder is .Some(_) {
+            let n = i.to_i64() + 1
+            if season.title.starts_with("Season ") { let rest = season.title[7..season.title.len()].clone(); n = whole(rest[0..(rest.find(" ") ?? rest.len())]) ?? n }
+            let target = numbered(n, season.title)
+            if !target.is_empty() && target != base(folder) { plan.season_folder = .Some(target) }
+        }
+    }
+    for i in 0..paths.len() {
+        let number = i.to_i64() + 1
+        for j in 0..here.len() { if here[j] == paths[i] { number = j.to_i64() + 1 } }
+        let title = ""
+        if s.lib.locate(paths[i]) is .Some(at) {
+            let show = s.lib.shows[at.0]
+            let e = show.episodes[at.1]
+            number = (at.1 - show.seasons[show.season_of(at.1)].from).to_i64() + 1
+            if e.code.contains("E") { let cut = e.code.find("E") ?? 0; number = whole(e.code[cut + 1..e.code.len()]) ?? number }
+            title = e.name.clone()
+        }
+        plan.episodes.push(Renaming { rel: paths[i].clone(), number, title: if title.is_empty() { "Episode $number" } else { title } })
+    }
+    s.admin.videos.title.set(plan.episodes[0].title)
+    s.ask_video(.Rename(plan))
+}
+
+fn NamePlan.target(p: NamePlan, e: Renaming, draft: str) -> str {
+    let out = numbered(e.number, if p.single { draft } else { e.title })
+    let file = base(e.rel)
+    let stem_len = stem(file).len()
+    if !out.is_empty() && stem_len < file.len() { out.push(file[stem_len..file.len()].clone()) }
+    out
+}
+
+/// The new names, or why they can't be used.
+fn NamePlan.changes(p: NamePlan, draft: str) -> (Vec<NewName>, str) {
+    let seen = Map.new<str, bool>()
+    let out: Vec<NewName> = []
+    for e in p.episodes {
+        if parent(e.rel) != p.folder { return ([], "Choose episodes in a single folder.") }
+        let to = p.target(e, draft)
+        if to.is_empty() { return ([], "Enter a title.") }
+        if to.len() > 255 { return ([], "Choose a shorter title.") }
+        let low = std.text.lower(to)
+        if seen.contains(low) { return ([], "Two episodes would share “$to”. Rename one first.") }
+        seen.insert(low, true)
+        if to != base(e.rel) { out.push(NewName { rel: e.rel.clone(), name: to }) }
+    }
+    if out.len() > 500 { return ([], "Rename up to 500 episodes at once.") }
+    if out.len() == 0 && p.season_folder is .None && p.show_folder is .None { return ([], "No name changes.") }
+    (out, "")
+}
+
+/// A file outside any folder has to be renamed as a file, one at a time.
+fn App.root_file(s: App, p: NamePlan) -> Option<FileRef> {
+    if !p.single { return .None }
+    let .Some(all) = s.file_list() else { return .None }
+    if all.guarded() { return .None }
+    for one in all.items { if one.path == p.episodes[0].rel && one.lock is .None { return .Some(FileRef { id: one.id.clone(), path: one.path.clone() }) } }
+    .None
+}
+
+fn App.submit_video(mut s: App) {
+    s.admin.slide = 0.0
+    if s.admin.filer.busy || !s.is_admin() { return }
+    let .Some(what) = s.admin.videos.ask.clone() else { return }
+    let (path, body, said) = match what {
+        .Delete => ("/api/media/delete", std.json.encode<VideoPaths>(VideoPaths { paths: s.admin.videos.ticked.clone() }), "Deleted selected videos.")
+        .Prune { subs } => {
+            let all: Vec<Pruning> = []
+            for path in s.admin.videos.removals.keys() {
+                let own = s.admin.videos.removals.get_cloned(path) ?? []
+                if own.len() > 0 { all.push(Pruning { path: path.clone(), audio_indices: if subs { [] } else { own.clone() }, subtitle_indices: if subs { own.clone() } else { [] } }) }
+            }
+            if all.len() == 0 { return }
+            ("/api/media/prune-tracks", std.json.encode<Prunings>(Prunings { operations: all }), "Removed selected tracks.")
+        }
+        .Rename(plan) => {
+            let (names, why) = plan.changes(s.admin.videos.title.value)
+            if !why.is_empty() { return }
+            if plan.folder.is_empty() {
+                let .Some(item) = s.root_file(plan) else { return }
+                ("/api/library/files/rename", std.json.encode<RenameFile>(RenameFile { item, name: names[0].name.clone() }), "Renamed episode.")
+            } else {
+                ("/api/library/files/episode-names", std.json.encode<NewNames>(NewNames { folder: plan.folder.clone(), show_folder: plan.show_folder.clone(), season_folder: plan.season_folder.clone(), episodes: names }), "Renamed episodes.")
+            }
+        }
+        .Upload => return
+    }
+    s.admin.filer.busy = true
+    s.admin.filer.error = ""
+    s.ask("POST", path, .Some(body), .VideoDone { visit: s.admin.visit, said })
+}
+
+fn App.video_done(mut s: App, visit: u32, said: str, status: u32, body: [u8]) {
+    if !s.is_admin() || s.admin.visit != visit { return }
+    s.admin.filer.busy = false
+    if status != 200 {
+        // Some of it may have gone through, so show what is there now.
+        if s.admin.open { s.reread_files() }
+        s.admin.filer.error = file_refusal(status, body)
+        return
+    }
+    let got: Option<FileDone> = try std.json.decode_bytes<FileDone>(body)
+    let own = got ?? FileDone {}
+    s.admin.filer.status = said.clone()
+    s.admin.filer.undo = if own.revertible == .Some(true) { own.operation_id.clone() } else { .None }
+    s.reread_files()
+}
+
+/// Forgets everything read about videos, for when the files have changed.
+fn App.reset_videos(mut s: App) {
+    s.admin.videos = VideoDesk { revision: s.admin.videos.revision + 1 }
+    if s.admin.open && s.admin.tab is .Videos { s.load_scans() }
+}
+
+fn VideoDesk.seconds(d: VideoDesk) -> Option<f64> {
+    let n: Option<f64> = try std.num.parse_f64(d.offset.value.trim())
+    if n is .Some(own) && own >= -3600.0 && own <= 3600.0 { n } else { .None }
+}
+
+fn App.pick_subtitle(mut s: App) {
+    if s.admin.filer.busy || s.admin.videos.ticked.len() == 0 { return }
+    if s.admin.videos.seconds() is .Some(n) { put(PickSubtitle { path: s.admin.videos.ticked[0].clone(), offset_seconds: n }, mut s.out) }
+}
+
+fn App.subtitle_uploaded(mut s: App, got: Uploaded) {
+    if !(s.admin.videos.ask is .Some(.Upload)) { return }
+    s.admin.filer.busy = got.state == "progress"
+    s.admin.filer.error = ""
+    match got.state {
+        "progress" => s.admin.videos.upload = "${got.file} · ${nako.ui.digits(std.num.clamp(got.fraction, 0.0, 1.0) * 100.0, 0, false)}%"
+        "done" => {
+            let paths = s.admin.videos.ticked.clone()
+            s.forget_videos(paths)
+            s.look_up("/api/library/files", .Files)
+            s.load_scans()
+            s.admin.videos.upload = "Added ${got.file}."
+        }
+        _ => { s.admin.videos.upload = ""; s.admin.filer.error = if got.message.is_empty() { "Upload failed." } else { got.message.clone() } }
+    }
+}
+
+fn VideoDesk.about(d: VideoDesk, one: FileItem) -> (str, bool) {
+    let parts: Vec<str> = []
+    let bad = false
+    if one.size is .Some(n) { parts.push(sized(n)) }
+    if d.scans.get_view(one.path) is .Some(scan) {
+        match scan.status {
+            "complete" => {
+                parts.push(if scan.video_codec is .Some(c) { std.text.upper(c) } else { "Scanned" })
+                if scan.height is .Some(h) { parts.push("${nako.ui.digits(h, 0, false)}p") }
+                for (subs, name) in [(false, "audio"), (true, "subtitles")] {
+                    if d.tracks.get_view(track_key(one.path, subs)) is .Some(own) { match own { .Ready(t) => parts.push("${t.len()} $name"), .Failed(_) => parts.push("$name unavailable"), .Loading => {} } }
+                }
+            }
+            "failed" => { bad = true; parts.push(scan.error.clone() ?? "Scan failed") }
+            "queued" => parts.push("Scan queued")
+            _ => parts.push("Scanning…")
+        }
+    } else { parts.push("Not scanned") }
+    (std.text.join(parts, " · "), bad)
+}
+
+fn App.video_tick(s: App, mut v: ui.View<Msg>, name: str, paths: Vec<str>) {
+    let n: u64 = 0
+    for one in paths { if s.admin.videos.ticked.contains(one) { n += 1 } }
+    tick_box(mut v, "tick", "Select $name", n == paths.len(), n > 0 && n < paths.len(), n == 0 && s.admin.videos.ticked.len() == MOST, 30.0, .TickVideos(paths.clone()))
+}
+
+fn App.videos_tab(s: App, mut v: ui.View<Msg>, b: Bench) {
+    let d = s.admin.videos
+    v.col("top", ui.Box { w: .Fixed(b.w), gap: 6.0, pad: pads(0.0, 0.0, 0.0, 6.0) }) { mut v =>
+        looking(mut v, "search", "Search videos and folders", "Search videos and folders", s.admin.filer.query, b.w, .AskFileTimes) { move change => Msg.FileQuery(change) }
+        s.file_status(mut v, b.w, d.ask is .Some(_))
+        if !d.scan_error.is_empty() { note(mut v, "scans", d.scan_error, b.w, AMBER) }
+    }
+    let .Some(all) = s.file_list() else { waiting(mut v, s.admin.files, b.w); return }
+    let shown = s.videos_shown()
+    if shown.len() == 0 { note(mut v, "none", "No videos match.", b.w, MUTED_INK) }
+    let (from, to) = s.admin.rows(shown.len())
+    for i in from..to {
+        let one = all.items[shown[i]]
+        let dir = parent(one.path)
+        if i == from || parent(all.items[shown[i - 1]].path) != dir {
+            let own = [all.items[k].path.clone() for k in shown if parent(all.items[k].path) == dir]
+            let title = if dir.is_empty() { "Library root" } else { dir.clone() }
+            v.row("folder $dir", ui.Box { w: .Fixed(b.w), align: .Center, gap: 7.0, pad: pads(0.0, 10.0, 0.0, 6.0) }) { mut v =>
+                s.video_tick(mut v, title, own)
+                glyph(mut v, Desktab.Files.icon(), 16.0, rgb(PINK))
+                label(mut v, "name", title, b.w - 110.0)
+                v.spacer("gap", .Fill, .Fixed(1.0))
+                words(mut v, "count", "${own.len()}", 12.0, 1, rgb(MUTED_INK))
+            }
+            rule(mut v, "under $dir", b.w)
+        }
+        let (about, bad) = d.about(one)
+        let room = b.w - 54.0
+        v.row(one.path, ui.Box { w: .Fixed(b.w), align: .Center, gap: 6.0, pad: pads(18.0, 0.0, 0.0, 0.0) }) { mut v =>
+            s.video_tick(mut v, one.path, [one.path.clone()])
+            area(mut v, "open", one.name, ui.Box { w: .Fixed(room), pad: ui.Insets.xy(0.0, 11.0) }, 8.0, .None, .TickVideos([one.path.clone()])) { mut v =>
+                v.col("words", ui.Box { w: .Fixed(room), gap: 4.0 }) { mut v => note(mut v, "name", one.name, room, 0xffffff); paragraph(mut v, "about", about, 12.0, 1, rgb(if bad { AMBER } else { MUTED_INK }), room, 16.0, 0) }
+            }
+        }
+        rule(mut v, "rule$i", b.w)
+    }
+    s.admin.pager(mut v, shown.len(), b.w)
+}
+
+/// What can be done with the ticked videos, under the list.
+fn App.video_bar(s: App, mut v: ui.View<Msg>, b: Bench) {
+    let all = s.admin.videos.ticked
+    let n = all.len()
+    let busy = s.admin.filer.busy
+    let together = true
+    for one in all { if parent(one) != parent(all[0]) { together = false } }
+    let line = s.w >= 1080.0
+    v.col("bar", ui.Box { w: .Fill, align: .Center }) { mut v =>
+        v.rect("rule", ui.Box { w: .Fill, h: .Fixed(1.0), style: v.style(ui.Style { bg: .Some(rgb(LINE)) }) })
+        v.col("in", ui.Box { w: .Fixed(b.w), pad: pads(0.0, 6.0, 0.0, 6.0 + s.safe.bottom) }) { mut v =>
+            let look = ui.Box { w: if line { .Fixed(b.w) } else { .Hug }, align: .Center }
+            if line { v.row("line", look) { mut v => video_count(mut v, n); v.spacer("gap", .Fill, .Fixed(1.0)); video_first(mut v, n, busy, !s.phone); video_last(mut v, all, n, busy, together) } }
+            else { v.col("line", ui.Box { w: .Hug }) { mut v => video_count(mut v, n); video_first(mut v, n, busy, !s.phone); video_last(mut v, all, n, busy, together) } }
+            if !together { small(mut v, "apart", "Choose one folder to rename episodes.", b.w) }
+        }
+    }
+}
+
+fn video_count(mut v: ui.View<Msg>, n: u64) { v.row("summary", ui.Box { w: .Hug, align: .Center, gap: 8.0 }) { mut v => words(mut v, "count", if n == MOST { "100 selected (limit)" } else { "$n selected" }, 14.0, 0, rgb(PINK)); tool(mut v, "clear", "Clear", "", .None, quiet(), false, .ClearVideos) } }
+fn video_first(mut v: ui.View<Msg>, n: u64, busy: bool, uploads: bool) {
+    v.row("first", ui.Box { w: .Hug, align: .Center }) { mut v =>
+        tool(mut v, "scan", "Scan", "", .None, white(1.0), busy, .ScanVideos)
+        tool(mut v, "tracks", "Remove tracks", "", .None, white(1.0), busy, .PruneVideos(false))
+        if uploads { tool(mut v, "subs", "Add subtitles", "", .None, white(1.0), busy || n != 1, .AddSubtitles) }
+    }
+}
+fn video_last(mut v: ui.View<Msg>, all: Vec<str>, n: u64, busy: bool, together: bool) {
+    v.row("last", ui.Box { w: .Hug, align: .Center }) { mut v =>
+        tool(mut v, "rename", if n == 1 { "Rename episode" } else { "Rename episodes" }, "", .None, white(1.0), busy || !together, .RenameVideos { paths: all.clone(), single: n == 1 })
+        tool(mut v, "delete", "Delete", "", .None, rgb(RED), busy, .DeleteVideos)
+    }
+}
+
+/// Every place a track is, by its name, when several videos are ticked.
+struct TrackGroup { name: str, at: Vec<(str, i32)> }
+
+fn VideoDesk.picked(d: VideoDesk, path: str, index: i32) -> bool { if d.removals.get_view(path) is .Some(own) { own.contains(index) } else { false } }
+
+/// One more may go only while the video keeps an audio track.
+fn VideoDesk.can_drop(d: VideoDesk, path: str, subs: bool) -> bool {
+    let n: u64 = if d.removals.get_view(path) is .Some(own) { own.len() } else { 0 }
+    if n >= MOST { return false }
+    if subs { return true }
+    if d.tracks.get_view(track_key(path, false)) is .Some(own) && own is .Ready(t) { n + 1 < t.len() } else { false }
+}
+
+fn VideoDesk.state(d: VideoDesk, at: [(str, i32)], subs: bool) -> (u64, bool) {
+    let n: u64 = 0
+    let more = false
+    for one in at { if d.picked(one.0, one.1) { n += 1 } else if d.can_drop(one.0, subs) { more = true } }
+    (n, n == at.len() || !more)
+}
+
+fn App.drop_tracks(mut s: App, at: [(str, i32)]) {
+    if s.admin.filer.busy { return }
+    let .Some(.Prune { subs }) = s.admin.videos.ask else { return }
+    let (_, clear) = s.admin.videos.state(at, subs)
+    for one in at {
+        let own = s.admin.videos.removals.get_cloned(one.0) ?? []
+        if clear { own = [k for k in own if k != one.1] } else if !own.contains(one.1) && s.admin.videos.can_drop(one.0, subs) { own.push(one.1) }
+        s.admin.videos.removals.insert(one.0.clone(), own)
+    }
+}
+
+fn App.track_tick(s: App, mut v: ui.View<Msg>, key: str, name: str, at: Vec<(str, i32)>, subs: bool, w: f32) {
+    let (n, clear) = s.admin.videos.state(at, subs)
+    tick_box(mut v, key, name, n == at.len(), n > 0 && n < at.len(), s.admin.filer.busy || (clear && n == 0), w, .DropTracks(at.clone()))
+}
+
+fn App.prune_body(s: App, mut v: ui.View<Msg>, subs: bool, w: f32) {
+    let d = s.admin.videos
+    v.row("kinds", ui.Box { gap: 16.0 }) { mut v => tab_choice(mut v, "Audio", !subs, .PruneVideos(false)); tab_choice(mut v, "Subtitles", subs, .PruneVideos(true)) }
+    let groups: Vec<TrackGroup> = []
+    for path in d.ticked {
+        let .Some(own) = d.tracks.get_view(track_key(path, subs)) else { note(mut v, "wait", "Loading tracks…", w, MUTED_INK); return }
+        match own {
+            .Loading => { note(mut v, "wait", "Loading tracks…", w, MUTED_INK); return }
+            .Failed(why) => { let said = why.clone(); note(mut v, "why", said, w, AMBER); return }
+            .Ready(all) => for t in all {
+                let k = groups.len()
+                for i in 0..groups.len() { if groups[i].name == t.label { k = i } }
+                if k == groups.len() { groups.push(TrackGroup { name: t.label.clone(), at: [] }) }
+                groups[k].at.push((path.clone(), t.index))
+            }
+        }
+    }
+    if !subs { small(mut v, "keep", "Keep at least one audio track per video.", w) }
+    if d.ticked.len() > 1 && groups.len() > 0 {
+        groups.sort_by { a, b => a.name.cmp(b.name) }
+        label(mut v, "across", "Across selected videos", w)
+        for i in 0..groups.len() { s.track_tick(mut v, "group$i", "${groups[i].name} · ${groups[i].at.len()}", groups[i].at, subs, w) }
+    }
+    for i in 0..d.ticked.len() {
+        let path = d.ticked[i]
+        rule(mut v, "rule$i", w)
+        note(mut v, "path$i", path, w, MUTED_INK)
+        if d.tracks.get_view(track_key(path, subs)) is .Some(own) && own is .Ready(all) {
+            if all.len() == 0 { small(mut v, "none$i", "No tracks found.", w) }
+            for t in all { s.track_tick(mut v, "track$i ${t.index}", "${t.label} · #${t.index}${if t.size_bytes is .Some(n) { " · ${sized(n)}" } else { "" }}", [(path.clone(), t.index)], subs, w) }
+        }
+    }
+}
+
+fn change_view(mut v: ui.View<Msg>, key: str, from: str, to: str, w: f32) { v.col(key, ui.Box { w: .Fixed(w), gap: 3.0 }) { mut v => label(mut v, "to", to, w); small(mut v, "from", from, w) } }
+
+fn App.names_body(s: App, mut v: ui.View<Msg>, p: NamePlan, w: f32) {
+    let draft = s.admin.videos.title.value.clone()
+    if p.single { label(mut v, "field", "Title", w); typing(mut v, "title", "Title", "", s.admin.videos.title, w, false, s.admin.filer.busy, .SubmitVideo) { move change => Msg.VideoTitle(change) } }
+    if p.season_folder is .Some(_) || p.show_folder is .Some(_) { change_view(mut v, "folder", p.folder, "${p.show_folder.clone() ?? parent(p.folder)}/${p.season_folder.clone() ?? base(p.folder)}", w) }
+    for i in 0..p.episodes.len() {
+        let to = p.target(p.episodes[i], draft)
+        let from = base(p.episodes[i].rel)
+        if to != from { rule(mut v, "rule$i", w); change_view(mut v, "episode$i", from, to, w) }
+    }
+    let (_, why) = p.changes(draft)
+    if !why.is_empty() { note(mut v, "why", why, w, AMBER) }
+    if p.folder.is_empty() && s.root_file(p) is .None { note(mut v, "root", "Rename one unlocked root file at a time in Files.", w, AMBER) }
+}
+
+fn App.video_dialog(s: App, mut v: ui.View<Msg>, what: VideoAsk) {
+    let d = s.admin.videos
+    let n = d.ticked.len()
+    let gone: u64 = 0
+    for path in d.removals.keys() { if d.removals.get_view(path) is .Some(own) { gone += own.len() } }
+    let (title, about, wide, go, final, off, msg) = match what {
+        .Delete => ("Delete $n ${if n == 1 { "video" } else { "videos" }}?", "This permanently deletes the selected files and removes any qBittorrent tasks containing them. Unselected episodes stay on disk.", 540.0f32, "Delete permanently", true, false, Msg.SubmitVideo)
+        .Upload => ("Add subtitles", "Attach an SRT or ASS file to this video.", 420.0f32, "Choose subtitle file", false, d.seconds() is .None, Msg.PickSubtitle)
+        .Prune { .. } => ("Remove tracks", "Removal is permanent. Video quality stays the same. Associated qBittorrent tasks will be detached.", 580.0f32, "Remove $gone ${if gone == 1 { "track" } else { "tracks" }}", true, gone == 0, Msg.SubmitVideo)
+        .Rename(p) => {
+            let (_, why) = p.changes(d.title.value)
+            (if p.single { "Rename episode" } else { "Rename episodes" }, "Renames files on disk. If the season is seeding, its torrent is removed from qBittorrent and the files stay.", 560.0f32, "Rename", false, !why.is_empty() || (p.folder.is_empty() && s.root_file(p) is .None), Msg.SubmitVideo)
+        }
+    }
+    let w = s.inside(wide)
+    s.dialog(mut v, "video", title, about, wide, .CloseVideo, { mut v =>
+        match what {
+            .Delete => path_list(mut v, d.ticked, w)
+            .Prune { subs } => s.prune_body(mut v, subs, w)
+            .Rename(p) => s.names_body(mut v, p, w)
+            .Upload => {
+                path_list(mut v, d.ticked, w)
+                label(mut v, "field", "Offset in seconds", w)
+                typing(mut v, "offset", "Offset in seconds", "", d.offset, w, false, s.admin.filer.busy, .PickSubtitle) { move change => Msg.VideoOffset(change) }
+                note(mut v, "how", "Positive values show subtitles later, negative values earlier.", w, MUTED_INK)
+                if d.seconds() is .None { note(mut v, "bad", "Enter a number from -3600 to 3600.", w, AMBER) }
+                if n > 0 && d.tracks.get_view(track_key(d.ticked[0], true)) is .Some(own) && own is .Ready(t) && t.len() > 0 { small(mut v, "have", "Existing tracks: ${std.text.join([one.label.clone() for one in t], ", ")}", w) }
+                if !d.upload.is_empty() { note(mut v, "upload", d.upload, w, 0xffffff) }
+            }
+        }
+        if !s.admin.filer.error.is_empty() { note(mut v, "error", s.admin.filer.error, w, AMBER) }
+    }, { mut v => s.file_foot(mut v, go, final, off, w, msg) })
+}

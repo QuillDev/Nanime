@@ -1,0 +1,93 @@
+/// Voices and subtitles, and which to start with.
+namespace nanime
+
+pub struct Track { pub index: i32, pub label: str, pub language: str = "", pub is_default: bool = false }
+
+/// What was picked for a show last time.
+@derive(std.Json)
+struct Choice { @std.Json(omit_empty) mode: Option<str> = .None, @std.Json(omit_empty) label: Option<str> = .None, @std.Json(omit_empty) language: Option<str> = .None }
+@derive(std.Json)
+struct Saved { audio: Option<Choice> = .None, subtitle: Option<Choice> = .None }
+
+pub struct Tracks {
+    pub voices: Vec<Track> = [], pub captions: Vec<Track> = [], pub audio: Option<i32> = .None, pub subtitle: Option<i32> = .None, pub failed: bool = false
+    saved: Saved = Saved {}, has_voices: bool = false, has_captions: bool = false, has_saved: bool = false
+}
+
+fn saved_choice(body: [u8], show: str) -> Saved {
+    let all = std.json.decode_bytes<std.json.Value>(body) catch { std.json.Bad { .. } => return Saved {} }
+    let .Some(one) = all.get_view(show) else { return Saved {} }
+    std.json.decode<Saved>(one.encode()) catch { std.json.Bad { .. } => Saved {} }
+}
+
+fn language_code(text: str) -> str {
+    let parts = nako.ui.lower_case(text.trim()).replace("_", "-").split("-")
+    match parts[0] { "eng" => "en", "jpn" => "ja", _ => parts[0].clone() }
+}
+
+fn tidy(text: str) -> str { nako.ui.lower_case(text.trim()) }
+
+/// How good a subtitle track is when nothing was picked: plain English first, signs and songs last.
+fn Track.score(t: Track) -> i64 {
+    let label = tidy(t.label)
+    let points: i64 = if language_code(t.language) == "en" { 100 } else { 0 }
+    if label.contains("sign") || label.contains("song") { points -= 50 }
+    if " ${label.replace("(", " ").replace(")", " ").replace("[", " ").replace("]", " ")} ".contains(" cc ") { points -= 10 }
+    if label == "english" { points += 20 }
+    points
+}
+
+/// The best of `tracks` in `language`, or in any when it is empty. The first wins a tie.
+fn best(tracks: [Track], language: str) -> Option<i32> {
+    let found: Option<i32> = .None
+    let top: i64 = 0
+    for t in tracks {
+        if !language.is_empty() && language_code(t.language) != language { continue }
+        if found is .None || t.score() > top { found = .Some(t.index); top = t.score() }
+    }
+    found
+}
+
+fn preferred(tracks: [Track], choice: Option<Choice>, subtitle: bool) -> Option<i32> {
+    let .Some(c) = choice else { return .None }
+    let .Some(said) = c.language else { return .None }
+    let .Some(label) = c.label else { return .None }
+    let language = language_code(said)
+    for t in tracks { if language_code(t.language) == language && tidy(t.label) == tidy(label) { return .Some(t.index) } }
+    if language.is_empty() || language == "und" { return .None }
+    if subtitle { return best(tracks, language) }
+    for t in tracks { if language_code(t.language) == language { return .Some(t.index) } }
+    .None
+}
+
+fn Tracks.default_voice(t: Tracks) -> Option<i32> {
+    for one in t.voices { if one.is_default { return .Some(one.index) } }
+    if t.voices.len() > 0 { .Some(t.voices[0].index) } else { .None }
+}
+
+pub fn Tracks.voice(t: Tracks) -> Option<i32> { if t.audio is .Some(_) { t.audio } else { t.default_voice() } }
+
+/// A show's own choice wins over the account's language, even for the default track.
+fn Tracks.choose_voice(mut t: Tracks, language: str) {
+    t.audio = preferred(t.voices, t.saved.audio, false)
+    if t.audio is .Some(_) || language.is_empty() { return }
+    for one in t.voices {
+        if language_code(one.language) != language_code(language) { continue }
+        if t.default_voice() != .Some(one.index) { t.audio = .Some(one.index) }
+        return
+    }
+}
+
+fn Tracks.choose_caption(mut t: Tracks) {
+    if t.saved.subtitle is .Some(c) && c.mode is .Some(mode) && mode == "off" { return }
+    let own = preferred(t.captions, t.saved.subtitle, true)
+    t.subtitle = if own is .Some(_) { own } else { best(t.captions, "") }
+}
+
+pub fn Tracks.preview() -> Tracks {
+    Tracks {
+        voices: [Track { index: 1, label: "Japanese" }, Track { index: 2, label: "English" }]
+        captions: [Track { index: 3, label: "English" }, Track { index: 4, label: "English (Signs & Songs)" }]
+        subtitle: .Some(3)
+    }
+}
