@@ -113,12 +113,7 @@ fn icon_press(mut v: ui.View<Msg>, key: str, label: str, path: str, fill: Option
 
 fn pads(left: f32, top: f32, right: f32, bottom: f32) -> ui.Insets { ui.Insets { left, top, right, bottom } }
 
-fn bar(mut v: ui.View<Msg>, key: str, w: f32, part: f32) {
-    v.stack(key, ui.Box.fixed(w, 3.0)) { mut v =>
-        v.rect("all", ui.Box { w: .Fixed(w), h: .Fixed(3.0), style: v.style(ui.Style { bg: .Some(white(0.2)), radius: 1.5 }) })
-        v.rect("done", ui.Box { w: .Fixed(w * std.num.clamp(part, 0.0, 1.0)), h: .Fixed(3.0), style: v.style(ui.Style { bg: .Some(rgb(PINK)), radius: 1.5 }) })
-    }
-}
+fn bar(mut v: ui.View<Msg>, key: str, w: f32, part: f32) { nako.ui.meter(mut v, key, ui.Size { w, h: 3.0 }, part, .Some(white(0.2)), pink()) }
 
 fn done_mark(mut v: ui.View<Msg>) {
     v.col("done", ui.Box { pad: ui.Insets.all(8.0) }) { mut v =>

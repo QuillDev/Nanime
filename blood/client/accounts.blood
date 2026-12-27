@@ -326,7 +326,8 @@ fn switch_row(mut v: ui.View<Msg>, name: str, on: bool, w: f32, msg: Msg) {
         v.row("face", ui.Box { w: .Fixed(w), h: .Fixed(40.0), align: .Center, justify: .SpaceBetween }) { mut v =>
             v.decorative()
             words(mut v, "label", name, 14.0, 0, white(1.0))
-            v.row("track", ui.Box { w: .Fixed(36.0), h: .Fixed(22.0), align: .Center, justify: if on { .End } else { .Start }, pad: ui.Insets.xy(2.0, 0.0), style: v.style(ui.Style { radius: 11.0, bg: .Some(rgb(if on { PINK } else { 0x3f3f46 })) }) }) { mut v => v.rect("thumb", ui.Box { w: .Fixed(18.0), h: .Fixed(18.0), style: v.style(ui.Style { radius: 9.0, bg: .Some(white(1.0)) }) }) }
+            let look = ui.Style { radius: 11.0, bg: .Some(rgb(if on { PINK } else { 0x3f3f46 })), pad: ui.Insets.xy(2.0, 0.0) }
+            nako.ui.switch(mut v, "track", "", on, nako.ui.SwitchLook { size: ui.Size { w: 36.0, h: 22.0 }, knob: ui.Size { w: 18.0, h: 18.0 }, ink: .Some(white(1.0)), look }, Option<Msg>.None)
         }
         hit(mut v, name, 8.0, white(0.04), white(0.08), msg)
         v.describe_switch(on)
