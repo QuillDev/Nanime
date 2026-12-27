@@ -294,23 +294,55 @@ priv fn land(j: FileJob, part: str, site: Site) needs { Transfers, Gate, Scans, 
         std.sys.IoError { kind, .. } => fail broken(if kind is .Exists { "A file with that name already exists" } else { "Could not move the download into the library" })
     }
     std.sys.Fs.remove(part) ?? ()
-    let _ = sql"DELETE FROM download_jobs WHERE id = ${j.id}".exec()?
-    give_up_claim(j.id)
 }
 
-priv fn run_file(j: FileJob, site: Site)
+priv fn finish(id: str) needs { Transfers, Gate, Chores, sql.Db } fails { sql.Error } {
+    let _ = sql"DELETE FROM download_jobs WHERE id = $id".exec()?
+    give_up_claim(id)
+    Chores.ask(.Rescan)
+}
+
+/// Gives a source's torrent to qBittorrent. The job's own hold goes first, because the torrent holds the whole folder.
+priv fn give_torrent(j: FileJob, magnet: str, site: Site)
+    needs { Transfers, Gate, Memory, Chores, sql.Db, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup } fails { Broken, sql.Error }
+{
+    give_up_claim(j.id)
+    let why: Option<str> = try { add_magnets([magnet.clone()], j.show_folder, site)?; .None } catch { Refused { why, .. } => .Some(why), _ => .Some("The torrent couldn't be added") }
+    if why is .Some(w) {
+        if (try claim_paths([j.place()], true)) is .Ok(id) { Transfers.keep_claim(j.id, id) }
+        fail broken(w)
+    }
+    finish(j.id)?
+}
+
+/// Fetches a job whose link is known.
+priv fn fetch_file(j: FileJob, tracks: Vec<TrackLink>, site: Site)
     needs { nako_tls.C, Transfers, Gate, Scans, Chores, sql.Db, std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Process, http.HostLookup } fails { Broken, sql.Error }
 {
-    if j.source_id.is_some() { fail broken("Its source was removed") }
     if make_folders(site.media_root, [".nanime-downloads"]).is_none() { fail broken("Download storage is unavailable") }
     let part = part_path(site, j.id)
     let whole = if j.format == "hls" { download_hls(j, part)? } else { provide { nako_tls.OpenSsl() } { download_file(j, part)? } }
-    if whole && !is_stopped(j.id) { land(j, part, site)?; Chores.ask(.Rescan) }
+    if !whole || is_stopped(j.id) { return }
+    land(j, part, site)?
+    save_tracks(tracks, std.json.decode<Map<str, str>>(j.headers) ?? Map.new(), "${site.media_root}/.nanime-downloads/${j.id}", "${site.media_root}/${j.show_folder}/${stem(j.file_name)}", site)
+    finish(j.id)?
+}
+
+priv fn run_file(j: FileJob, site: Site)
+    needs { Plugins, Memory, Transfers, Gate, Scans, std.sys.Fs, std.sys.TlsRoots } fails { Broken, sql.Error }
+{
+    let .Some(source) = j.source_id else { fetch_file(j, [], site)?; return }
+    let found = try { find_episode(source, j.episode_url ?? "", site)? } catch { Refused { why, .. } => fail broken(why), _ => ? }
+    if is_stopped(j.id) { return }
+    match found {
+        .Magnet(link) => give_torrent(j, link, site)?,
+        .File { url, headers, format, end, tracks } => fetch_file(FileJob { url, headers: std.json.encode(headers), format, file_name: "${stem(j.file_name)}$end", ..j.clone() }, tracks, site)?,
+    }
 }
 
 /// Takes the oldest queued download, if there is one, and sees it through.
 priv fn next_file(site: Site) -> bool
-    needs { nako_tls.C, Transfers, Gate, Scans, Chores, sql.Db, std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Process, http.HostLookup } fails { sql.Error }
+    needs { Plugins, Memory, Transfers, Gate, Scans, std.sys.Fs, std.sys.TlsRoots } fails { sql.Error }
 {
     for j in sql"SELECT ${sql.frag(FILE_JOB)} FROM download_jobs WHERE state = 'queued' ORDER BY added_at, rowid".query_as<FileJob>()? {
         if !Transfers.begin(j.id, j.received.to_u64(), j.size.to_u64(), now_ms()) { continue }
@@ -329,7 +361,7 @@ priv fn next_file(site: Site) -> bool
 
 /// One of the threads that download. The rest of the queue waits its turn.
 pub fn run_downloads(site: Site)
-    needs { nako_tls.C, nako_sqlite.C, Transfers, Gate, Scans, Chores, std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Stdio, http.HostLookup }
+    needs { nako_tls.C, nako_tls.Native, nako_sqlite.C, Memory, Transfers, Gate, Scans, Chores, std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio, http.HostLookup, std.tasks.Tasks }
 {
     try {
         provide { nako_sqlite.Open(site.database) } {

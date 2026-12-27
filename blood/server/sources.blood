@@ -1,0 +1,406 @@
+/// `/api/sources`: plugins that find shows on other sites, in Mangayomi's format. Admins only.
+namespace nanime.server
+
+priv const KEEP_INDEX_MS: i64 = 600_000
+
+// What is saved.
+
+priv const SOURCE: str = "id, repo_url, name, lang, version, icon_url, nsfw, info, code"
+@derive(sql.Row)
+priv struct SourceRow { id: str, repo_url: str, name: str, lang: str, version: str, icon_url: Option<str>, nsfw: bool, info: str, code: str }
+priv fn SourceRow.source(r: SourceRow) -> Plugin { Plugin { id: r.id.clone(), repo_url: r.repo_url.clone(), name: r.name.clone(), lang: r.lang.clone(), version: r.version.clone(), icon_url: r.icon_url.clone(), nsfw: r.nsfw, info: r.info.clone(), code: r.code.clone() } }
+
+priv fn installed_sources() -> Vec<Plugin> needs { sql.Db } fails { sql.Error } { [r.source() for r in sql"SELECT ${sql.frag(SOURCE)} FROM sources ORDER BY name COLLATE NOCASE, id".query_as<SourceRow>()?] }
+pub fn installed_source(id: str) -> Option<Plugin> needs { sql.Db } fails { sql.Error } { let r = sql"SELECT ${sql.frag(SOURCE)} FROM sources WHERE id = $id".query_opt<SourceRow>()? ?? return .None; .Some(r.source()) }
+priv fn chosen_source(id: str) -> Plugin needs { sql.Db } fails { Refused, sql.Error } { installed_source(id)? ?? fail refused(400, "That source isn't installed") }
+
+@derive(sql.Row)
+priv struct RepoRow { url: str }
+priv fn repo_urls() -> Vec<str> needs { sql.Db } fails { sql.Error } { [r.url.clone() for r in sql"SELECT url FROM source_repos ORDER BY added_at, rowid".query_as<RepoRow>()?] }
+
+@derive(sql.Row)
+priv struct SettingRow { key: str, value: str }
+/// What the admin or the plugin changed. Everything else is as the plugin declares it.
+pub fn saved_settings(id: str) -> Map<str, std.json.Value> needs { sql.Db } fails { sql.Error } {
+    let out: Map<str, std.json.Value> = Map.new()
+    for r in sql"SELECT key, value FROM source_settings WHERE source_id = $id".query_as<SettingRow>()? { out.insert(r.key.clone(), std.json.Value.parse(r.value) ?? .Null) }
+    out
+}
+pub fn save_setting(id: str, key: str, value: std.json.Value) needs { sql.Db } fails { sql.Error } {
+    let _ = sql"INSERT INTO source_settings (source_id, key, value) VALUES ($id, $key, ${value.encode()}) ON CONFLICT(source_id, key) DO UPDATE SET value = excluded.value".exec()?
+}
+
+// Settings.
+
+priv fn member(v: std.json.Value, key: str) -> std.json.Value { v.get(key) ?? .Null }
+priv fn words_in(v: std.json.Value) -> Vec<str> { let out: Vec<str> = []; for x in items_in(v) { if x is .Str(s) { out.push(s.clone()) } }; out }
+
+/// How a plugin declares one setting, and what kind that makes it.
+priv fn setting_shape(p: std.json.Value) -> (str, std.json.Value) {
+    for k in [("listPreference", "list"), ("multiSelectListPreference", "multi"), ("switchPreferenceCompat", "toggle"), ("checkBoxPreference", "toggle")] { let at = member(p, k.0); if at.is_object() { return (k.1.clone(), at) } }
+    ("text", member(p, "editTextPreference"))
+}
+
+priv fn default_value(p: std.json.Value) -> std.json.Value {
+    let (kind, at) = setting_shape(p)
+    match kind {
+        "list" => member(at, "entryValues").at(member(at, "valueIndex").as_u64() ?? 0) ?? .Null,
+        "multi" => { let v = member(at, "values"); if v.is_array() { v } else { .List { items: std.buf.new() } } }
+        "toggle" => .Bool(member(at, "value").as_bool() ?? false),
+        _ => .Str(member(at, "value").as_str() ?? ""),
+    }
+}
+
+priv fn declared(prefs: std.json.Value, key: str) -> Option<std.json.Value> {
+    for p in items_in(prefs) { if member(p, "key").as_str() == .Some(key.clone()) { return .Some(p.clone()) } }
+    .None
+}
+
+pub fn setting_value(prefs: std.json.Value, saved: Map<str, std.json.Value>, key: str) -> std.json.Value {
+    if saved.lookup(key) is .Some(v) { return v }
+    if declared(prefs, key) is .Some(p) { default_value(p) } else { .Null }
+}
+
+priv fn fits_setting(p: std.json.Value, v: std.json.Value) -> bool {
+    let (kind, at) = setting_shape(p)
+    let options = words_in(member(at, "entryValues"))
+    match kind {
+        "list" => v.as_str() is .Some(s) && options.contains(s),
+        "toggle" => v.is_bool(),
+        "text" => v.as_str() is .Some(s) && js_len(s) <= 2000,
+        _ => v.is_array() && words_in(v).len() == v.len() && words_in(v).all({ s => options.contains(s) }),
+    }
+}
+
+@derive(std.Json)
+priv struct OptionView { label: str, value: str }
+@derive(std.Json)
+priv struct SettingView { key: str, kind: str, title: str, summary: str, options: Vec<OptionView>, value: std.json.Value }
+
+priv fn setting_view(p: std.json.Value, value: std.json.Value) -> SettingView {
+    let (kind, at) = setting_shape(p)
+    let key = member(p, "key").as_str() ?? ""
+    let labels = member(at, "entries")
+    let options: Vec<OptionView> = []
+    if kind == "list" || kind == "multi" { for v in words_in(member(at, "entryValues")) { options.push(OptionView { label: item(labels, options.len()).as_str() ?? v.clone(), value: v.clone() }) } }
+    SettingView { key: key.clone(), kind, title: member(at, "title").as_str() ?? key, summary: member(at, "summary").as_str() ?? "", options, value: value.clone() }
+}
+
+test "a setting starts at the plugin's default and only takes what it offers" {
+    let prefs = std.json.Value.parse("[{\"key\":\"audio\",\"listPreference\":{\"title\":\"Audio\",\"valueIndex\":1,\"entries\":[\"Sub\"],\"entryValues\":[\"sub\",\"dub\"]}},{\"key\":\"hd\",\"switchPreferenceCompat\":{\"value\":true}},{\"key\":\"hosts\",\"multiSelectListPreference\":{\"entryValues\":[\"a\",\"b\"],\"values\":[\"a\"]}}]")?
+    let saved: Map<str, std.json.Value> = Map.new()
+    assert setting_value(prefs, saved, "audio") == .Str("dub") && setting_value(prefs, saved, "hd") == .Bool(true) && setting_value(prefs, saved, "none") == .Null
+    saved.insert("audio", .Str("sub"))
+    assert setting_value(prefs, saved, "audio") == .Str("sub")
+    let audio = declared(prefs, "audio") ?? .Null
+    assert fits_setting(audio, .Str("sub")) && !fits_setting(audio, .Str("latin")) && !fits_setting(audio, .Bool(true))
+    let hosts = declared(prefs, "hosts") ?? .Null
+    assert fits_setting(hosts, std.json.Value.parse("[\"b\"]")?) && !fits_setting(hosts, std.json.Value.parse("[\"c\"]")?) && !fits_setting(hosts, std.json.Value.parse("[1]")?)
+    let shown = setting_view(audio, .Str("sub"))
+    assert shown.kind == "list" && shown.options[0].label == "Sub" && shown.options[1].label == "dub"
+}
+
+// Repositories.
+
+@derive(std.Json)
+priv struct Offered {
+    id: str
+    @std.Json(rename: "repoUrl") repo_url: str
+    name: str, lang: str, version: str
+    @std.Json(rename: "iconUrl") icon_url: Option<str>
+    nsfw: bool
+    @std.Json(rename: "installedVersion") installed: Option<str>
+}
+priv struct Indexed { view: Offered, code_url: str, info: str }
+
+@derive(std.Json)
+priv struct Info {
+    id: std.json.Value, name: str
+    @std.Json(rename: "baseUrl") base_url: str
+    @std.Json(rename: "apiUrl") api_url: str
+    lang: str
+    @std.Json(rename: "isFullData") full: bool
+    @std.Json(rename: "hasCloudflare") cloudflare: bool
+    @std.Json(rename: "dateFormat") date_format: str
+    @std.Json(rename: "dateFormatLocale") date_locale: str
+    @std.Json(rename: "additionalParams") params: str
+    notes: str
+}
+
+priv fn word_at(v: std.json.Value, key: str) -> str { member(v, key).as_str() ?? "" }
+priv fn flag_at(v: std.json.Value, key: str) -> bool { member(v, key) == .Bool(true) }
+
+/// The anime sources a repository offers in JavaScript. Dart ones need Mangayomi itself. None when it isn't an index.
+priv fn read_index(text: str, repo: str) -> Option<Vec<Indexed>> {
+    let all = (try std.json.Value.parse(text)).ok() ?? return .None
+    if !all.is_array() { return .None }
+    let out: Vec<Indexed> = []
+    for i in 0..all.len() {
+        let e = item(all, i)
+        let anime = member(e, "itemType").as_u64() == .Some(1) || ((try e.get("itemType")).is_err() && member(e, "isManga") == .Bool(false))
+        if !anime || member(e, "sourceCodeLanguage").as_u64() != .Some(1) || word_at(e, "sourceCodeUrl") == "" { continue }
+        let code = std.url.resolve(repo, word_at(e, "sourceCodeUrl")) ?? continue
+        let id = if member(e, "id") == .Null { word_at(e, "name") } else { value_text(member(e, "id")) }
+        let icon = word_at(e, "iconUrl")
+        let info = Info { id: if member(e, "id").is_number() { member(e, "id") } else { std.json.Value.from_u64(0) }, name: word_at(e, "name"), base_url: word_at(e, "baseUrl"), api_url: word_at(e, "apiUrl"), lang: word_at(e, "lang"), full: flag_at(e, "isFullData"), cloudflare: flag_at(e, "hasCloudflare"), date_format: word_at(e, "dateFormat"), date_locale: word_at(e, "dateFormatLocale"), params: word_at(e, "additionalParams"), notes: word_at(e, "notes") }
+        out.push(Indexed { view: Offered { id: "$repo#$id", repo_url: repo.clone(), name: member(e, "name").as_str() ?? "Unnamed source", lang: word_at(e, "lang"), version: member(e, "version").as_str() ?? "0", icon_url: if icon == "" { .None } else { .Some(icon) }, nsfw: flag_at(e, "isNsfw"), installed: .None }, code_url: code.text.clone(), info: std.json.encode(info) })
+    }
+    .Some(out)
+}
+
+test "a repository offers its anime sources written in JavaScript" {
+    let text = "[{\"id\":7,\"name\":\"A\",\"lang\":\"en\",\"version\":\"0.1\",\"itemType\":1,\"sourceCodeLanguage\":1,\"sourceCodeUrl\":\"src/a.js\",\"iconUrl\":\"\"},{\"id\":8,\"itemType\":1,\"sourceCodeLanguage\":0,\"sourceCodeUrl\":\"b.dart\"},{\"id\":9,\"itemType\":0,\"sourceCodeLanguage\":1,\"sourceCodeUrl\":\"c.js\"},{\"name\":\"Old\",\"isManga\":false,\"sourceCodeLanguage\":1,\"sourceCodeUrl\":\"https://x.example/d.js\"}]"
+    let found = read_index(text, "https://r.example/repo/index.json") ?? []
+    assert found.len() == 2 && found[0].view.id == "https://r.example/repo/index.json#7" && found[0].code_url == "https://r.example/repo/src/a.js" && found[0].view.icon_url.is_none()
+    assert found[1].view.id == "https://r.example/repo/index.json#Old" && found[1].view.version == "0" && found[1].code_url == "https://x.example/d.js"
+    assert read_index("{}", "https://r.example/").is_none() && read_index("<html>", "https://r.example/").is_none()
+}
+
+priv fn download_text(url: str, what: str, site: Site) -> str needs { Online } fails { Refused } {
+    let most: u64 = 4_194_304
+    let jar = Jar.new()
+    let got = ask_web(simple_ask(url, [], 20_000, most), mut jar, site)?
+    if got.status < 200 || got.status >= 300 { fail refused(400, "Couldn't download $what (${got.status})") }
+    std.text.from_utf8_lossy(got.body)
+}
+
+priv fn repo_index(repo: str, fresh: bool, site: Site) -> Vec<Indexed> needs { Online, Memory } fails { Refused } {
+    let now = now_ms()
+    let key = "source index:$repo"
+    let kept: Option<str> = if fresh { .None } else { Memory.kept(key, now) }
+    let text = kept.clone() ?? download_text(repo, "the repository index", site)?
+    let found = read_index(text, repo) ?? fail refused(400, "That link isn't a Mangayomi repository index (a JSON list of sources)")
+    if kept.is_none() { Memory.keep(key, text, now, now + KEEP_INDEX_MS) }
+    found
+}
+
+@derive(std.Json)
+priv struct RepoView { url: str, sources: Vec<Offered>, error: Option<str> }
+@derive(std.Json)
+priv struct SourceView { id: str, @std.Json(rename: "repoUrl") repo_url: str, name: str, lang: str, version: str, @std.Json(rename: "iconUrl") icon_url: Option<str>, nsfw: bool }
+priv fn Plugin.view(s: Plugin) -> SourceView { SourceView { id: s.id.clone(), repo_url: s.repo_url.clone(), name: s.name.clone(), lang: s.lang.clone(), version: s.version.clone(), icon_url: s.icon_url.clone(), nsfw: s.nsfw } }
+@derive(std.Json)
+priv struct SourcesView { sources: Vec<SourceView>, repos: Vec<RepoView> }
+
+priv fn repo_view(url: str, fresh: bool, installed: Vec<Plugin>, site: Site) -> RepoView needs { Online, Memory } {
+    match try repo_index(url, fresh, site) {
+        .Err(e) => RepoView { url: url.clone(), sources: [], error: .Some(e.why.clone()) },
+        .Ok(found) => {
+            let sources: Vec<Offered> = []
+            for f in found { let have: Option<str> = .None; for s in installed { if s.id == f.view.id { have = .Some(s.version.clone()) } }; sources.push(Offered { installed: have, ..f.view.clone() }) }
+            RepoView { url: url.clone(), sources, error: .None }
+        }
+    }
+}
+
+priv fn list_sources(fresh: bool, site: Site) -> Reply needs { Online, Memory, sql.Db, std.tasks.Tasks } fails { sql.Error } {
+    let installed = installed_sources()?
+    let urls = repo_urls()?
+    let repos: Vec<RepoView> = []
+    scope {
+        let tasks: Vec<std.tasks.Task<RepoView, std.tasks.NoError>> = Vec.new_linear()
+        for i in 0..urls.len() { tasks.push_linear(fork { repo_view(urls[i], fresh, installed, site) }) }
+        Vec.drain_with(move tasks, { move t => repos.push(t.join_ok()) })
+    }
+    Reply.json(SourcesView { sources: [s.view() for s in installed], repos })
+}
+
+pub bundle Plugins = { Online, nako_tls.Native, Chores, sql.Db, std.sys.Process, std.sys.Random, std.sys.Stdio, std.tasks.Tasks }
+
+/// Downloads a source's code and keeps it once it has proved that it loads.
+priv fn install_source(id: str, site: Site) -> Plugin needs { Plugins, Memory } fails { Refused, sql.Error } {
+    let repo = id[..id.rfind("#") ?? 0].clone()
+    if !repo_urls()?.contains(repo) { fail refused(400, "Add the source's repository first") }
+    let found = repo_index(repo, true, site)?
+    let at = found.find_index({ f => f.view.id == id }) ?? fail refused(400, "That repository no longer offers this source")
+    let v = found[at].view.clone()
+    let s = Plugin { id: id.clone(), repo_url: repo, name: v.name.clone(), lang: v.lang.clone(), version: v.version.clone(), icon_url: v.icon_url.clone(), nsfw: v.nsfw, info: found[at].info.clone(), code: download_text(found[at].code_url, "${v.name}'s code", site)? }
+    let _ = run_source(s, "extention.getSourcePreferences()", "loading", site)?
+    let _ = sql"INSERT INTO sources (id, repo_url, name, lang, version, icon_url, nsfw, info, code, installed_at) VALUES (${s.id}, ${s.repo_url}, ${s.name}, ${s.lang}, ${s.version}, ${s.icon_url}, ${s.nsfw}, ${s.info}, ${s.code}, ${now_ms()}) ON CONFLICT(id) DO UPDATE SET name = excluded.name, lang = excluded.lang, version = excluded.version, icon_url = excluded.icon_url, nsfw = excluded.nsfw, info = excluded.info, code = excluded.code".exec()?
+    s
+}
+
+// Searching.
+
+@derive(std.Json)
+priv struct ResultView { name: str, @std.Json(rename: "imageUrl") image: Option<str>, description: Option<str>, link: str }
+@derive(std.Json)
+priv struct SearchView { results: Vec<ResultView>, @std.Json(rename: "hasNextPage") more: bool }
+@derive(std.Json, std.Eq)
+priv struct EpisodeView { name: str, url: str, number: f64 }
+@derive(std.Json)
+priv struct DetailView { name: str, @std.Json(rename: "imageUrl") image: Option<str>, description: Option<str>, genres: Vec<str>, episodes: Vec<EpisodeView> }
+
+priv fn filled(v: std.json.Value) -> Option<str> { let s = v.as_str() ?? return .None; if s == "" { .None } else { .Some(s) } }
+
+/// At most `most` characters.
+priv fn cut(text: str, most: u64) -> str {
+    let at: u64 = 0
+    let n: u64 = 0
+    while at < text.len() && n < most { at += std.text.decode_char(text, at).len; n += 1 }
+    text[..at].clone()
+}
+
+priv fn result_view(v: std.json.Value) -> Option<ResultView> {
+    let link = filled(member(v, "link")) ?? return .None
+    let about = cut(one_line(member(v, "description").as_str() ?? ""), 200)
+    .Some(ResultView { name: filled(member(v, "name")) ?? link.clone(), image: filled(member(v, "imageUrl")), description: if about == "" { .None } else { .Some(about) }, link })
+}
+
+/// The digits at `at`, with a fraction if there is one, and where they end.
+priv fn decimal_at(s: str, at: u64) -> Option<(f64, u64)> {
+    let whole = past_digits(s, at)
+    if whole == at { return .None }
+    let part = if whole < s.len() && s.byte(whole) == '.' { past_digits(s, whole + 1) } else { whole }
+    let end = if part > whole + 1 { part } else { whole }
+    .Some((std.num.parse_f64(s[at..end]) ?? return .None, end))
+}
+
+/// The episode a name states: "Episode 12", "Ep. 12.5" or "12".
+priv fn stated_number(name: str) -> Option<f64> {
+    let low = std.text.ascii_lower_str(name)
+    for i in 0..low.len() {
+        if low.byte(i) != 'e' { continue }
+        for word in ["episode", "ep.", "ep", "e"] { if std.text.matches_at(low, i, word) && decimal_at(low, past_spaces(low, i + word.len())) is .Some(n) { return .Some(n.0) } }
+    }
+    let at = past_spaces(low, 0)
+    let n = decimal_at(low, at) ?? return .None
+    let whole = past_digits(low, at)
+    // Not the 2 of "2nd".
+    let joined = n.1 < low.len() && (std.text.is_ascii_alnum(low.byte(n.1)) || low.byte(n.1) == '_')
+    if !joined { return .Some(n.0) }
+    if n.1 > whole { (try std.num.parse_f64(low[at..whole])).ok() } else { .None }
+}
+
+/// Oldest first, numbered by their names, or by their place when the names don't all say.
+priv fn numbered_episodes(list: std.json.Value) -> Vec<EpisodeView> {
+    let out: Vec<EpisodeView> = []
+    let named = true
+    for i in 0..list.len() {
+        let e = item(list, i)
+        let url = filled(member(e, "url")) ?? continue
+        let name = filled(member(e, "name")) ?? url
+        let n = stated_number(name)
+        if n is .Some(x) && !out.any({ o => o.number == x }) { out.push(EpisodeView { name, url, number: x }) } else { named = false; out.push(EpisodeView { name, url, number: -1.0 }) }
+    }
+    // Sites usually list the newest first.
+    if !named { out.reverse(); for i in 0..out.len() { out[i].number = (i + 1).to_f64() } }
+    out.sort_by { a, b => if a.number < b.number { std.Ordering.Less } else if a.number > b.number { std.Ordering.Greater } else { std.Ordering.Equal } }
+    out
+}
+
+test "episodes are numbered by their names, or by place when names don't say" {
+    assert stated_number("Episode 12") == .Some(12.0) && stated_number("S1 Ep. 3.5 Title") == .Some(3.5) && stated_number("7 - Night") == .Some(7.0)
+    assert stated_number("Harbor Lights").is_none() && stated_number("2nd Night").is_none() && stated_number("The 5") == .Some(5.0)
+    let named = numbered_episodes(std.json.Value.parse("[{\"name\":\"Episode 2\",\"url\":\"/2\"},{\"name\":\"\",\"url\":\"\"},{\"name\":\"Episode 1\",\"url\":\"/1\"}]")?)
+    assert named.len() == 2 && named[0].url == "/1" && named[1].number == 2.0
+    let plain = numbered_episodes(std.json.Value.parse("[{\"name\":\"Tide\",\"url\":\"/b\"},{\"name\":\"Lights\",\"url\":\"/a\"}]")?)
+    assert plain[0] == EpisodeView { name: "Lights", url: "/a", number: 1.0 } && plain[1].number == 2.0
+}
+
+priv fn search_source(r: Request, site: Site) -> Reply needs { Plugins } fails { Refused, sql.Error } {
+    let query = std.text.trim(r.param("q") ?? "")
+    let page = std.num.parse_u64(r.param("page") ?? "1") ?? 0
+    if query == "" || js_len(query) > 200 || page < 1 || page > 1000 { fail refused(400, "Search needs a title and a page number") }
+    let found = run_source(chosen_source(r.param("id") ?? "")?, "extention.search(${std.json.encode(query)}, $page, __filters())", "searching", site)?
+    let list = member(found, "list")
+    let results: Vec<ResultView> = []
+    for v in items_in(list) { if result_view(v) is .Some(one) { results.push(one.clone()) } }
+    Reply.json(SearchView { results, more: member(found, "hasNextPage") == .Bool(true) })
+}
+
+priv fn show_detail(r: Request, site: Site) -> Reply needs { Plugins } fails { Refused, sql.Error } {
+    let link = r.param("url") ?? ""
+    if link == "" { fail refused(400, "Choose a show") }
+    let d = run_source(chosen_source(r.param("id") ?? "")?, "extention.getDetail(${std.json.encode(link)})", "listing episodes", site)?
+    let list = if member(d, "episodes") == .Null { member(d, "chapters") } else { member(d, "episodes") }
+    Reply.json(DetailView { name: member(d, "name").as_str() ?? "", image: filled(member(d, "imageUrl")), description: filled(member(d, "description")), genres: words_in(member(d, "genre")), episodes: if list.is_array() { numbered_episodes(list) } else { [] } })
+}
+
+// Downloading.
+
+@derive(std.Json)
+priv struct WantedEpisode { url: str, number: f64 }
+@derive(std.Json)
+priv struct WantedBody { id: str, @std.Json(rename: "showFolder") folder: str, episodes: Vec<WantedEpisode> }
+
+/// A title as a folder name, without what can't be in one.
+priv fn show_folder_name(title: str) -> Option<str> {
+    let out = ""
+    for c in title.chars() { if c < 32 || (c >= 127 && c < 160) || c == '/' || c == '\\' { out.push(" ") } else { out.push_scalar(c) } }
+    let line = one_line(out)
+    let name = std.text.trim(line[std.text.skip_bytes(line, 0, { c => c == '.' })..].clone())
+    if name == "" || js_len(name) > 200 { .None } else { .Some(name) }
+}
+priv fn episode_label(n: f64) -> str { let whole = n.to_u64(); if whole.to_f64() != n { "$n" } else if whole < 10 { "0$whole" } else { "$whole" } }
+
+test "downloads get a safe folder and a numbered name" {
+    assert show_folder_name(" A/B\\C\n D ") == .Some("A B C D") && show_folder_name("..hidden") == .Some("hidden") && show_folder_name("//").is_none()
+    assert episode_label(1.0) == "01" && episode_label(12.5) == "12.5" && episode_label(100.0) == "100"
+}
+
+priv fn queue_episodes(r: Request, site: Site) -> Reply needs { Transfers, Gate, sql.Db, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Refused, sql.Error, std.os.Errno } {
+    let bad = refused(400, "Choose a show folder and up to 500 episodes")
+    let b = std.json.decode_bytes<WantedBody>(r.body) ?? fail bad
+    let source = chosen_source(b.id)?
+    let folder = show_folder_name(b.folder) ?? fail bad
+    if b.episodes.is_empty() || b.episodes.len() > 500 || b.episodes.any({ e => !(e.number >= 0.0 && e.number <= 9999.0) }) { fail bad }
+    let jobs: Vec<FileJob> = []
+    // The plugin says what each one is when its turn comes, because its links don't last.
+    for e in b.episodes { jobs.push(FileJob { id: uuid_from(std.sys.Random.bytes(16)?), show_folder: folder.clone(), file_name: "$folder - ${episode_label(e.number)}.mp4", url: "", headers: "{}", format: "file", state: "queued", received: 0, size: 0, error: .None, added_at: now_ms(), source_id: .Some(source.id.clone()), episode_url: .Some(e.url.clone()) }) }
+    try { queue_files(jobs, site)? } catch { Refused { status, why } => fail refused(status, if status == 409 { "Some of those episodes are already in the show folder" } else { why }), _ => ? }
+    Reply.json(Added { added: jobs.len() })
+}
+
+@derive(std.Json)
+priv struct RepoBody { url: str }
+@derive(std.Json)
+priv struct SourceBody { id: str }
+@derive(std.Json)
+priv struct SettingBody { id: str, key: str, value: std.json.Value }
+@derive(std.Json)
+priv struct RepoAdded { sources: u64 }
+
+/// The caller has checked for an admin.
+pub fn sources_reply(r: Request, site: Site) -> Reply needs { Plugins, Memory, Transfers, Gate, std.sys.Fs } fails { Refused, sql.Error, std.os.Errno } {
+    let done = Reply.json(Fine { ok: true })
+    match (r.method, r.path) {
+        (.Get, "/api/sources") => list_sources(r.param("refresh") == .Some("1"), site)?,
+        (.Get, "/api/sources/search") => search_source(r, site)?,
+        (.Get, "/api/sources/detail") => show_detail(r, site)?,
+        (.Get, "/api/sources/settings") => {
+            let s = chosen_source(r.param("id") ?? "")?
+            let prefs = run_source(s, "extention.getSourcePreferences()", "reading its settings", site)?
+            let saved = saved_settings(s.id)?
+            let out: Vec<SettingView> = []
+            for p in items_in(prefs) { out.push(setting_view(p, setting_value(prefs, saved, member(p, "key").as_str() ?? ""))) }
+            Reply.json(out)
+        }
+        (.Post, "/api/sources/settings") => {
+            let b = body_as<SettingBody>(r)?
+            let s = chosen_source(b.id)?
+            let p = declared(run_source(s, "extention.getSourcePreferences()", "reading its settings", site)?, b.key)
+            if !(p is .Some(it) && fits_setting(it, b.value)) { fail refused(400, "That isn't one of this source's choices") }
+            save_setting(s.id, b.key, b.value)?
+            done
+        }
+        (.Post, "/api/sources/repos") => {
+            let u = std.url.parse(body_as<RepoBody>(r)?.url) ?? fail refused(400, "Paste a repository link")
+            let found = repo_index(u.text, true, site)?
+            let _ = sql"INSERT OR IGNORE INTO source_repos (url, added_at) VALUES (${u.text}, ${now_ms()})".exec()?
+            Reply.json(RepoAdded { sources: found.len() })
+        }
+        (.Post, "/api/sources/repos/remove") => { let _ = sql"DELETE FROM source_repos WHERE url = ${body_as<RepoBody>(r)?.url}".exec()?; done }
+        (.Post, "/api/sources/install") => Reply.json(install_source(body_as<SourceBody>(r)?.id, site)?.view()),
+        (.Post, "/api/sources/uninstall") => {
+            let s = chosen_source(body_as<SourceBody>(r)?.id)?
+            sql.tx_write({ tx => provide { sql.InTx(tx.id()) } {
+                let _ = sql"DELETE FROM sources WHERE id = ${s.id}".exec()?
+                let _ = sql"DELETE FROM source_settings WHERE source_id = ${s.id}".exec()?
+            } })?
+            done
+        }
+        (.Post, "/api/sources/download") => queue_episodes(r, site)?,
+        _ => fail refused(404, "Not found"),
+    }
+}
