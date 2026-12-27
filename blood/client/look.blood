@@ -80,8 +80,5 @@ fn play_mark(mut v: ui.View<Msg>, size: f32, playing: bool) {
 }
 
 fn spinner(mut v: ui.View<Msg>, size: f32) {
-    v.canvas("spinner", ui.Size { w: size, h: size }) { mut c, t =>
-        let from = t.cycle_ns(900_000_000) * 6.2831855
-        c.arc(ui.canvas.Pt.new(size / 2.0, size / 2.0), size / 2.0 - 2.5, from, from + 4.4, ui.canvas.StrokeStyle { width: 3.5, ink: white(1.0), caps: ui.CAP_ROUND })
-    }
+    ui.kit.spinner(mut v, "spinner", size, white(1.0))
 }

@@ -100,12 +100,18 @@ fn App.picker_panel(s: App, mut v: ui.View<Msg>) {
 pub fn App.placing(s: App) -> Option<ui.Id> {
     if s.lib.menu is .Some(m) && m.at is .None { return .Some(m.button) }
     if s.admin.picker is .Some(p) && p.at is .None { return .Some(p.button) }
+    if s.admin.bell is .Some(b) { return .Some(b.button) }
     .None
 }
 
-pub fn App.placed(mut s: App, at: Option<ui.Rect>) {
-    if s.lib.menu is .Some(m) && m.at is .None { s.lib.menu = if at is .Some(_) { .Some(Menu { at, ..m }) } else { .None }; return }
-    if s.admin.picker is .Some(p) { let next = p.clone(); next.at = at; s.admin.picker = if at is .Some(_) { .Some(move next) } else { .None } }
+/// The bell can move while its popup is open, for example when the window changes size.
+pub fn App.placed(mut s: App, at: Option<ui.Rect>) -> bool {
+    if s.lib.menu is .Some(m) && m.at is .None { s.lib.menu = if at is .Some(_) { .Some(Menu { at, ..m }) } else { .None }; return true }
+    if s.admin.picker is .Some(p) && p.at is .None { let next = p.clone(); next.at = at; s.admin.picker = if at is .Some(_) { .Some(move next) } else { .None }; return true }
+    let .Some(b) = s.admin.bell else { return false }
+    if at is .Some(_) && b.at == at { return false }
+    s.admin.bell = if at is .Some(r) && r.bottom() > s.safe.top { .Some(Bell { at, ..b }) } else { .None }
+    true
 }
 
 /// A box to tick, with its words beside it.

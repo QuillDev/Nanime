@@ -111,7 +111,7 @@ pub enum Msg {
     CloseEditor
     PickAgent(u64)
     CopyOut
-    Bell
+    Bell(ui.Id)
     CloseBell
     SeeDownloads
     Match { key: str, title: str }
@@ -368,8 +368,8 @@ pub fn App.on(mut s: App, msg: Msg) {
         .CloseEditor => { s.close_editor(); return }
         .PickAgent(i) => { s.pick_agent(i); return }
         .CopyOut => { s.copy_out(); return }
-        .Bell => { s.admin.bell = true; return }
-        .CloseBell => { s.admin.bell = false; return }
+        .Bell(button) => { s.admin.bell = .Some(Bell { button }); return }
+        .CloseBell => { s.admin.bell = .None; return }
         .SeeDownloads => { s.profile = false; s.open_tab(.Downloads); return }
         .Activity => { s.profile = false; s.open_tab(.History); return }
         .Match { key, title } => { s.open_match(key, title); return }
@@ -470,6 +470,7 @@ pub fn App.on(mut s: App, msg: Msg) {
         }
         .Mute => if p.volume == 0.0 { p.loud(1.0, false, now, mut s.orders) } else { p.loud(p.volume, !p.muted, now, mut s.orders) }
         .Loud(level) => p.loud(level.to_f64(), false, now, mut s.orders)
+        .Show(_) if p.panel is .Some(_) => p.dismiss(now)
         .Show(panel) => {
             p.panel = .Some(panel)
             p.wake(now)
