@@ -1,0 +1,117 @@
+/// Shows from TVmaze, for what AniList doesn't list.
+namespace nanime.server
+
+@derive(std.Json)
+priv struct MazeImage { @std.Json(default) medium: Option<str>, @std.Json(default) original: Option<str> }
+@derive(std.Json)
+priv struct MazeRating { average: Option<f64> }
+@derive(std.Json)
+priv struct MazeEpisode { season: i64, number: Option<i64>, name: str, image: Option<MazeImage> }
+@derive(std.Json)
+priv struct MazeFile { url: str }
+@derive(std.Json)
+priv struct MazeSizes { original: MazeFile }
+@derive(std.Json)
+priv struct MazeArt { @std.Json(rename: "type") kind: Option<str>, main: bool, resolutions: MazeSizes }
+@derive(std.Json)
+priv struct MazeExtras { episodes: Vec<MazeEpisode>, images: Vec<MazeArt> }
+@derive(std.Json)
+priv struct MazeShow {
+    id: i64, name: str, url: str, image: Option<MazeImage>, summary: Option<str>, premiered: Option<str>, genres: Vec<str>
+    @std.Json(rename: "type") kind: str
+    status: str
+    @std.Json(rename: "averageRuntime") runtime: Option<i64>
+    rating: MazeRating
+    @std.Json(rename: "_embedded", default: true) extras: Option<MazeExtras>
+}
+@derive(std.Json)
+priv struct MazeFound { show: MazeShow }
+
+priv fn maze_down(why: str) -> SiteDown { SiteDown { source: "tvmaze", why: why.clone(), status: 502, retry: .None } }
+
+priv fn ask_tvmaze<T: std.Json>(path: str) -> T needs { Web } fails { SiteDown } {
+    let lost = maze_down("Could not load TVmaze metadata. Try again later.")
+    let reply = Web.send(web_request(.Get, "https://api.tvmaze.com/$path", 15_000)) ?? fail lost
+    if !reply.is_ok() { fail maze_down("TVmaze returned ${reply.status}. Try again later.") }
+    std.json.decode_bytes<T>(reply.body) ?? fail lost
+}
+
+priv fn premiere(text: Option<str>) -> Option<MediaDate> {
+    let day = text ?? return .None
+    let n: Vec<Option<i64>> = []
+    for part in day.split("-") { n.push((try std.num.parse_i64(part)).ok()) }
+    .Some(MediaDate { year: n.get_cloned(0) ?? .None, month: n.get_cloned(1) ?? .None, day: n.get_cloned(2) ?? .None })
+}
+
+priv fn MazeShow.media(s: MazeShow) -> Media {
+    let start = premiere(s.premiered)
+    let about: Option<str> = match s.summary { .Some(t) => .Some(std.text.trim(strip_tags(t, ""))), .None => .None }
+    let cover = match s.image { .Some(i) => Cover { extra_large: i.original.clone(), large: i.medium.clone(), color: .None }, .None => Cover { extra_large: .None, large: .None, color: .None } }
+    let year: Option<i64> = match start { .Some(d) => d.year, .None => .None }
+    let score: Option<i64> = match s.rating.average { .Some(x) => .Some(std.f64.floor(x * 10.0 + 0.5).to_i64()), .None => .None }
+    let m = Media {
+        provider: "tvmaze", id: s.id, anilist_id: .None, mal_id: .None, title: MediaTitle { english: .Some(s.name.clone()), romaji: s.name.clone(), native: .None }, description: about, cover, banner: .None,
+        episodes: .None, duration: s.runtime, season: .None, season_year: year, start_date: start, format: .Some(s.kind.clone()), status: .Some(s.status.clone()), genres: s.genres.clone(), score, site_url: s.url.clone(), streaming: [],
+    }
+    let .Some(x) = s.extras else { return m }
+    for e in x.episodes {
+        let number = e.number ?? continue
+        let art: Option<str> = match e.image { .Some(i) => either(i.original, i.medium), .None => .None }
+        m.streaming.push(StreamingEpisode { title: "Episode $number - ${e.name}", thumbnail: art, season: .Some(e.season), site: "TVmaze" })
+    }
+    m.episodes = .Some(m.streaming.len().to_i64())
+    m.banner = backdrop(x.images)
+    m
+}
+
+/// The main background, any background, then a banner. Artwork without a kind isn't used.
+priv fn backdrop(art: Vec<MazeArt>) -> Option<str> {
+    let any: Option<str> = .None
+    let banner: Option<str> = .None
+    for a in art {
+        let kind = a.kind ?? ""
+        let url = a.resolutions.original.url.clone()
+        if kind == "background" && a.main { return .Some(url) }
+        if kind == "background" && any.is_none() { any = .Some(url) } else if kind == "banner" && banner.is_none() { banner = .Some(url) }
+    }
+    if any.is_some() { any } else { banner }
+}
+
+priv fn known_show(s: MazeShow) -> bool { s.id > 0 && s.url.starts_with("https://www.tvmaze.com/shows/") }
+
+pub fn fetch_tvmaze(id: i64) -> Media needs { Web } fails { SiteDown } {
+    let s = ask_tvmaze<MazeShow>("shows/$id?embed[]=episodes&embed[]=images")?
+    if !known_show(s) || s.extras.is_none() { fail maze_down("Could not load TVmaze metadata. Try again later.") }
+    s.media()
+}
+
+/// `Name (2019)` searches for the name and puts that year first.
+priv fn split_year(q: str) -> (str, i64) {
+    if q.len() < 8 || !q.ends_with(")") || q.byte(q.len() - 6) != '(' || !std.text.is_ascii_space(q.byte(q.len() - 7)) { return (q.clone(), 0) }
+    let year = std.num.parse_i64(q[q.len() - 5..q.len() - 1]) ?? return (q.clone(), 0)
+    (std.text.trim(q[..q.len() - 6]), year)
+}
+
+pub fn search_tvmaze(q: str) -> Vec<Media> needs { Web } fails { SiteDown } {
+    let (name, year) = split_year(q)
+    let path = "search/shows?q="
+    std.url.encode_component(mut path, name)
+    let first: Vec<Media> = []
+    let rest: Vec<Media> = []
+    for f in ask_tvmaze<Vec<MazeFound>>(path)? {
+        let m = f.show.media()
+        if m.season_year == .Some(year) { first.push(m) } else { rest.push(m) }
+    }
+    first.append_move(move rest)
+    first
+}
+
+test "a TVmaze show keeps its background, both season premieres and no AniList id" {
+    let text = """
+        {"id":41,"name":"Night Line","url":"https://www.tvmaze.com/shows/41/night-line","image":null,"summary":"<p>Late <b>trains</b>.</p>","premiered":"2019-03-04","genres":[],"type":"Scripted","status":"Ended","averageRuntime":null,"rating":{"average":7.25},"_embedded":{"episodes":[{"season":1,"number":1,"name":"Departure","image":null},{"season":2,"number":1,"name":"Arrival","image":null},{"season":2,"number":null,"name":"Extra","image":null}],"images":[{"type":null,"main":true,"resolutions":{"original":{"url":"legacy"}}},{"type":"background","main":false,"resolutions":{"original":{"url":"wide"}}}]}}
+        """
+    let m = std.json.decode<MazeShow>(text)?.media()
+    assert m.banner == .Some("wide") && m.anilist_id.is_none() && m.description == .Some("Late trains.") && m.score == .Some(73) && m.episodes == .Some(2)
+    assert m.streaming[0].title == "Episode 1 - Departure" && m.streaming[1].season == .Some(2)
+    assert split_year("Night Line (2019)").1 == 2019 && split_year("Night Line (2019)").0 == "Night Line" && split_year("Night Line").1 == 0
+}

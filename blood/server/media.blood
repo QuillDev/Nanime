@@ -1,0 +1,167 @@
+/// What a show is, from AniList or TVmaze, in the shape the app reads.
+namespace nanime.server
+
+@derive(std.Json, std.Eq)
+pub struct MediaTitle { pub english: Option<str>, pub romaji: str, pub native: Option<str> }
+@derive(std.Json, std.Eq)
+pub struct Cover { @std.Json(rename: "extraLarge") pub extra_large: Option<str>, pub large: Option<str>, pub color: Option<str> }
+@derive(std.Json, std.Eq)
+pub struct MediaDate { pub year: Option<i64>, pub month: Option<i64>, pub day: Option<i64> }
+@derive(std.Json, std.Eq)
+pub struct StreamingEpisode { pub title: str, @std.Json(default) pub thumbnail: Option<str>, @std.Json(omit_empty) pub season: Option<i64> = .None, pub site: str }
+@derive(std.Json, std.Eq)
+pub struct Media {
+    @std.Json(default) pub provider: str
+    pub id: i64
+    @std.Json(rename: "anilistId", default: true) pub anilist_id: Option<i64>
+    @std.Json(rename: "idMal") pub mal_id: Option<i64>
+    pub title: MediaTitle
+    pub description: Option<str>
+    @std.Json(rename: "coverImage") pub cover: Cover
+    @std.Json(rename: "bannerImage") pub banner: Option<str>
+    pub episodes: Option<i64>, pub duration: Option<i64>, pub season: Option<str>
+    @std.Json(rename: "seasonYear") pub season_year: Option<i64>
+    @std.Json(rename: "startDate", default: true) pub start_date: Option<MediaDate>
+    pub format: Option<str>, pub status: Option<str>, pub genres: Vec<str>
+    @std.Json(rename: "averageScore") pub score: Option<i64>
+    @std.Json(rename: "siteUrl") pub site_url: str
+    @std.Json(rename: "streamingEpisodes") pub streaming: Vec<StreamingEpisode>
+}
+
+/// Reads a saved payload, older versions' included. One from a provider that is gone reads as nothing.
+pub fn read_media(text: str) -> Option<Media> {
+    let m = (try std.json.decode<Media>(text)).ok() ?? return .None
+    if m.provider == "tvmaze" { return .Some(Media { anilist_id: .None, ..m.clone() }) }
+    if m.provider != "" && m.provider != "anilist" { return .None }
+    .Some(Media { provider: "anilist", anilist_id: .Some(m.anilist_id ?? m.id), ..m.clone() })
+}
+
+/// A title picked by hand. What was fetched stays only when it is for the same entry.
+pub fn manual_media(id: i64, title: str, now: Option<Media>) -> Media {
+    let named = MediaTitle { english: .Some(title.clone()), romaji: title.clone(), native: .None }
+    if now is .Some(m) && m.provider == "anilist" && m.id == id { return Media { title: MediaTitle { native: m.title.native.clone(), ..named.clone() }, ..m.clone() } }
+    Media {
+        provider: "anilist", id, anilist_id: .Some(id), mal_id: .None, title: named, description: .None, cover: Cover { extra_large: .None, large: .None, color: .None }, banner: .None,
+        episodes: .None, duration: .None, season: .None, season_year: .None, start_date: .None, format: .None, status: .None, genres: [], score: .None, site_url: "https://anilist.co/anime/$id", streaming: [],
+    }
+}
+
+test "linking by hand keeps fetched details only for the same entry" {
+    let now = Media { episodes: .Some(12), ..manual_media(123, "Example", .None) }
+    assert manual_media(123, "New title", .Some(now.clone())).episodes == .Some(12)
+    assert manual_media(456, "Another show", .Some(now)).episodes.is_none()
+}
+
+test "older payloads load, and ones from a removed provider don't" {
+    let text = std.json.encode(manual_media(7, "Show", .None))
+    assert read_media(text.replace("\"anilistId\":7,", "")) is .Some(m) && m.anilist_id == .Some(7)
+    assert read_media(text.replace("\"provider\":\"anilist\",", "\"tvmaze\":{\"id\":9},")) is .Some(m) && m.provider == "anilist"
+    assert read_media(text.replace("\"provider\":\"anilist\"", "\"provider\":\"jikan\"")).is_none()
+}
+
+/// Text without its tags. Each tag becomes `gap`.
+pub fn strip_tags(text: str, gap: str) -> str {
+    let out = ""
+    let inside = false
+    for c in text.chars() {
+        if c == '<' { inside = true; out.push(gap) } else if c == '>' { inside = false } else if !inside { std.text.push_char(mut out, c) }
+    }
+    out
+}
+
+pub fn one_line(text: str) -> str { std.text.join(std.text.split_whitespace(text), " ") }
+
+priv fn clean_media(m: Media) -> Media {
+    let about = one_line(strip_tags(m.description ?? "", " "))
+    Media { provider: "anilist", anilist_id: .Some(m.id), description: if about == "" { .None } else { .Some(about) }, ..m.clone() }
+}
+
+priv const MEDIA_FIELDS: str = "id idMal title { english romaji native } description(asHtml: false) coverImage { extraLarge large color } bannerImage episodes duration season seasonYear startDate { year month day } format status genres averageScore siteUrl streamingEpisodes { title thumbnail site }"
+
+@derive(std.Json)
+priv struct Question { query: str, @std.Json(raw) variables: str }
+
+priv fn anilist_down(why: str, status: u16, wait_ms: Option<i64>) -> SiteDown {
+    let retry: Option<i64> = match wait_ms { .Some(ms) => .Some(std.num.max<i64>(1, (ms + 999) / 1000)), .None => .None }
+    SiteDown { source: "anilist", why: why.clone(), status, retry }
+}
+
+/// How long AniList asked everyone to stay away, going by its rate-limit headers.
+priv fn limit_wait(r: http.ClientResponse, now: i64) -> i64 {
+    let left = std.num.parse_i64(r.header("x-ratelimit-remaining") ?? "") ?? return 0
+    let reset = std.num.parse_i64(r.header("x-ratelimit-reset") ?? "") ?? return 0
+    if left > 0 { 0 } else { std.num.max<i64>(0, reset * 1000 - now) }
+}
+
+priv fn first_error(answer: std.json.Value) -> Option<str> {
+    let errors = answer.get_view("errors") ?? return .None
+    let first = errors.at_view(0) ?? return .None
+    let message = first.get_view("message") ?? return .None
+    let why = message.as_str() ?? return .None
+    if why == "" { .None } else { .Some(why) }
+}
+
+/// Runs a query on AniList. After an outage or a limit, nobody asks again until the wait is over.
+pub fn ask_anilist(query: str, variables: str, token: str) -> std.json.Value needs { Web, Memory, std.sys.Clock } fails { SiteDown } {
+    let before = now_ms()
+    let until = Memory.blocked("anilist")
+    if until > before { fail anilist_down("AniList is temporarily unavailable", 503, .Some(until - before)) }
+    if Memory.admit(before) is .Some(next) { Memory.block("anilist", std.num.max(next, before + 1000)); fail anilist_down("AniList request limit reached", 503, .Some(next - before)) }
+    let request = web_request(.Post, "https://graphql.anilist.co", 15_000).with_json_body(std.json.encode(Question { query: query.clone(), variables: variables.clone() }))
+    let signed = if token == "" { request } else { with_headers(request, [("authorization", "Bearer $token")]) }
+    let sent = Web.send(signed)
+    let now = now_ms()
+    let .Some(reply) = sent else { Memory.block("anilist", now + 30_000); fail anilist_down("Could not reach AniList", 503, .Some(30_000)) }
+    let wait = limit_wait(reply, now)
+    if wait > 0 { Memory.block("anilist", now + std.num.max<i64>(1000, wait)) }
+    let answer = (try std.json.Value.parse_bytes(reply.body)).ok()
+    if !reply.is_ok() {
+        let why = match answer { .Some(a) => first_error(a) ?? "AniList returned HTTP ${reply.status}", .None => "AniList returned an invalid response (HTTP ${reply.status})" }
+        if reply.status != 403 && reply.status != 429 && reply.status < 500 { fail anilist_down(why, 502, .None) }
+        let cool = match reply.retry_after_secs() { .Some(s) => s.to_i64() * 1000, .None => if reply.status == 403 { 300_000 } else { 30_000 } }
+        Memory.block("anilist", now + std.num.max<i64>(1000, cool))
+        fail anilist_down(why, 503, .Some(cool))
+    }
+    let .Some(a) = answer else { fail anilist_down("AniList returned an invalid response", 502, .None) }
+    let .Some(data) = a.get_view("data") else { fail anilist_down(first_error(a) ?? "AniList response did not include data", 502, .None) }
+    if data.is_null() { fail anilist_down(first_error(a) ?? "AniList response did not include data", 502, .None) }
+    data.to_owned()
+}
+
+@derive(std.Json)
+priv struct OneMedia { @std.Json(rename: "Media") media: Media }
+@derive(std.Json)
+priv struct MediaPage { media: Vec<Media> }
+@derive(std.Json)
+priv struct PageData { @std.Json(rename: "Page") page: MediaPage }
+
+priv fn search_anilist(q: str) -> str needs { Web, Memory, std.sys.Clock } fails { SiteDown } {
+    let key = "search:${std.text.lower(q)}"
+    // Someone may be asking the same thing already. Their answer will do.
+    while !Memory.begin(key) { std.sys.Clock.sleep(std.time.millis(20)) }
+    defer Memory.end(key)
+    if Memory.kept(key, now_ms()) is .Some(saved) { return saved.clone() }
+    let query = "query ($$search: String!) { Page(page: 1, perPage: 8) { media(search: $$search, type: ANIME, sort: SEARCH_MATCH) { $MEDIA_FIELDS } } }"
+    let data = ask_anilist(query, "{\"search\":${std.json.encode(q)}}", "")?
+    let found = (try std.json.decode<PageData>(data.encode())).ok() ?? fail anilist_down("AniList returned an invalid response", 502, .None)
+    let out: Vec<Media> = []
+    for m in found.page.media { out.push(clean_media(m)) }
+    let text = std.json.encode(out)
+    let now = now_ms()
+    Memory.keep(key, text, now, now + 300_000)
+    text
+}
+
+pub fn fetch_media(provider: str, id: i64, site: Site, fresh: bool) -> Media needs { Web, Memory, sql.Db, std.sys.Clock, std.sys.Stdio } fails { SiteDown, sql.Error } {
+    if provider == "tvmaze" { return fetch_tvmaze(id)? }
+    let data = ask_anilist("query ($$id: Int!) { Media(id: $$id, type: ANIME) { $MEDIA_FIELDS } }", "{\"id\":$id}", "")?
+    let found = (try std.json.decode<OneMedia>(data.encode())).ok() ?? fail anilist_down("AniList returned an invalid response", 502, .None)
+    fill_episodes(clean_media(found.media), site, fresh)?
+}
+
+pub fn search_reply(r: Request) -> Reply needs { Web, Memory, std.sys.Clock } fails { Refused, SiteDown } {
+    let q = std.text.trim(r.param("q") ?? "")
+    if js_len(q) < 2 { fail refused(400, "Search must be at least 2 characters") }
+    if r.param("provider") == .Some("tvmaze") { return Reply.json(search_tvmaze(q)?) }
+    Reply { status: 200, headers: [("content-type", "application/json;charset=utf-8")], body: .Bytes(std.bytes.of_str(search_anilist(q)?)) }
+}

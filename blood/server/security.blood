@@ -1,7 +1,7 @@
 /// Who may ask, and the headers every reply carries.
 namespace nanime.server
 
-pub struct Site { pub database: str, pub media: str, pub media_root: str, pub dist: str, pub origin: str, pub secure_cookies: bool, pub trust_proxy: bool, pub release_dir: str, pub dummy_hash: str, pub program: str, pub qbit: Qbit }
+pub struct Site { pub database: str, pub media: str, pub media_root: str, pub dist: str, pub origin: str, pub secure_cookies: bool, pub trust_proxy: bool, pub release_dir: str, pub dummy_hash: str, pub program: str, pub qbit: Qbit, pub episode_names: bool, pub old_matches: str }
 
 priv const POLICY: str = "default-src 'self'; base-uri 'none'; connect-src 'self'; form-action 'self'; frame-ancestors 'none'; img-src 'self' data: blob: https:; media-src 'self' blob:; object-src 'none'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; worker-src 'self' blob:"
 

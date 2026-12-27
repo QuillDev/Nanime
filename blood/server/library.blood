@@ -133,10 +133,9 @@ pub fn library_status() -> Reply needs { Scans, sql.Db } fails { sql.Error } {
     Reply.json(LibraryStatus { count, scanned_at: at, scanning: Scans.scanning(0) })
 }
 
-pub fn list_reply(site: Site) -> Reply needs { Scans, sql.Db, std.sys.Fs, std.sys.Clock } fails { sql.Error, std.sys.IoError } {
+pub fn list_reply(site: Site) -> Reply needs { Chores, Scans, sql.Db, std.sys.Fs, std.sys.Clock } fails { sql.Error, std.sys.IoError } {
     let .Some(last) = last_scan()? else { return Reply.json(scan(site)?.videos) }
-    // One request pays for a stale list. The others keep getting the saved one.
-    if now_ms() - last.last_scanned_at >= 60_000 && !Scans.scanning(0) { return Reply.json(scan(site)?.videos) }
+    if now_ms() - last.last_scanned_at >= 60_000 && !Scans.scanning(0) { Chores.ask(.Rescan) }
     Reply.json(saved_videos(site)?)
 }
 

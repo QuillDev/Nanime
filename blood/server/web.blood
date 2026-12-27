@@ -1,0 +1,117 @@
+/// Requests to other sites, and what this process remembers about them.
+namespace nanime.server
+
+pub shareable service Web {
+    /// The whole reply, or None when the site couldn't be reached in time. Redirects aren't followed.
+    fn send(request: http.ClientRequest) -> Option<http.ClientResponse>
+}
+pub layer Web.Live: Web needs { nako_tls.C, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup } {
+    fn send(request: http.ClientRequest) -> Option<http.ClientResponse> { provide { nako_tls.OpenSsl() } { (try nako_tls.ask(request)).ok() } }
+}
+
+pub fn web_request(method: http.Method, url: str, timeout_ms: u64) -> http.ClientRequest {
+    let r = http.ClientRequest.new(method, url).with_timeout(http.ClientTimeout { connect_ms: std.num.min<u64>(timeout_ms, 10_000), headers_ms: timeout_ms, total_ms: timeout_ms, idle_ms: timeout_ms }).with_max_response_bytes(16_000_000)
+    with_headers(r, [("accept", "application/json"), ("user-agent", "Nanime")])
+}
+/// Leaves out a header that isn't valid.
+pub fn with_headers(move r: http.ClientRequest, headers: [(str, str)]) -> http.ClientRequest {
+    for h in headers { http.ClientHeaders.set(mut r.headers, h.0, h.1) ?? () }
+    r
+}
+
+/// Another site failed. The app shows `why` and waits before trying again.
+pub struct SiteDown { pub source: str, pub why: str, pub status: u16, pub retry: Option<i64> }
+
+@derive(std.Json)
+priv struct DownView { source: str, message: str, @std.Json(rename: "retryAfterSeconds") retry: Option<i64> }
+
+pub fn SiteDown.reply(d: SiteDown) -> Reply {
+    let r = Reply.json_as(d.status, DownView { source: d.source.clone(), message: d.why.clone(), retry: d.retry })
+    if d.source != "anilist" { return r }
+    let quiet = r.with("cache-control", "no-store")
+    if d.retry is .Some(s) { quiet.with("retry-after", "$s") } else { quiet }
+}
+
+@derive(std.Json)
+pub struct Refreshing {
+    pub state: str = "idle", pub total: i64 = 0, pub completed: i64 = 0, pub failed: i64 = 0
+    @std.Json(rename: "startedAt") pub started_at: Option<i64> = .None
+    @std.Json(rename: "completedAt") pub completed_at: Option<i64> = .None
+    pub error: Option<str> = .None
+}
+
+pub struct Kept { pub value: str, pub until: i64 }
+pub struct Remembered { pub busy: Map<str, bool>, pub blocked: Map<str, i64>, pub said: Map<str, bool>, pub kept: Map<str, Kept>, pub asked: Vec<i64>, pub refreshing: Refreshing }
+
+/// Forgotten on restart.
+pub shareable service Memory {
+    /// Claims `key`. False while someone else holds it.
+    fn begin(key: str) -> bool
+    fn end(key: str)
+    /// Until when `key` may not be tried, or 0.
+    fn blocked(key: str) -> i64
+    fn block(key: str, until: i64)
+    fn unblock(key: str)
+    /// True the first time only.
+    fn first(key: str) -> bool
+    fn kept(key: str, now: i64) -> Option<str>
+    fn keep(key: str, value: str, now: i64, until: i64)
+    /// Counts a request to AniList, or says when the next one may go.
+    fn admit(now: i64) -> Option<i64>
+    fn refreshing() -> Refreshing
+    fn set_refreshing(r: Refreshing)
+}
+pub layer Memory.Live: Memory {
+    let state: std.sync.Mutex<Remembered> = std.sync.Mutex.new(Remembered { busy: Map.new(), blocked: Map.new(), said: Map.new(), kept: Map.new(), asked: [], refreshing: Refreshing {} })
+
+    fn begin(key: str) -> bool { state.with { mut s => if s.busy.contains(key) { false } else { s.busy.insert(key.clone(), true); true } } }
+    fn end(key: str) { state.with { mut s => let _ = s.busy.remove(key) } }
+    fn blocked(key: str) -> i64 { state.with { mut s => s.blocked.lookup(key) ?? 0 } }
+    fn block(key: str, until: i64) { state.with { mut s => let now = s.blocked.lookup(key) ?? 0; s.blocked.insert(key.clone(), std.num.max(now, until)) } }
+    fn unblock(key: str) { state.with { mut s => let _ = s.blocked.remove(key) } }
+    fn first(key: str) -> bool { state.with { mut s => if s.said.contains(key) { false } else { s.said.insert(key.clone(), true); true } } }
+    fn kept(key: str, now: i64) -> Option<str> { state.with { mut s => match s.kept.get_view(key) { .Some(k) => if k.until > now { Option<str>.Some(k.value.clone()) } else { Option<str>.None }, .None => Option<str>.None } } }
+    fn keep(key: str, value: str, now: i64, until: i64) { state.with { mut s => add_kept(mut s.kept, key, value, now, until) } }
+    fn admit(now: i64) -> Option<i64> { state.with { mut s => admit_request(mut s.asked, now) } }
+    fn refreshing() -> Refreshing { state.with { mut s => s.refreshing.clone() } }
+    fn set_refreshing(r: Refreshing) { state.with { mut s => s.refreshing = r.clone() } }
+}
+
+priv fn add_kept(mut all: Map<str, Kept>, key: str, value: str, now: i64, until: i64) {
+    if all.len() >= 200 {
+        for k in all.keys() { if all.len() >= 200 || (all.get_view(k) is .Some(old) && old.until <= now) { let _ = all.shift_remove(k) } }
+    }
+    all.insert(key.clone(), Kept { value: value.clone(), until })
+}
+
+/// AniList allows 30 requests a minute. This stays under it.
+priv fn admit_request(mut asked: Vec<i64>, now: i64) -> Option<i64> {
+    asked.retain { at => at > now - 60_000 }
+    if asked.len() >= 25 { return .Some(asked[0] + 60_000) }
+    asked.push(now)
+    .None
+}
+
+test "the 26th request in a minute waits for the first to age out" {
+    let asked: Vec<i64> = []
+    for i in 0..25 { assert admit_request(mut asked, 1000 + i.to_i64()).is_none() }
+    assert admit_request(mut asked, 2000) == .Some(61_000)
+    assert admit_request(mut asked, 61_000).is_none()
+}
+
+/// Work done after the reply.
+pub enum Chore { RefreshMetadata, Rescan }
+
+pub shareable service Chores {
+    fn ask(chore: Chore)
+    /// Waits for the next one. None once the server is stopping.
+    fn next() -> Option<Chore>
+    fn stop()
+    fn stopping() -> bool
+}
+pub layer Chores.Queue(line: std.sync.Channel<Chore>): Chores {
+    fn ask(chore: Chore) { let _ = line.send(chore.clone()) }
+    fn next() -> Option<Chore> { (try line.recv()).ok() }
+    fn stop() { line.close() }
+    fn stopping() -> bool { line.is_closed() }
+}
