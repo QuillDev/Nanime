@@ -1,0 +1,271 @@
+/// Moves that survive a crash. Each step is written down before and after it happens, and an entry is first taken
+/// into a private folder and checked there, so nothing is moved or removed without proof of what it is.
+namespace nanime.server
+
+/// "mkdir", "rmdir", "move-file" or "move-folder".
+@derive(std.Json, std.Eq)
+pub struct Step { pub kind: str, pub from: Option<str>, pub to: str, @std.Json(omit_empty: true) pub id: Option<str> = .None }
+/// How far a step got. `stage` is its name in the private folder.
+@derive(std.Json, std.Eq)
+pub struct Mark { pub state: str, pub created: Option<str>, @std.Json(omit_empty: true) pub stage: Option<str> = .None }
+
+priv struct Place { stage: Anchor, source: Anchor, target: Anchor, slot: str }
+
+priv fn changed_entry() -> Refused { refused(409, "An entry changed while the operation was running. Nothing was overwritten; recovery may be required.") }
+priv fn Step.moves(s: Step) -> bool { s.from.is_some() }
+priv fn Step.is_dir(s: Step) -> bool { s.kind != "move-file" }
+priv fn Step.source(s: Step) -> str { s.from.clone() ?? s.to.clone() }
+
+/// Whether `st` is the very entry `id` names. Hard links carry a suffix after `~`.
+pub fn same_entry(id: str, st: std.sys.Stat) -> bool { id.split("~")[0] == entry_id(st) }
+priv fn matches(id: Option<str>, st: Option<std.sys.Stat>, dir: bool) -> bool {
+    if id is .Some(i) && st is .Some(s) { same_entry(i, s) && (if dir { s.kind is .Dir } else { s.kind is .File }) } else { false }
+}
+
+priv fn open_place(root: str, step: Step, slot: str, mut held: Vec<Anchor>) -> Place needs { C, std.sys.Fs } fails { Refused } {
+    let base = anchor_root(root)?
+    held.push(base.clone())
+    let stage = private_stage(base)?
+    held.push(stage.clone())
+    let source = base.parent_of(step.source())?
+    held.push(source.clone())
+    let target = base.parent_of(step.to)?
+    held.push(target.clone())
+    Place { stage, source, target, slot: slot.clone() }
+}
+
+priv fn check_all(held: Vec<Anchor>) needs { std.sys.Fs } fails { Refused } { for a in held { a.check()? } }
+
+priv fn Place.put(p: Place, to: Anchor, name: str) needs { C, std.sys.Fs } fails { Refused } { p.stage.rename(p.slot, to, name)? }
+
+/// Takes an entry first and looks at it afterwards. The wrong one is put straight back.
+priv fn Place.capture(p: Place, from: Anchor, name: str, id: Option<str>, dir: bool) needs { C, std.sys.Fs } fails { Refused } {
+    from.rename(name, p.stage, p.slot)?
+    if !matches(id, p.stage.stat(p.slot)?, dir) { p.put(from, name)?; fail changed_entry() }
+}
+
+/// Saves how far step `i` got. The list in memory changes first, so a failed write still leaves it to undo from.
+priv fn note(operation: str, mut marks: Vec<Option<Mark>>, i: u64, state: str, created: Option<str>, slot: str) needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    marks[i] = .Some(Mark { state: state.clone(), created: created.clone(), stage: .Some(slot.clone()) })
+    let _ = sql"UPDATE library_file_operations SET progress = ${std.json.encode(marks)}, updated_at = ${now_ms()} WHERE id = $operation".exec()?
+}
+
+priv fn perform(root: str, step: Step, operation: str, mut marks: Vec<Option<Mark>>, i: u64) needs { C, sql.Db, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Refused, sql.Error, std.os.Errno } {
+    verify_step(root, step)?
+    let slot = uuid_from(std.sys.Random.bytes(16)?)
+    let held: Vec<Anchor> = []
+    defer close_all(held)
+    let p = open_place(root, step, slot, mut held)?
+    note(operation, mut marks, i, "started", .None, slot)?
+    if step.kind == "mkdir" {
+        if !p.stage.make_dir(slot, 0x1ed)? { fail changed_entry() } // 0755
+        let made = p.stage.stat(slot)? ?? fail changed_entry()
+        let id: Option<str> = .Some(entry_id(made))
+        note(operation, mut marks, i, "started", id, slot)?
+        p.put(p.target, base_name(step.to))?
+        note(operation, mut marks, i, "done", id, slot)?
+    } else {
+        let name = base_name(step.source())
+        // Only avoids taking an entry already known to be wrong. `capture` is what decides.
+        if !matches(step.id, p.source.stat(name)?, step.is_dir()) { fail changed_entry() }
+        p.capture(p.source, name, step.id, step.is_dir())?
+        note(operation, mut marks, i, "started", step.id, slot)?
+        if step.kind == "rmdir" {
+            // The empty folder stays in private storage, so it can be put back.
+            if !p.stage.is_empty(slot)? { p.put(p.source, name)?; fail refused(409, "The folder is not empty.") }
+        } else { p.put(p.target, base_name(step.to))? }
+        note(operation, mut marks, i, "done", step.id, slot)?
+    }
+    check_all(held)?
+}
+
+/// Undoes a step whose entry still waits under its own name. None when nothing waits there.
+priv fn undo_staged(p: Place, step: Step, mark: Mark) -> Option<bool> needs { C, std.sys.Fs } fails { Refused } {
+    let .Some(st) = p.stage.stat(p.slot)? else { return .None }
+    if step.kind == "mkdir" {
+        if !(st.kind is .Dir) || !p.stage.is_empty(p.slot)? { return .Some(false) }
+        if mark.created.is_some() && !matches(mark.created, .Some(st), true) { return .Some(false) }
+        p.stage.discard(p.slot, true)?
+        return .Some(true)
+    }
+    // Whatever was taken goes back, even if it was the wrong entry.
+    p.put(p.source, base_name(step.source()))?
+    .Some(matches(step.id, .Some(st), step.is_dir()))
+}
+
+/// Finishes an undo that was itself cut off.
+priv fn undo_captured(p: Place, step: Step, mark: Mark) -> Option<bool> needs { C, std.sys.Fs } fails { Refused } {
+    let .Some(st) = p.stage.stat(p.slot)? else { return .None }
+    let name = base_name(step.to)
+    if step.kind == "mkdir" {
+        if !matches(mark.created, .Some(st), true) || !p.stage.is_empty(p.slot)? { p.put(p.target, name)?; return .Some(false) }
+        p.stage.discard(p.slot, true)?
+        return .Some(true)
+    }
+    if step.kind == "rmdir" {
+        if !(st.kind is .Dir) { return .Some(false) }
+        p.put(p.target, name)?
+        return .Some(true)
+    }
+    let dir = step.is_dir()
+    let from = base_name(step.source())
+    if matches(step.id, p.source.stat(from)?, dir) {
+        let id = if dir { mark.created.clone() } else { step.id.clone() }
+        if !matches(id, .Some(st), dir) || (dir && !p.stage.is_empty(p.slot)?) { p.put(p.target, name)?; return .Some(false) }
+        p.stage.discard(p.slot, dir)?
+        return .Some(true)
+    }
+    if !matches(step.id, .Some(st), dir) { p.put(p.target, name)?; return .Some(false) }
+    p.put(p.source, from)?
+    .Some(true)
+}
+
+/// Takes back an empty folder this step made. False when it isn't that folder or isn't empty.
+priv fn undo_made(p: Place, name: str, id: Option<str>) -> bool needs { C, std.sys.Fs } fails { Refused } {
+    p.capture(p.target, name, id, true)?
+    if !p.stage.is_empty(p.slot)? { p.put(p.target, name)?; return false }
+    p.stage.discard(p.slot, true)?
+    true
+}
+
+priv fn undo_move(p: Place, step: Step, mark: Mark) -> bool needs { C, std.sys.Fs } fails { Refused } {
+    let dir = step.is_dir()
+    let from = base_name(step.source())
+    let name = base_name(step.to)
+    let source = p.source.stat(from)?
+    let target = p.target.stat(name)?
+    if !matches(step.id, source, dir) {
+        if source.is_some() || !matches(step.id, target, dir) { return false }
+        p.capture(p.target, name, step.id, dir)?
+        p.put(p.source, from)?
+        return true
+    }
+    let .Some(there) = target else { return true }
+    if !dir {
+        // Older versions moved a file by linking it first.
+        if !matches(step.id, target, false) { return true }
+        p.capture(p.target, name, step.id, false)?
+        p.stage.discard(p.slot, false)?
+        return true
+    }
+    if mark.created == step.id { return true }
+    if !matches(mark.created, target, true) { return !(there.kind is .Dir && mark.created.is_none()) }
+    undo_made(p, name, mark.created)?
+}
+
+priv fn undo_step(root: str, step: Step, mark: Mark) -> bool needs { C, std.sys.Fs } fails { Refused } {
+    verify_step(root, step)?
+    let slot = mark.stage.clone() ?? token_hash(std.json.encode(step))
+    let held: Vec<Anchor> = []
+    defer close_all(held)
+    let p = open_place(root, step, slot, mut held)?
+    let done: Option<bool> = if mark.stage.is_some() { undo_staged(p, step, mark)? } else { .None }
+    if done.is_none() {
+        // What an undo takes gets a name of its own, so a crash here can still tell the two apart.
+        let back = Place { slot: "$slot-back", ..p.clone() }
+        done = undo_captured(back, step, mark)?
+        if done.is_none() {
+            let there = p.target.stat(base_name(step.to))?
+            done = .Some(if step.kind == "mkdir" {
+                if there.is_none() { true } else if !matches(mark.created, there, true) { false } else { undo_made(back, base_name(step.to), mark.created)? }
+            } else if step.kind == "rmdir" {
+                if there.is_some() { matches(step.id, there, true) } else { let _ = p.stage.make_dir(back.slot, 0x1ed)?; back.put(p.target, base_name(step.to))?; true }
+            } else { undo_move(back, step, mark)? })
+        }
+    }
+    check_all(held)?
+    done ?? false
+}
+
+/// Undoes steps, last first. Stops at the first it can't be sure of, since earlier ones may depend on it.
+pub fn undo_all(root: str, steps: Vec<Step>, marks: Vec<Option<Mark>>) -> bool needs { C, std.sys.Fs } {
+    for n in 0..steps.len() {
+        let i = steps.len() - 1 - n
+        if marks[i] is .Some(m) { if !(undo_step(root, steps[i], m) ?? false) { return false } }
+    }
+    true
+}
+
+/// Neither the library nor any folder on the way may be a link.
+priv fn verify_step(root: str, step: Step) needs { std.sys.Fs } fails { Refused } {
+    let changed = "changed while the operation was running. Nothing was overwritten."
+    if (std.sys.Fs.resolve(root) ?? "") != root { fail refused(409, "“Library root” $changed") }
+    let paths: Vec<str> = [step.source(), step.to.clone()]
+    for path in paths {
+        let parts = path.split("/")
+        for part in parts { if part == "" || part == "." || part == ".." || part.contains("\\") || part.contains("\0") { fail refused(409, "“$path” $changed") } }
+        for n in 1..parts.len() {
+            let above = std.text.join(parts.slice(0, n), "/")
+            let st = std.sys.Fs.stat("$root/$above") ?? fail refused(409, "“$above” $changed")
+            if !(st.kind is .Dir) { fail refused(409, "“$above” $changed") }
+        }
+    }
+}
+
+pub struct Failed { pub status: u16, pub why: str, pub undone: bool }
+
+/// Runs every step, or undoes the ones that ran. Returns how each went.
+pub fn run_steps(root: str, operation: str, steps: Vec<Step>) -> Vec<Option<Mark>> needs { C, sql.Db, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Failed } {
+    let marks: Vec<Option<Mark>> = []
+    for _ in steps { marks.push(.None) }
+    for i in 0..steps.len() {
+        let failure: Option<Refused> = try { perform(root, steps[i], operation, mut marks, i)?; .None } catch {
+            Refused { status, why } => .Some(Refused { status, why }),
+            _ => .Some(refused(500, "The change couldn't be recorded")),
+        }
+        if failure is .Some(f) { fail Failed { status: f.status, why: f.why.clone(), undone: undo_all(root, steps, marks) } }
+    }
+    marks
+}
+
+/// The step that undoes `s`. None for a folder whose identity was never saved.
+pub fn inverse(s: Step, made: Option<str>) -> Option<Step> {
+    if s.kind == "mkdir" { return if made.is_some() { .Some(Step { kind: "rmdir", from: .None, to: s.to.clone(), id: made.clone() }) } else { .None } }
+    if s.kind == "rmdir" { return .Some(Step { kind: "mkdir", from: .None, to: s.to.clone() }) }
+    .Some(Step { kind: s.kind.clone(), from: .Some(s.to.clone()), to: s.source(), id: s.id.clone() })
+}
+
+@derive(sql.Row)
+priv struct OperationRow { id: str, steps: str, progress: Option<str> }
+
+/// How far each step got. Operations from before progress was saved count every step as started.
+pub fn read_marks(progress: Option<str>, count: u64) -> Option<Vec<Option<Mark>>> {
+    let out: Vec<Option<Mark>> = []
+    let .Some(text) = progress else {
+        for _ in 0..count { out.push(.Some(Mark { state: "started", created: .None })) }
+        return .Some(out)
+    }
+    let saved = std.json.decode<Vec<Option<Mark>>>(text) ?? return .None
+    for i in 0..count { out.push(if i < saved.len() { saved[i].clone() } else { .None }) }
+    .Some(out)
+}
+
+pub fn mark_operation(id: str, status: str, error: Option<str>, now: i64) needs { sql.Db } fails { sql.Error } {
+    let _ = sql"UPDATE library_file_operations SET status = $status, error = $error, updated_at = $now WHERE id = $id".exec()?
+}
+
+/// Rolls back whatever a stopped server left half done.
+pub fn recover_operations(root: str) needs { C, sql.Db, std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { sql.Error } {
+    for row in sql"SELECT id, steps, progress FROM library_file_operations WHERE status IN ('pending', 'recovery-required') ORDER BY created_at, id".query_as<OperationRow>()? {
+        let steps = (try std.json.decode<Vec<Step>>(row.steps)).ok()
+        let ok = false
+        if steps is .Some(list) && read_marks(row.progress, list.len()) is .Some(marks) { ok = undo_all(root, list, marks) }
+        if ok { mark_operation(row.id, "rolled-back", .Some("Interrupted before it finished; rolled back on startup."), now_ms())?; continue }
+        mark_operation(row.id, "recovery-required", .Some("Interrupted and could not be rolled back automatically."), now_ms())?
+        std.sys.Stdio.eprintln("Library file operation ${row.id} needs manual recovery; see library_file_operations.steps and progress")
+    }
+}
+
+test "undoing a step names the entry it moved, and never a folder it can't identify" {
+    let moved = Step { kind: "move-file", from: .Some("a.mkv"), to: "b/a.mkv", id: .Some("x") }
+    assert inverse(moved, .None) == .Some(Step { kind: "move-file", from: .Some("b/a.mkv"), to: "a.mkv", id: .Some("x") })
+    let made = Step { kind: "mkdir", from: .None, to: "New" }
+    assert inverse(made, .None).is_none() && inverse(made, .Some("x")) == .Some(Step { kind: "rmdir", from: .None, to: "New", id: .Some("x") })
+}
+
+test "steps are saved as the older server saved them" {
+    assert std.json.encode(Step { kind: "mkdir", from: .None, to: "New" }) == r#"{"kind":"mkdir","from":null,"to":"New"}"#
+    let marks = read_marks(.Some(r#"[{"state":"done","created":null},null]"#), 3) ?? []
+    assert marks.len() == 3 && marks[0].is_some() && marks[1].is_none() && marks[2].is_none()
+    assert read_marks(.None, 1) == .Some([.Some(Mark { state: "started", created: .None })])
+}
