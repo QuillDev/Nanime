@@ -1,0 +1,284 @@
+/// Watching together. The first routes are for clients from before parties had members.
+namespace nanime.server
+
+priv const HOST_TIMEOUT_MS: i64 = 15_000
+priv const HOST_GRACE_MS: i64 = 30_000
+priv const IDLE_MS: i64 = 86_400_000
+
+@derive(sql.Row)
+priv struct Room { id: str, rel: str, position: f64, paused: bool, rate: f64, updated_at: i64, host_member_id: Option<str>, generation: i64, active_at: i64 }
+@derive(sql.Row)
+priv struct Member { id: str, user_id: i64, connection_id: str, incarnation: i64, seen_at: i64, left_at: Option<i64> }
+@derive(sql.Row)
+priv struct MemberName { id: str, username: str }
+
+@derive(std.Json)
+priv struct RoomView { id: str, rel: Option<str>, position: f64, paused: bool, rate: f64, @std.Json(rename: "updatedAt") updated_at: i64, @std.Json(rename: "serverTime") server_time: i64 }
+@derive(std.Json)
+priv struct ListedMember { id: str, name: str, @std.Json(rename: "isHost") is_host: bool, @std.Json(rename: "isSelf") is_self: bool }
+@derive(std.Json)
+priv struct PartyView {
+    id: str, rel: Option<str>, position: f64, paused: bool, rate: f64
+    @std.Json(rename: "updatedAt") updated_at: i64
+    @std.Json(rename: "serverTime") server_time: i64
+    @std.Json(rename: "isHost") is_host: bool
+    generation: i64
+    @std.Json(rename: "hostName") host_name: Option<str>
+    members: u64
+    @std.Json(rename: "memberList") list: Vec<ListedMember>
+}
+
+@derive(std.Json)
+pub struct Seat { @std.Json(rename: "memberToken") pub token: str, @std.Json(rename: "connectionId") pub connection: str, pub incarnation: i64 }
+@derive(std.Json)
+priv struct CreateBody { rel: std.json.Value, position: f64, paused: bool, rate: f64, member: Option<Seat> }
+@derive(std.Json)
+priv struct UpdateBody { @std.Json(rename: "hostToken") host_token: str, position: f64, paused: bool, rate: f64 }
+@derive(std.Json)
+priv struct HostBody { @std.Json(rename: "hostToken") host_token: str }
+@derive(std.Json)
+priv struct PartyBody { rel: std.json.Value, position: f64, paused: bool, rate: f64, generation: i64 }
+@derive(std.Json)
+priv struct GenerationBody { generation: i64 }
+@derive(std.Json)
+priv struct RemoveBody { generation: i64, @std.Json(rename: "memberId") member: str }
+@derive(std.Json)
+priv struct Created { id: str, @std.Json(rename: "hostToken") host_token: str }
+@derive(std.Json)
+priv struct Ended { ended: bool }
+@derive(std.Json)
+priv struct Left { left: bool }
+@derive(std.Json)
+priv struct Removed { removed: bool }
+
+pub fn valid_playback(position: f64, rate: f64) -> bool { position >= 0.0 && position <= 604_800.0 && rate >= 0.25 && rate <= 4.0 }
+priv fn valid_seat(s: Seat) -> bool { js_len(s.token) == 43 && js_len(s.connection) == 36 && s.incarnation >= 1 && s.incarnation <= 9_007_199_254_740_991 }
+
+/// What a request says is playing: a path, or "" for nothing.
+priv fn media_in(v: std.json.Value) -> str fails { Refused } {
+    if v.is_null() { return "" }
+    let rel = v.as_str() ?? fail invalid()
+    if rel == "" || js_len(rel) > 4096 { fail invalid() }
+    rel
+}
+
+priv const ROOM: str = "id, rel, position, paused, rate, updated_at, host_member_id, generation, active_at"
+priv const MEMBER: str = "id, user_id, connection_id, incarnation, seen_at, left_at"
+
+priv fn room_by(id: str) -> Option<Room> needs { sql.Db } fails { sql.Error } { sql"SELECT ${sql.frag(ROOM)} FROM watch_together WHERE id = $id".query_opt<Room>()? }
+priv fn member_by(room: str, token: str) -> Option<Member> needs { sql.Db } fails { sql.Error } {
+    let hash = token_hash(token)
+    sql"SELECT ${sql.frag(MEMBER)} FROM watch_together_members WHERE room_id = $room AND token_hash = $hash".query_opt<Member>()?
+}
+/// The member behind a request, unless they left or another tab took over.
+priv fn seated(room: str, user: i64, s: Seat) -> Option<Member> needs { sql.Db } fails { sql.Error } {
+    let .Some(m) = member_by(room, s.token)? else { return .None }
+    if m.left_at.is_none() && m.user_id == user && m.connection_id == s.connection && m.incarnation == s.incarnation { .Some(m.clone()) } else { .None }
+}
+
+/// Where playback has reached. It runs on for at most five seconds without word from the host.
+pub fn held_position(position: f64, paused: bool, rate: f64, age_ms: i64) -> f64 {
+    if paused { position } else { position + std.num.clamp(age_ms, 0, 5000).to_f64() / 1000.0 * rate }
+}
+
+test "playback runs on for five seconds without its host, and not while paused" {
+    assert held_position(10.0, false, 2.0, 1000) == 12.0 && held_position(10.0, false, 1.0, 60_000) == 15.0
+    assert held_position(10.0, true, 1.0, 1000) == 10.0 && held_position(10.0, false, 1.0, -5) == 10.0
+}
+
+priv fn seat_member(room: str, user: i64, s: Seat, now: i64) -> str needs { sql.Db, std.sys.Random } fails { sql.Error, std.os.Errno } {
+    let id = uuid_from(std.sys.Random.bytes(16)?)
+    let hash = token_hash(s.token)
+    let _ = sql"INSERT INTO watch_together_members (id, room_id, user_id, token_hash, connection_id, incarnation, joined_at, seen_at) VALUES ($id, $room, $user, $hash, ${s.connection}, ${s.incarnation}, $now, $now)".exec()?
+    id
+}
+
+/// A version 4 UUID from 16 random bytes.
+pub fn uuid_from(random: Vec<u8>) -> str {
+    let b = random.clone()
+    b[6] = (b[6] & 0x0f) | 0x40
+    b[8] = (b[8] & 0x3f) | 0x80
+    let h = std.enc.hex_str(b)
+    "${h[..8]}-${h[8..12]}-${h[12..16]}-${h[16..20]}-${h[20..32]}"
+}
+
+test "ids are version 4 UUIDs" { assert uuid_from(Vec.filled(16, 255)) == "ffffffff-ffff-4fff-bfff-ffffffffffff" }
+
+/// Hands the party to whoever has been there longest, paused where it is.
+priv fn hand_over(room: Room, now: i64) needs { sql.Db } fails { sql.Error } {
+    let next = sql"SELECT id FROM watch_together_members WHERE room_id = ${room.id} AND left_at IS NULL AND seen_at >= ${now - HOST_GRACE_MS} ORDER BY joined_at, id LIMIT 1".scalar_opt<str>()?
+    let position = held_position(room.position, room.paused, room.rate, now - room.updated_at)
+    let _ = sql"UPDATE watch_together SET host_member_id = $next, generation = generation + 1, position = $position, paused = 1, updated_at = $now WHERE id = ${room.id}".exec()?
+}
+
+priv fn elect(room: Room, now: i64) needs { sql.Db } fails { sql.Error } {
+    let host = room.host_member_id ?? ""
+    let here = sql"SELECT 1 FROM watch_together_members WHERE id = $host AND left_at IS NULL AND seen_at >= ${now - HOST_GRACE_MS}".scalar_opt<i64>()?
+    if here.is_some() { return }
+    // A host from before parties had members gets time to upgrade.
+    if room.host_member_id.is_none() && room.generation == 1 && room.updated_at >= now - HOST_GRACE_MS { return }
+    hand_over(room, now)?
+}
+
+priv fn view_for(id: str, me: str, now: i64) -> Option<PartyView> needs { sql.Db } fails { sql.Error } {
+    let .Some(room) = room_by(id)? else { return .None }
+    let host = room.host_member_id ?? ""
+    let host_name = sql"SELECT users.username FROM users JOIN watch_together_members m ON users.id = m.user_id WHERE m.id = $host".scalar_opt<str>()?
+    let list: Vec<ListedMember> = []
+    for m in sql"SELECT m.id, users.username FROM watch_together_members m JOIN users ON users.id = m.user_id WHERE m.room_id = $id AND m.left_at IS NULL AND m.seen_at >= ${now - HOST_GRACE_MS} ORDER BY m.joined_at, m.id".query_as<MemberName>()? {
+        list.push(ListedMember { id: m.id.clone(), name: m.username.clone(), is_host: m.id == host, is_self: m.id == me })
+    }
+    let stale = now - room.updated_at > 5000
+    let rel: Option<str> = if room.rel == "" { .None } else { .Some(room.rel.clone()) }
+    .Some(PartyView {
+        id: room.id.clone(), rel, position: if stale { held_position(room.position, room.paused, room.rate, now - room.updated_at) } else { room.position },
+        paused: room.paused || stale, rate: room.rate, updated_at: room.updated_at, server_time: now, is_host: host != "" && host == me, generation: room.generation, host_name, members: list.len(), list,
+    })
+}
+
+priv fn presence(id: str, user: i64, s: Seat, now: i64) -> Option<PartyView> needs { sql.Db, std.sys.Random } fails { sql.Error, std.os.Errno } {
+    let .Some(room) = room_by(id)? else { return .None }
+    if now - room.active_at > IDLE_MS { return .None }
+    if room.host_member_id.is_some() { elect(room, now)? }
+    let me = ""
+    if member_by(id, s.token)? is .Some(m) {
+        if m.left_at.is_some() || m.user_id != user || s.incarnation < m.incarnation { return .None }
+        if s.incarnation == m.incarnation && s.connection != m.connection_id { return .None }
+        if s.incarnation > m.incarnation { let _ = sql"UPDATE watch_together SET generation = generation + 1 WHERE id = $id AND host_member_id = ${m.id}".exec()? }
+        let _ = sql"UPDATE watch_together_members SET connection_id = ${s.connection}, incarnation = ${s.incarnation}, seen_at = $now, joined_at = CASE WHEN seen_at < ${now - HOST_GRACE_MS} THEN $now ELSE joined_at END WHERE id = ${m.id}".exec()?
+        me = m.id.clone()
+    } else { me = seat_member(id, user, s, now)? }
+    if room_by(id)? is .Some(fresh) { elect(fresh, now)? }
+    let _ = sql"UPDATE watch_together SET active_at = $now WHERE id = $id".exec()?
+    view_for(id, me, now)?
+}
+
+priv fn leave(id: str, user: i64, s: Seat, now: i64) -> bool needs { sql.Db } fails { sql.Error } {
+    let .Some(m) = seated(id, user, s)? else { return false }
+    let .Some(room) = room_by(id)? else { return false }
+    let _ = sql"UPDATE watch_together_members SET left_at = $now WHERE id = ${m.id}".exec()?
+    if room.host_member_id == .Some(m.id.clone()) { hand_over(room, now)? }
+    let _ = sql"DELETE FROM watch_together WHERE id = $id AND NOT EXISTS (SELECT 1 FROM watch_together_members WHERE room_id = $id AND left_at IS NULL AND seen_at >= ${now - HOST_GRACE_MS})".exec()?
+    true
+}
+
+/// The member behind the request, with the host checked first.
+priv fn seated_now(id: str, user: i64, s: Seat, now: i64) -> Option<str> needs { sql.Db } fails { sql.Error } {
+    let .Some(m) = seated(id, user, s)? else { return .None }
+    let .Some(room) = room_by(id)? else { return .None }
+    elect(room, now)?
+    .Some(m.id.clone())
+}
+
+priv fn party_action(r: Request, id: str, action: str, user: i64, site: Site) -> Reply needs { sql.Db, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Refused, sql.Error, std.os.Errno } {
+    let known = if action == "party-playback" { r.method is .Put } else { r.method is .Post }
+    if !known { fail refused(405, "Method not allowed") }
+    let s = body_as<Seat>(r)?
+    if !valid_seat(s) { fail invalid() }
+    let now = now_ms()
+    match action {
+        "presence" => {
+            let state = sql.tx_write({ tx => provide { sql.InTx(tx.id()) } { presence(id, user, s, now)? } })?
+            Reply.json(state ?? fail refused(410, "Party unavailable or this tab has been replaced"))
+        }
+        "leave" => Reply.json(Left { left: sql.tx_write({ tx => provide { sql.InTx(tx.id()) } { leave(id, user, s, now)? } })? }),
+        "end" => {
+            let b = body_as<GenerationBody>(r)?
+            if b.generation < 1 { fail invalid() }
+            let ended = sql.tx_write({ tx => provide { sql.InTx(tx.id()) } {
+                let me = seated_now(id, user, s, now)? ?? ""
+                sql"DELETE FROM watch_together WHERE id = $id AND host_member_id = $me AND generation = ${b.generation}".exec()? > 0
+            } })?
+            if !ended { fail refused(403, "Host authority changed") }
+            Reply.json(Ended { ended: true })
+        }
+        "remove" => {
+            let b = body_as<RemoveBody>(r)?
+            if b.generation < 1 || js_len(b.member) != 36 { fail invalid() }
+            let gone = sql.tx_write({ tx => provide { sql.InTx(tx.id()) } {
+                let me = seated_now(id, user, s, now)? ?? ""
+                me != b.member && sql"UPDATE watch_together_members SET left_at = $now WHERE id = ${b.member} AND room_id = $id AND left_at IS NULL AND EXISTS (SELECT 1 FROM watch_together WHERE id = $id AND host_member_id = $me AND generation = ${b.generation})".exec()? == 1
+            } })?
+            if !gone { fail refused(403, "Only the current host can remove another party member") }
+            Reply.json(Removed { removed: true })
+        }
+        _ => {
+            let b = body_as<PartyBody>(r)?
+            let rel = media_in(b.rel)?
+            if !valid_playback(b.position, b.rate) || b.generation < 1 { fail invalid() }
+            if rel != "" && !media_exists(site, rel) { fail refused(404, "Not found") }
+            let state = sql.tx_write({ tx => provide { sql.InTx(tx.id()) } {
+                let me = seated_now(id, user, s, now)? ?? ""
+                let n = sql"UPDATE watch_together SET rel = $rel, position = ${b.position}, paused = ${b.paused}, rate = ${b.rate}, updated_at = $now, active_at = $now WHERE id = $id AND host_member_id = $me AND generation = ${b.generation}".exec()?
+                let shown: Option<PartyView> = if n == 1 { view_for(id, me, now)? } else { .None }
+                shown
+            } })?
+            Reply.json(state ?? fail refused(409, "Host authority changed"))
+        }
+    }
+}
+
+priv fn create_room(r: Request, user: i64, site: Site) -> Reply needs { sql.Db, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Refused, sql.Error, std.os.Errno } {
+    let b = body_as<CreateBody>(r)?
+    let rel = media_in(b.rel)?
+    if !valid_playback(b.position, b.rate) || (b.member is .Some(s) && !valid_seat(s)) { fail invalid() }
+    if rel != "" && !media_exists(site, rel) { fail refused(404, "Not found") }
+    let id = random_token(24)?
+    let host_token = random_token(32)?
+    let hash = token_hash(host_token)
+    let now = now_ms()
+    sql.tx_write({ tx => provide { sql.InTx(tx.id()) } {
+        let _ = sql"DELETE FROM watch_together WHERE (host_member_id IS NULL AND generation = 1 AND (host_id = $user OR updated_at < ${now - HOST_TIMEOUT_MS})) OR active_at < ${now - IDLE_MS}".exec()?
+        let _ = sql"INSERT INTO watch_together (id, host_id, host_token, rel, position, paused, rate, updated_at, active_at) VALUES ($id, $user, $hash, $rel, ${b.position}, ${b.paused}, ${b.rate}, $now, $now)".exec()?
+        if b.member is .Some(s) { let me = seat_member(id, user, s, now)?; let _ = sql"UPDATE watch_together SET host_member_id = $me WHERE id = $id".exec()? }
+    } })?
+    Reply.json(Created { id, host_token }).with("cache-control", "no-store")
+}
+
+priv fn room_view(id: str, now: i64) -> Option<RoomView> needs { sql.Db } fails { sql.Error } {
+    let .Some(room) = room_by(id)? else { return .None }
+    if now - room.updated_at > HOST_TIMEOUT_MS { return .None }
+    let rel: Option<str> = if room.rel == "" { .None } else { .Some(room.rel.clone()) }
+    .Some(RoomView { id: room.id.clone(), rel, position: room.position, paused: room.paused, rate: room.rate, updated_at: room.updated_at, server_time: now })
+}
+
+priv fn is_room_id(id: str) -> bool {
+    for i in 0..id.len() { let c = id.byte(i); if !std.text.is_ascii_alnum(c) && c != '-' && c != '_' { return false } }
+    id.len() == 32
+}
+
+pub fn party_reply(r: Request, user: User, site: Site) -> Reply needs { sql.Db, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Refused, sql.Error, std.os.Errno } {
+    let missing = refused(404, "Not found")
+    if r.path == "/api/watch-together" { if r.method is .Post { return create_room(r, user.id, site)? }; fail missing }
+    let tail = r.path[20..].clone()
+    let parts = tail.split("/")
+    let id = parts[0].clone()
+    if !is_room_id(id) || parts.len() > 2 { fail missing }
+    if parts.len() == 2 {
+        let actions: Vec<str> = ["presence", "leave", "end", "remove", "party-playback"]
+        if !actions.contains(parts[1]) { fail missing }
+        return party_action(r, id, parts[1], user.id, site)?.with("cache-control", "no-store")
+    }
+    let now = now_ms()
+    match r.method {
+        .Get | .Head => Reply.json(room_view(id, now)? ?? fail refused(410, "Session ended or host disconnected")).with("cache-control", "no-store"),
+        .Put => {
+            let b = body_as<UpdateBody>(r)?
+            if !valid_playback(b.position, b.rate) || js_len(b.host_token) != 43 { fail invalid() }
+            // Leaving `rel` out keeps what is playing, null means nothing is.
+            let raw = body_as<std.json.Value>(r)?
+            let rel: Option<str> = match raw.get_view("rel") { .Some(v) => .Some(media_in(v)?), .None => .None }
+            if rel is .Some(p) && p != "" && !media_exists(site, p) { fail missing }
+            let hash = token_hash(b.host_token)
+            let n = sql"UPDATE watch_together SET position = ${b.position}, paused = ${b.paused}, rate = ${b.rate}, updated_at = $now, rel = COALESCE($rel, rel) WHERE id = $id AND host_id = ${user.id} AND host_token = $hash AND host_member_id IS NULL AND updated_at >= ${now - HOST_TIMEOUT_MS}".exec()?
+            if n != 1 { fail refused(403, "Session unavailable") }
+            Reply.json(room_view(id, now)?)
+        }
+        .Delete => {
+            let hash = token_hash(body_as<HostBody>(r)?.host_token)
+            if sql"DELETE FROM watch_together WHERE id = $id AND host_id = ${user.id} AND host_token = $hash AND host_member_id IS NULL".exec()? == 0 { fail refused(403, "Session unavailable") }
+            Reply.json(Ended { ended: true })
+        }
+        _ => fail invalid(),
+    }
+}
