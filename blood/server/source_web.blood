@@ -1,0 +1,153 @@
+/// Web requests made for source plugins. Plugins are other people's code, so they only reach the public internet.
+namespace nanime.server
+
+/// Sites refuse requests that don't look like a browser. This is Firefox: Cloudflare turns away some that claim to be Chrome.
+priv const BROWSER: str = "Mozilla/5.0 (X11; Linux x86_64; rv:144.0) Gecko/20100101 Firefox/144.0"
+priv const MOST_BODY: u64 = 33_554_432
+
+pub bundle Online = { nako_tls.C, http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock }
+
+/// Finds public addresses only, so a name can't point somewhere else between the check and the connection.
+pub layer PublicLookup(open: bool): http.HostLookup needs { http.HostLookup } {
+    fn resolve(host: str) -> Vec<str> fails { http.FetchError } { public_addresses(host, open)? }
+}
+priv fn public_addresses(host: str, open: bool) -> Vec<str> needs { http.HostLookup } fails { http.FetchError } {
+    let found = http.HostLookup.resolve(host)?
+    if found.is_empty() || (!open && found.any({ a => http.is_private(a) })) { fail http.FetchError.NoAddress { host: host.clone() } }
+    found
+}
+
+/// Refuses anything but http and https to a public host.
+pub fn check_public(u: std.url.Url, site: Site) needs { http.HostLookup } fails { Refused } {
+    if u.scheme != "http" && u.scheme != "https" { fail refused(400, "Sources can only use http and https links, not ${u.scheme}:") }
+    if (try public_addresses(u.host, site.source_private)).is_err() { fail refused(400, "Sources can't reach ${u.host}") }
+}
+
+/// Cookies set during one call into a plugin, by host.
+pub struct Jar { hosts: Map<str, Vec<(str, str)>> }
+pub fn Jar.new() -> Jar { Jar { hosts: Map.new() } }
+priv fn Jar.line(j: Jar, host: str) -> Option<str> {
+    let all = j.hosts.lookup(host) ?? return .None
+    if all.is_empty() { .None } else { .Some(std.text.join(["${c.0}=${c.1}" for c in all], "; ")) }
+}
+priv fn Jar.set(mut j: Jar, host: str, name: str, value: str) {
+    let all = j.hosts.lookup(host) ?? []
+    all.retain { c => c.0 != name }
+    all.push((name.clone(), value.clone()))
+    j.hosts.insert(host.clone(), all)
+}
+priv fn Jar.keep(mut j: Jar, host: str, headers: http.ClientHeaders) {
+    for line in headers.get_all("set-cookie") {
+        let pair = line.split(";")[0].clone()
+        let at = pair.find("=") ?? 0
+        if at > 0 { j.set(host, std.text.trim(pair[..at].clone()), std.text.trim(pair[at + 1..].clone())) }
+    }
+}
+pub fn Jar.take_in(mut j: Jar, other: Jar) { for host in other.hosts.keys() { for c in other.hosts.lookup(host) ?? [] { j.set(host, c.0, c.1) } } }
+
+test "a plugin's cookies go back to the host that set them" {
+    let j = Jar.new()
+    let h = http.ClientHeaders.new()
+    h.append("set-cookie", "a=1; Path=/")?
+    h.append("Set-Cookie", "b=x=y")?
+    j.keep("one.example", h)
+    j.set("one.example", "a", "2")
+    assert j.line("one.example") == .Some("b=x=y; a=2") && j.line("two.example").is_none()
+}
+
+pub struct Ask { pub method: str, pub url: str, pub headers: Vec<(str, str)>, pub body: std.json.Value, pub follow: bool, pub timeout_ms: u64, pub most: u64 }
+pub struct Got { pub url: str, pub status: u16, pub headers: http.ClientHeaders, pub body: Vec<u8> }
+
+pub fn simple_ask(url: str, headers: Vec<(str, str)>, timeout_ms: u64, most: u64) -> Ask { Ask { method: "GET", url: url.clone(), headers: headers.clone(), body: .Null, follow: true, timeout_ms, most } }
+
+/// Text as JavaScript's `String` would give it, for the values plugins send.
+pub fn value_text(v: std.json.Value) -> str { match v { .Str(s) => s.clone(), .Null => "", .List { .. } | .Object { .. } => "", _ => v.encode() } }
+
+/// What a body is sent as: its text and the kind it gets when the plugin names none. A map is sent as a form.
+priv fn body_text(body: std.json.Value, kind: str) -> Option<(str, str)> {
+    match body {
+        .Null => .None,
+        .Str(s) => .Some((s.clone(), "text/plain;charset=UTF-8")),
+        _ => {
+            if kind.contains("application/json") { return .Some((body.encode(), kind.clone())) }
+            let fields: Vec<(str, str)> = []
+            if body is .Object { keys, values } { for i in 0..keys.len() { fields.push((keys[i].clone(), value_text(values[i]))) } }
+            .Some((form_text(fields), "application/x-www-form-urlencoded;charset=UTF-8"))
+        }
+    }
+}
+
+test "a plugin's map is sent as a form unless it says json" {
+    let map = std.json.Value.parse("{\"a\":1,\"b\":\"x y\"}")?
+    assert body_text(map, "") == .Some(("a=1&b=x+y", "application/x-www-form-urlencoded;charset=UTF-8"))
+    assert body_text(map, "application/json") is .Some(b) && b.0 == "{\"a\":1,\"b\":\"x y\"}"
+    assert body_text(.Null, "").is_none()
+}
+
+priv fn hop(a: Ask, u: std.url.Url, mut jar: Jar, site: Site) -> http.ClientResponse needs { Online } fails { Refused } {
+    check_public(u, site)?
+    let method: http.Method = match a.method { "GET" => .Get, "HEAD" => .Head, "POST" => .Post, _ => fail refused(400, "Sources can't send ${a.method} requests") }
+    let r = http.ClientRequest.new(method, u.text.split("#")[0].clone()).with_timeout(http.ClientTimeout { connect_ms: std.num.min<u64>(a.timeout_ms, 10_000), headers_ms: a.timeout_ms, total_ms: a.timeout_ms, idle_ms: a.timeout_ms }).with_max_response_bytes(a.most)
+    r = with_headers(r, [("accept", "*/*"), ("user-agent", BROWSER)])
+    if jar.line(u.host) is .Some(c) { r = with_headers(r, [("cookie", c.clone())]) }
+    let kind = ""
+    for h in a.headers {
+        let low = std.text.ascii_lower_str(h.0)
+        if low == "content-type" { kind = h.1.clone() }
+        // These describe the connection, which isn't the plugin's.
+        if low != "host" && low != "connection" && low != "content-length" && low != "transfer-encoding" && low != "accept-encoding" { r = with_headers(r, [h.clone()]) }
+    }
+    if a.method == "POST" && body_text(a.body, kind) is .Some(b) {
+        if kind == "" { r = with_headers(r, [("content-type", b.1.clone())]) }
+        r = r.with_bytes_body(std.bytes.of_str(b.0))
+    }
+    let sent = provide { PublicLookup(site.source_private), nako_tls.OpenSsl() } { try nako_tls.ask(r) }
+    let got = match move sent { .Ok(g) => g, .Err(e) => fail refused(400, if e is .Response { .. } { "A source response was too large" } else { "Couldn't reach ${u.host}" }) }
+    jar.keep(u.host, got.headers)
+    got
+}
+
+/// Sends a request and follows its redirects here, so every address on the way is checked.
+pub fn ask_web(a: Ask, mut jar: Jar, site: Site) -> Got needs { Online } fails { Refused } {
+    let u = std.url.parse(a.url) ?? fail refused(400, "A source asked for an invalid link: ${a.url[..a.url.floor_char_boundary(std.num.min(a.url.len(), 200))]}")
+    let now = a.clone()
+    for _ in 0..=10 {
+        let got = hop(now, u, mut jar, site)?
+        let to = got.header("location")
+        if !a.follow || got.status < 300 || got.status >= 400 || to.is_none() {
+            let body = got.body.clone()
+            // Some sites compress without being asked.
+            if (got.header("content-encoding") ?? "") == "gzip" { body = std.compress.gzip.decompress(body, a.most) ?? fail refused(400, "A source response couldn't be read") }
+            return Got { url: u.text.clone(), status: got.status, headers: got.headers.clone(), body }
+        }
+        u = std.url.resolve(u.text, to ?? "") ?? fail refused(400, "A source sent a broken redirect")
+        // As browsers do: a 303, or a POST answered with 301 or 302, goes on as a GET.
+        if got.status == 303 || (now.method == "POST" && got.status <= 302) { now.method = "GET"; now.body = .Null }
+    }
+    fail refused(400, "A source link redirected too many times")
+}
+
+@derive(std.Json)
+priv struct AskView { method: str, url: str, headers: Map<str, str>, @std.Json(rename: "followRedirects") follow: bool }
+@derive(std.Json)
+priv struct GotView {
+    body: str, headers: Map<str, str>
+    @std.Json(rename: "isRedirect") moved: bool
+    @std.Json(rename: "persistentConnection") lasting: bool
+    @std.Json(rename: "reasonPhrase") reason: str
+    @std.Json(rename: "statusCode") status: u16
+    request: AskView
+}
+
+/// A reply in the shape Mangayomi gives its plugins.
+pub fn Got.view(g: Got, a: Ask) -> str {
+    let headers: Map<str, str> = Map.new()
+    for h in g.headers.entries() {
+        let name = std.text.ascii_lower_str(h.name)
+        let value = std.text.from_utf8_lossy(h.value)
+        headers.insert(name.clone(), if headers.lookup(name) is .Some(was) { "$was, $value" } else { value })
+    }
+    let sent: Map<str, str> = Map.new()
+    for h in a.headers { sent.insert(h.0.clone(), h.1.clone()) }
+    std.json.encode(GotView { body: std.text.from_utf8_lossy(g.body), headers, moved: g.status >= 300 && g.status < 400, lasting: true, reason: http.reason(g.status), status: g.status, request: AskView { method: a.method.clone(), url: g.url.clone(), headers: sent, follow: a.follow } })
+}

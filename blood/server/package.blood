@@ -4,6 +4,7 @@ Package {
     entry: "nanime.server.main"
     deps: [
         Dep { name: "nako_sqlite", source: .Path { path: "../sqlite" }, caps: [.Clock], allow_ffi: true }
+        Dep { name: "nako_quickjs", source: .Path { path: "../quickjs" }, allow_ffi: true }
         Dep { name: "nako_tls", source: .Path { path: "../tls" }, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler], allow_ffi: true }
         Dep { name: "html", source: .Blood }
         Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }

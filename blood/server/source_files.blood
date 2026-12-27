@@ -1,0 +1,85 @@
+/// Turning a source's episode into something to download, when its turn comes, and saving its subtitles.
+namespace nanime.server
+
+priv const PLAIN_VIDEO: str = " .mp4 .mkv .webm .m4v .mov .avi "
+
+pub struct TrackLink { pub url: str, pub label: str }
+pub enum EpisodeFile { Magnet(str), File { url: str, headers: Map<str, str>, format: str, end: str, tracks: Vec<TrackLink> } }
+
+priv fn is_web(url: str) -> bool { let low = std.text.ascii_lower_str(url); low.starts_with("http:") || low.starts_with("https:") }
+
+/// The first video that can be downloaded. Plugins put the preferred quality and audio first.
+priv fn first_video(list: std.json.Value) -> Option<std.json.Value> {
+    for v in items_in(list) { if member(v, "url").as_str() is .Some(u) && (u.starts_with("magnet:") || is_web(u)) { return .Some(v.clone()) } }
+    .None
+}
+
+priv fn track_links(v: std.json.Value) -> Vec<TrackLink> {
+    let out: Vec<TrackLink> = []
+    for t in items_in(v) { if member(t, "file").as_str() is .Some(u) && is_web(u) && out.len() < 20 { out.push(TrackLink { url: u.clone(), label: member(t, "label").as_str() ?? "" }) } }
+    out
+}
+
+/// The end of a link's path, such as `.mp4`.
+priv fn link_end(path: str) -> str { std.text.ascii_lower_str(extension(path[(path.rfind("/") ?? 0)..].clone())) }
+
+pub fn find_episode(source_id: str, episode: str, site: Site) -> EpisodeFile needs { Plugins } fails { Refused, sql.Error } {
+    let s = installed_source(source_id)? ?? fail refused(400, "Its source was removed")
+    let found = run_source(s, "extention.getVideoList(${std.json.encode(episode)})", "finding the episode's video", site)?
+    let none = refused(502, "${s.name} found no video for this episode")
+    let v = first_video(found) ?? fail none
+    let link = member(v, "url").as_str() ?? ""
+    if link.starts_with("magnet:") { return .Magnet(link) }
+    let u = std.url.parse(link) ?? fail none
+    check_public(u, site)?
+    let headers: Map<str, str> = Map.new()
+    if member(v, "headers") is .Object { keys, values } { for i in 0..keys.len() { if values[i] is .Str(text) { headers.insert(keys[i].clone(), text.clone()) } } }
+    let end = link_end(u.path)
+    let hls = end == ".m3u8" || (!listed(PLAIN_VIDEO, end) && is_playlist(u.text, headers, site))
+    .File { url: u.text.clone(), headers, format: if hls { "hls" } else { "file" }, end: if !hls && listed(PLAIN_VIDEO, end) { end } else { ".mp4" }, tracks: track_links(member(v, "subtitles")) }
+}
+
+/// Whether a link that doesn't say starts like a playlist.
+priv fn is_playlist(url: str, headers: Map<str, str>, site: Site) -> bool needs { Online } {
+    let all: Vec<(str, str)> = [(k.clone(), headers.lookup(k) ?? "") for k in headers.keys()]
+    all.push(("range", "bytes=0-15"))
+    let jar = Jar.new()
+    // A whole video in reply is too much to read, and no playlist.
+    let got = (try ask_web(simple_ask(url, all, 20_000, 1_048_576), mut jar, site)).ok() ?? return false
+    std.text.trim_start(std.text.from_utf8_lossy(got.body)).starts_with("#EXTM3U")
+}
+
+priv const LANGUAGES: [(str, str); 19] = [("english", "en"), ("japanese", "ja"), ("spanish", "es"), ("portuguese", "pt"), ("french", "fr"), ("german", "de"), ("italian", "it"), ("arabic", "ar"), ("russian", "ru"), ("indonesian", "id"), ("thai", "th"), ("vietnamese", "vi"), ("korean", "ko"), ("chinese", "zh"), ("turkish", "tr"), ("polish", "pl"), ("hindi", "hi"), ("malay", "ms"), ("dutch", "nl")]
+
+/// What goes before `.srt`: the language a label names, or the label itself.
+priv fn track_suffix(label: str, index: u64) -> str {
+    let low = std.text.lower(label)
+    for l in LANGUAGES { if low.contains(l.0) { return l.1.clone() } }
+    let out = ""
+    for c in low.chars() { if c < 128 && std.text.is_ascii_alnum(c.to_u8()) { out.push_scalar(c) } else if !out.ends_with("-") { out.push("-") } }
+    let slug = std.text.trim_matches(out, "-")
+    if slug == "" { "track-${index + 1}" } else { slug[..std.num.min<u64>(slug.len(), 40)].clone() }
+}
+
+test "a source's video and subtitles are picked and named" {
+    let list = std.json.Value.parse("[{\"url\":\"\"},{\"url\":\"ftp://x\"},{\"url\":\"https://x.example/a\"},{\"url\":\"magnet:?x\"}]")?
+    assert first_video(list) is .Some(v) && member(v, "url") == .Str("https://x.example/a") && first_video(.Null).is_none()
+    assert track_suffix("English (US)", 0) == "en" && track_suffix("Signs & Songs", 0) == "signs-songs" && track_suffix("日本", 2) == "track-3"
+    assert link_end("/a.b/play") == "" && link_end("/x/One.MKV") == ".mkv"
+}
+
+/// Saves each track beside the video as `<episode>.<language>.srt`. One that fails is left out.
+pub fn save_tracks(tracks: Vec<TrackLink>, headers: Map<str, str>, scratch: str, beside: str, site: Site) needs { Online, std.sys.Fs, std.sys.Process } {
+    let all: Vec<(str, str)> = [(k.clone(), headers.lookup(k) ?? "") for k in headers.keys()]
+    for i in 0..tracks.len() {
+        let jar = Jar.new()
+        let got = (try ask_web(simple_ask(tracks[i].url, all, 30_000, 5_242_880), mut jar, site)).ok() ?? continue
+        if got.status < 200 || got.status >= 300 { continue }
+        let raw = "$scratch.$i.subtitle"
+        let made = "$raw.srt"
+        defer { std.sys.Fs.remove(raw) ?? (); std.sys.Fs.remove(made) ?? () }
+        std.sys.Fs.write(raw, got.body.clone()) ?? continue
+        if !run_tool("ffmpeg", ["-nostdin", "-hide_banner", "-loglevel", "error", "-y", "-protocol_whitelist", "file", "-i", raw.clone(), "-c:s", "srt", "-f", "srt", made.clone()], 60_000) { continue }
+        std.sys.Fs.link_os(std.path.OsPath.from_str(made), std.path.OsPath.from_str("$beside.${track_suffix(tracks[i].label, i)}.srt")) ?? ()
+    }
+}

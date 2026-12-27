@@ -1,0 +1,282 @@
+/// Runs one call into a source plugin, in a process of its own that can only talk to us (see quickjs/plugin.c).
+/// It gets web requests, page parsing, crypto, dates and its own settings, and nothing else.
+namespace nanime.server
+
+pub const PLUGIN_MEMORY: u64 = 268_435_456
+priv const MOST_REQUESTS: u64 = 400
+/// Limits on what one call may have us hold for it.
+priv const MOST_MESSAGE: u64 = 67_108_864
+priv const MOST_PAGES: u64 = 67_108_864
+priv const MOST_FOUND: u64 = 4_000_000
+
+pub struct Plugin { pub id: str, pub repo_url: str, pub name: str, pub lang: str, pub version: str, pub icon_url: Option<str>, pub nsfw: bool, pub info: str, pub code: str }
+
+/// What a plugin holds on our side: its pages and the elements it found. One that wasn't found has a key too, to nothing.
+priv struct Held { pages: Vec<Page>, read: u64, found: Vec<Option<(u64, u64)>> }
+
+priv fn Held.keep(mut h: Held, what: Option<(u64, u64)>) -> str { h.found.push(what); "${h.found.len()}" }
+priv fn Held.at(h: Held, key: std.json.Value) -> Option<(u64, u64)> { let k = key.as_u64() ?? 0; if k == 0 || k > h.found.len() { .None } else { h.found[k - 1] } }
+
+priv fn quoted_attr(all: str, name: str) -> str {
+    let mark = "$name=\""
+    let from: u64 = 0
+    while (try all.find_from(mark, from)) is .Ok(at) {
+        let start = at + mark.len()
+        let end = all.find_from("\"", start) ?? return ""
+        if end > start { return all[start..end].clone() }
+        from = start
+    }
+    ""
+}
+
+priv fn namespace_of(p: Page, at: u64) -> str {
+    let n = at
+    while n != 0 { match p.name(n) { "svg" => return "http://www.w3.org/2000/svg", "math" => return "http://www.w3.org/1998/Math/MathML", _ => {} }; n = p.nodes[n].parent }
+    "http://www.w3.org/1999/xhtml"
+}
+
+priv fn read_part(p: Page, at: u64, what: str) -> str {
+    let is_tag = p.is_element(at)
+    match what {
+        "text" => p.text(at),
+        "innerHtml" => p.inner(at),
+        "outerHtml" => p.outer(at),
+        "className" => p.attr(at, "class") ?? "",
+        "localName" => p.name(at),
+        "namespaceUri" => if is_tag { namespace_of(p, at) } else { "" },
+        "getSrc" => quoted_attr(p.outer(at), "src"),
+        "getImg" => quoted_attr(p.outer(at), "img"),
+        "getHref" => quoted_attr(p.outer(at), "href"),
+        "getDataSrc" => quoted_attr(p.outer(at), "data-src"),
+        _ => "",
+    }
+}
+
+/// Answers about pages, as JSON. None for a call that isn't about pages.
+priv fn Held.answer(mut h: Held, name: str, a: std.json.Value, b: std.json.Value, c: std.json.Value) -> Option<str> fails { Refused } {
+    if h.found.len() > MOST_FOUND { fail refused(502, "This source looked at too much at once") }
+    let word = value_text(a)
+    if name == "doc_parse" {
+        h.read += word.len()
+        if h.read > MOST_PAGES { fail refused(502, "This source read too many pages") }
+        h.pages.push(parse_page(word))
+        return .Some(h.keep(.Some((h.pages.len() - 1, 0))))
+    }
+    let is_list = name == "ele_select" || name == "ele_list"
+    let is_text = name == "ele_string" || name == "ele_attr" || name == "ele_has_attr"
+    if !is_list && !is_text && name != "doc_element" && name != "doc_by_id" && name != "ele_select_first" && name != "ele_sibling" { return .None }
+    let .Some(at) = h.at(if name == "ele_list" { c } else { b }) else {
+        return .Some(if is_list { "\"[]\"" } else if name == "ele_has_attr" { "false" } else if is_text { "\"\"" } else { h.keep(.None) })
+    }
+    let hits: Vec<u64> = match name {
+        "ele_string" => return .Some(std.json.encode(read_part(h.pages[at.0], at.1, word))),
+        "ele_attr" => return .Some(std.json.encode(h.pages[at.0].attr(at.1, word) ?? "")),
+        "ele_has_attr" => return .Some("${h.pages[at.0].attr(at.1, word).is_some()}"),
+        "doc_element" => if word == "parent" { [] } else { h.pages[at.0].select(if word == "documentElement" { "html" } else { word }, at.1) },
+        "doc_by_id" => h.pages[at.0].select("[id]", at.1).filter({ n => h.pages[at.0].attr(n, "id") == .Some(word.clone()) }),
+        "ele_sibling" => if h.pages[at.0].beside(at.1, word == "next") is .Some(n) { [n] } else { [] },
+        "ele_list" => {
+            let what = value_text(b)
+            if word == "tag" { h.pages[at.0].select(what, at.1) } else if word == "class" { h.pages[at.0].select(".${std.text.join(std.text.split_whitespace(what), ".")}", at.1) } else { h.pages[at.0].children(at.1) }
+        }
+        _ => h.pages[at.0].select(word, at.1),
+    }
+    if !is_list { return .Some(h.keep(if hits.is_empty() { .None } else { .Some((at.0, hits[0])) })) }
+    let keys: Vec<str> = []
+    for n in hits { keys.push(h.keep(.Some((at.0, n)))) }
+    .Some("\"[${std.text.join(keys, ",")}]\"")
+}
+
+test "plugins read pages by key, and nothing found is still an answer" {
+    let h = Held { pages: [], read: 0, found: [] }
+    assert h.answer("doc_parse", .Str("<p id=x class='a b'>Hi <a href='/1' data-src=z>one</a></p>"), .Null, .Null)? == .Some("1")
+    assert h.answer("ele_select_first", .Str("a"), std.json.Value.from_u64(1), .Null)? == .Some("2") && h.answer("ele_string", .Str("getHref"), std.json.Value.from_u64(2), .Null)? == .Some("\"/1\"")
+    assert h.answer("ele_select", .Str("b"), std.json.Value.from_u64(1), .Null)? == .Some("\"[]\"") && h.answer("ele_select_first", .Str("b"), std.json.Value.from_u64(1), .Null)? == .Some("3")
+    assert h.answer("ele_string", .Str("text"), std.json.Value.from_u64(3), .Null)? == .Some("\"\"") && h.answer("ele_attr", .Str("href"), std.json.Value.from_u64(9), .Null)? == .Some("\"\"")
+    assert h.answer("ele_list", .Str("class"), .Str("a b"), std.json.Value.from_u64(1))? == .Some("\"[4]\"") && h.answer("doc_by_id", .Str("x"), std.json.Value.from_u64(1), .Null)? == .Some("5")
+    assert h.answer("log", .Str("x"), .Null, .Null)?.is_none()
+}
+
+priv struct Asked { id: u32, ask: Ask }
+priv struct Answered { id: u32, ok: bool, text: str, jar: Jar }
+
+priv struct Calling { source: Plugin, held: Held, jar: Jar, prefs: std.json.Value, asked: Vec<Asked>, answered: Vec<Answered>, requests: u64, log: Vec<str> }
+
+priv fn string_map(v: std.json.Value) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    if v is .Object { keys, values } { for i in 0..keys.len() { out.push((keys[i].clone(), value_text(values[i]))) } }
+    out
+}
+
+priv fn item(list: std.json.Value, i: u64) -> std.json.Value { list.at(i) ?? .Null }
+/// What a list holds. Anything else holds nothing.
+pub fn items_in(v: std.json.Value) -> Vec<std.json.Value> { if v.is_array() { [item(v, i) for i in 0..v.len()] } else { [] } }
+
+/// What the plugin's `sendMessage` returns, as JSON.
+priv fn Calling.answer(mut c: Calling, name: str, args: std.json.Value) -> str needs { nako_tls.Native, sql.Db, std.sys.Clock, std.sys.Random } fails { Refused, sql.Error, std.os.Errno } {
+    let a = item(args, 0)
+    let b = item(args, 1)
+    if c.held.answer(name, a, b, item(args, 2))? is .Some(text) { return text.clone() }
+    let w = value_text(a)
+    let x = value_text(b)
+    let y = value_text(item(args, 2))
+    let z = item(args, 3)
+    match name {
+        "crypto_cbc" => std.json.encode(cbc_answer(w, x, y, z == .Bool(true))),
+        "crypto_aes_encrypt" => std.json.encode(salted_encrypt(w, x, std.sys.Random.bytes(8)?)),
+        "crypto_aes_decrypt" => std.json.encode(salted_decrypt(w, x)),
+        "crypto_gcm" => std.json.encode(gcm_answer(w, x, y, value_text(z))),
+        "unpack" => std.json.encode(unpack_script(w)),
+        "base64_decode" => std.json.encode(std.text.from_utf8_lossy(loose_base64(w))),
+        "parse_dates" => {
+            let out: Vec<str> = []
+            for v in items_in(a) { let t = std.text.trim(value_text(v)); if t != "" { out.push("${date_ms(t, x, y)}") } }
+            std.json.encode(std.json.encode(out))
+        }
+        "pref_get" => std.json.encode(setting_value(c.prefs, saved_settings(c.source.id)?, w).encode()),
+        "pref_get_string" => std.json.encode(match saved_settings(c.source.id)?.lookup("string:$w") { .Some(.Str(s)) => s, _ => x }),
+        "pref_set_string" => { save_setting(c.source.id, "string:$w", .Str(x))?; "true" }
+        "log" => { if c.log.len() >= 40 { let _ = c.log.remove(0) ?? "" }; c.log.push(w[..w.floor_char_boundary(std.num.min(w.len(), 500))].clone()); "null" }
+        _ => fail refused(502, "Unknown bridge call $name"),
+    }
+}
+
+/// Sends every waiting request at once.
+priv fn Calling.fetch(mut c: Calling, site: Site, left_ms: u64) needs { Online, std.tasks.Tasks } {
+    let list = std.mem.take(mut c.asked)
+    let jar = c.jar.clone()
+    scope {
+        let tasks: Vec<std.tasks.Task<Answered, std.tasks.NoError>> = Vec.new_linear()
+        for i in 0..list.len() { tasks.push_linear(fork { fetch_one(list[i], jar, left_ms, site) }) }
+        Vec.drain_with(move tasks, { move t => c.take_answer(t.join_ok()) })
+    }
+}
+priv fn Calling.take_answer(mut c: Calling, move got: Answered) { c.jar.take_in(got.jar); c.answered.push(move got) }
+priv fn fetch_one(a: Asked, jar: Jar, left_ms: u64, site: Site) -> Answered needs { Online } {
+    let mine = jar.clone()
+    let ask = Ask { timeout_ms: std.num.max<u64>(1, std.num.min(a.ask.timeout_ms, left_ms)), ..a.ask.clone() }
+    let got = try ask_web(ask, mut mine, site)
+    match got { .Ok(g) => Answered { id: a.id, ok: true, text: g.view(a.ask), jar: mine }, .Err(e) => Answered { id: a.id, ok: false, text: e.why.clone(), jar: mine } }
+}
+
+/// A message to or from the plugin: a letter, a length and that many bytes.
+priv struct Frame { kind: u8, body: Vec<u8> }
+
+priv fn frame(kind: u8, body: [u8]) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(body.len() + 5)
+    out.push_byte(kind)
+    out.push_u32_le(body.len().to_u32())
+    out.push_bytes(body)
+    out
+}
+
+/// The first whole message in `rx`, which is then taken out of it.
+priv fn next_said(mut rx: std.bytes.Bytes) -> Option<Frame> {
+    if rx.len() < 5 { return .None }
+    let all = rx.view_of()
+    let size = all[1].to_u64() | all[2].to_u64() << 8 | all[3].to_u64() << 16 | all[4].to_u64() << 24
+    if rx.len() < size + 5 { return .None }
+    let out = Frame { kind: all[0], body: std.slice.to_vec(all[5..size + 5]) }
+    rx.consume(size + 5)
+    .Some(out)
+}
+
+test "messages to a plugin arrive whole or not yet" {
+    let rx = frame('V', b"hi")
+    rx.push_bytes(frame('W', []).view_of()[..4])
+    assert next_said(mut rx) is .Some(s) && s.kind == 'V' && s.body == std.bytes.of_str("hi")
+    assert next_said(mut rx).is_none() && rx.len() == 4
+}
+
+priv enum CodeEnd { Value(str), Failed(str), Late, Gone }
+
+/// Runs one piece of code and serves what it asks for, until it ends.
+priv fn run_code(mut child: std.sys.IoChild, mut rx: std.bytes.Bytes, mut c: Calling, kind: u8, code: str, until: u64, site: Site) -> CodeEnd
+    needs { Online, nako_tls.Native, Chores, sql.Db, std.sys.Random, std.tasks.Tasks } fails { std.sys.IoError, sql.Error, std.os.Errno }
+{
+    child.write_all(frame(kind, std.bytes.of_str(code)))?
+    while true {
+        let left = std.u64.saturating_sub(until, std.sys.Clock.now())
+        if left == 0 || Chores.stopping() { return .Late }
+        let .Some(said) = next_said(mut rx) else {
+            if rx.len() > MOST_MESSAGE { return .Failed("it answered with too much") }
+            let n: Option<u64> = try { .Some(child.read_stdout_within(mut rx, std.num.min<u64>(left, 250_000_000))?) } catch { std.sys.IoError { kind, .. } => if kind is .TimedOut { .None } else { .Some(0) } }
+            if n == .Some(0) { return .Gone }
+            continue
+        }
+        match said.kind {
+            'V' => return .Value(std.text.from_utf8_lossy(said.body)),
+            'F' => return .Failed(std.text.from_utf8_lossy(said.body)),
+            'W' => {
+                if c.answered.is_empty() { c.fetch(site, left / 1_000_000) }
+                if c.answered.is_empty() { return .Gone }
+                let a = c.answered.remove(0) ?? return .Gone
+                let body = std.bytes.Bytes.new()
+                body.push_u32_le(a.id)
+                body.push_str(a.text)
+                child.write_all(frame(if a.ok { 'D' } else { 'N' }, body))?
+            }
+            'H' => {
+                if said.body.len() < 4 { return .Gone }
+                let id = said.body[0].to_u32() | said.body[1].to_u32() << 8 | said.body[2].to_u32() << 16 | said.body[3].to_u32() << 24
+                let args = std.json.Value.parse_bytes(said.body.view_of()[4..]) ?? .Null
+                c.requests += 1
+                if c.requests > MOST_REQUESTS { c.answered.push(Answered { id, ok: false, text: "This source made too many requests", jar: Jar.new() }); continue }
+                let follow = member(item(args, 1), "followRedirects") != .Bool(false)
+                c.asked.push(Asked { id, ask: Ask { method: value_text(item(args, 0)), url: value_text(item(args, 2)), headers: string_map(item(args, 3)), body: item(args, 4), follow, timeout_ms: 30_000, most: MOST_BODY } })
+            }
+            'C' => {
+                let at = std.bytes.find_byte(said.body, 0, said.body.len(), 0)
+                if at >= said.body.len() { return .Gone }
+                let args = std.json.Value.parse_bytes(said.body.view_of()[at + 1..]) ?? .Null
+                let made = try { c.answer(std.text.from_utf8_lossy(said.body.view_of()[..at]), args)? } catch { Refused { why, .. } => { child.write_all(frame('X', std.bytes.of_str(why)))?; continue }, _ => ? }
+                child.write_all(frame('R', std.bytes.of_str(made)))?
+            }
+            _ => return .Gone,
+        }
+    }
+    .Gone
+}
+
+priv fn run_plugin(mut child: std.sys.IoChild, mut c: Calling, expression: str, what: str, site: Site) -> std.json.Value
+    needs { Online, nako_tls.Native, Chores, sql.Db, std.sys.Random, std.tasks.Tasks } fails { Refused, std.sys.IoError, sql.Error, std.os.Errno }
+{
+    let until = std.sys.Clock.now() + site.source_timeout_ms * 1_000_000
+    let rx = std.bytes.Bytes.new()
+    let steps: Vec<(u8, str, str)> = [
+        ('E', "const __source = ${c.source.info};", "starting")
+        ('E', "${c.source.code}\nvar extention = new DefaultExtension();", "loading")
+        ('E', "(() => { try { return JSON.stringify(extention.getSourcePreferences() ?? []); } catch { return \"[]\"; } })()", "reading its settings")
+        ('A', "(async () => JSON.stringify((await ($expression)) ?? null))()", what.clone())
+    ]
+    let name = c.source.name.clone()
+    let last = ""
+    for s in steps {
+        match run_code(mut child, mut rx, mut c, s.0, s.1, until, site)? {
+            .Value(text) => { last = text; if s.2 == "reading its settings" { c.prefs = std.json.Value.parse(last) ?? .Null } }
+            .Failed(why) => fail refused(502, "$name failed while ${s.2}: $why"),
+            .Late => fail refused(502, "$name took too long while ${s.2}"),
+            .Gone => fail refused(502, "$name stopped working while ${s.2}"),
+        }
+    }
+    std.json.Value.parse(last) ?? fail refused(502, "$name failed while $what: its answer couldn't be read")
+}
+
+/// The JSON result of `expression`, which is JavaScript over `extention`. `what` names the step when it fails.
+pub fn run_source(source: Plugin, expression: str, what: str, site: Site) -> std.json.Value
+    needs { Online, nako_tls.Native, Chores, sql.Db, std.sys.Process, std.sys.Random, std.sys.Stdio, std.tasks.Tasks } fails { Refused, sql.Error }
+{
+    let cmd = std.sys.command(site.program)
+    cmd.args = ["plugin", "${site.source_timeout_ms / 1000 + 30}"]
+    // Nothing of ours: the environment holds passwords and keys.
+    cmd.env = .Some([])
+    let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions { stdin: .Pipe, stdout: .Capture, stderr: .Null, own_group: true, reset_sigpipe: true }) ?? fail refused(502, "Plugin plugins couldn't be started")
+    let c = Calling { source: source.clone(), held: Held { pages: [], read: 0, found: [] }, jar: Jar.new(), prefs: .Null, asked: [], answered: [], requests: 0, log: [] }
+    let done: std.Result<std.json.Value, Refused> = try { .Ok(run_plugin(mut child, mut c, expression, what, site)?) } catch {
+        Refused { status, why } => .Err(Refused { status, why }),
+        _ => .Err(refused(502, "${source.name} stopped working while $what")),
+    }
+    std.sys.IoChild.abort(move child)
+    if done.is_err() && !c.log.is_empty() { std.sys.Stdio.eprintln("[source ${source.name}] ${std.text.join(c.log, "\n")}") }
+    match move done { .Ok(v) => v, .Err(e) => fail e.clone() }
+}
