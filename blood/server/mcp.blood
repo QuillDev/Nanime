@@ -1,0 +1,186 @@
+/// `mcp`: lets an agent search source plugins and queue downloads on a running Nanime, with an agent key.
+/// It speaks the Model Context Protocol, one JSON message a line.
+namespace nanime.server
+
+pub struct Connection { pub origin: str, pub key: str }
+
+priv struct ToolFailed { why: str }
+priv fn tool_failed(why: str) -> ToolFailed { ToolFailed { why: why.clone() } }
+
+/// Named values as a JSON object, in this order.
+priv fn object(fields: [(str, std.json.Value)]) -> std.json.Value {
+    let out = std.json.ObjectBuilder { keys: std.buf.new<str>(), values: std.buf.new<std.json.Value>() }
+    for f in fields { out.push(f.0, f.1) }
+    std.json.ObjectBuilder.finish(move out)
+}
+priv fn list_of(all: Vec<std.json.Value>) -> std.json.Value { let items = std.buf.new<std.json.Value>(); for v in all { items.push(v.clone()) }; .List { items } }
+priv fn picked(v: std.json.Value, keys: [str]) -> std.json.Value {
+    let out = std.json.ObjectBuilder { keys: std.buf.new<str>(), values: std.buf.new<std.json.Value>() }
+    for k in keys { out.push(k, member(v, k)) }
+    std.json.ObjectBuilder.finish(move out)
+}
+
+/// Asks Nanime, so every tool goes through the same checks as the app.
+priv fn ask_nanime(c: Connection, path: str, body: Option<std.json.Value>) -> std.json.Value needs { Web } fails { ToolFailed } {
+    let r = web_request(if body.is_some() { .Post } else { .Get }, "${c.origin}$path", 300_000)
+    r = with_headers(r, [("authorization", "Bearer ${c.key}")])
+    if body is .Some(b) { r = r.with_json_body(b.encode()) }
+    let got = Web.send(r) ?? fail tool_failed("Nanime can't be reached at ${c.origin}")
+    let text = std.text.from_utf8_lossy(got.body)
+    if !got.is_ok() { fail tool_failed("Nanime answered HTTP ${got.status}: ${if text == "" { "No answer" } else { text }}") }
+    std.json.Value.parse(text) ?? fail tool_failed("Nanime answered HTTP ${got.status}: No answer")
+}
+
+priv const TOOLS: str = r#"[
+{"name":"list_sources","description":"Source plugins installed in Nanime (e.g. Nyaa). Their ids go into search and download.","inputSchema":{"type":"object","properties":{}},"annotations":{"readOnlyHint":true,"openWorldHint":true}},
+{"name":"search","description":"Search Nanime's installed source plugins for a show or release. Searches every installed source unless sourceId is given. Each result's link goes to show_episodes or download.","inputSchema":{"type":"object","properties":{"query":{"type":"string","minLength":1,"maxLength":200},"sourceId":{"type":"string"},"page":{"type":"integer","minimum":1,"maximum":1000}},"required":["query"]},"annotations":{"readOnlyHint":true,"openWorldHint":true}},
+{"name":"show_episodes","description":"A search result's details and numbered episodes. A torrent result (Nyaa) has one episode: the whole release.","inputSchema":{"type":"object","properties":{"sourceId":{"type":"string"},"link":{"type":"string","minLength":1}},"required":["sourceId","link"]},"annotations":{"readOnlyHint":true,"openWorldHint":true}},
+{"name":"list_show_folders","description":"Top-level show folders already in the library. Reuse one for a show Nanime already has; a new name creates a folder.","inputSchema":{"type":"object","properties":{}},"annotations":{"readOnlyHint":true,"openWorldHint":true}},
+{"name":"list_downloads","description":"Nanime's downloads (torrents in qBittorrent and direct downloads) with state, percent done and errors.","inputSchema":{"type":"object","properties":{}},"annotations":{"readOnlyHint":true,"openWorldHint":true}},
+{"name":"download","description":"Queue a search result's episodes into a show folder through Nanime's downloads. Omit episodes to queue every listed episode (a Nyaa torrent is one).","inputSchema":{"type":"object","properties":{"sourceId":{"type":"string"},"link":{"type":"string","minLength":1},"showFolder":{"type":"string","minLength":1,"maxLength":200},"episodes":{"type":"array","items":{"type":"number","minimum":0},"minItems":1,"maxItems":500}},"required":["sourceId","link","showFolder"]},"annotations":{"destructiveHint":false,"openWorldHint":true}},
+{"name":"control_download","description":"Pause, resume or cancel a download by its id from list_downloads. Cancel keeps downloaded files unless deleteFiles is true.","inputSchema":{"type":"object","properties":{"id":{"type":"string","minLength":1},"action":{"type":"string","enum":["pause","resume","cancel"]},"deleteFiles":{"type":"boolean"}},"required":["id","action"]},"annotations":{"destructiveHint":true,"openWorldHint":false}}
+]"#
+
+priv fn needed(args: std.json.Value, name: str) -> str fails { ToolFailed } { filled(member(args, name)) ?? fail tool_failed("$name is required") }
+priv fn plain_f64(n: f64) -> str { let whole = n.to_u64(); if whole.to_f64() == n { "$whole" } else { "$n" } }
+priv fn plain_list(all: Vec<f64>) -> str { std.text.join([plain_f64(n) for n in all], ", ") }
+
+priv fn my_sources(c: Connection) -> Vec<std.json.Value> needs { Web } fails { ToolFailed } {
+    [picked(s, ["id", "name", "lang"]) for s in items_in(member(ask_nanime(c, "/api/sources", .None)?, "sources"))]
+}
+
+/// One source failing doesn't lose what the others found.
+priv fn search_one(c: Connection, source: std.json.Value, query: str, page: u64) -> std.json.Value needs { Web } {
+    let id = member(source, "id")
+    match try ask_nanime(c, "/api/sources/search?${form_text([("id", id.as_str() ?? ""), ("q", query.clone()), ("page", "$page")])}", .None) {
+        .Ok(got) => object([("sourceId", id), ("source", member(source, "name")), ("results", member(got, "results")), ("hasNextPage", member(got, "hasNextPage"))]),
+        .Err(e) => object([("sourceId", id), ("source", member(source, "name")), ("error", .Str(e.why.clone()))]),
+    }
+}
+
+priv fn search_all(c: Connection, args: std.json.Value) -> std.json.Value needs { Web, std.tasks.Tasks } fails { ToolFailed } {
+    let query = needed(args, "query")?
+    let page = member(args, "page").as_u64() ?? 1
+    let only = member(args, "sourceId").as_str()
+    let sources = my_sources(c)?
+    if only.is_some() { sources.retain { s => member(s, "id").as_str() == only } }
+    if sources.is_empty() { fail tool_failed(if only.is_some() { "That source isn't installed" } else { "No sources are installed" }) }
+    let out: Vec<std.json.Value> = []
+    scope {
+        let tasks: Vec<std.tasks.Task<std.json.Value, std.tasks.NoError>> = Vec.new_linear()
+        for i in 0..sources.len() { tasks.push_linear(fork { search_one(c, sources[i], query, page) }) }
+        Vec.drain_with(move tasks, { move t => out.push(t.join_ok()) })
+    }
+    list_of(out)
+}
+
+priv fn one_show(c: Connection, args: std.json.Value) -> std.json.Value needs { Web } fails { ToolFailed } {
+    ask_nanime(c, "/api/sources/detail?${form_text([("id", needed(args, "sourceId")?), ("url", needed(args, "link")?)])}", .None)?
+}
+
+/// The episodes asked for, or all of them. Fails when the show doesn't list one.
+priv fn chosen_episodes(show: std.json.Value, wanted: std.json.Value) -> Vec<std.json.Value> fails { ToolFailed } {
+    let listed_now = items_in(member(show, "episodes"))
+    let numbers: Vec<f64> = [member(e, "number").as_f64() ?? -1.0 for e in listed_now]
+    let asked: Vec<f64> = [v.as_f64() ?? -1.0 for v in items_in(wanted)]
+    let missing = asked.filter({ n => !numbers.contains(n) })
+    if !wanted.is_null() { listed_now.retain { e => asked.contains(member(e, "number").as_f64() ?? -1.0) } }
+    if !missing.is_empty() || listed_now.is_empty() {
+        fail tool_failed("Episodes ${if missing.is_empty() { "requested" } else { plain_list(missing) }} aren't listed for ${member(show, "name").as_str() ?? ""}; listed: ${if numbers.is_empty() { "none" } else { plain_list(numbers) }}")
+    }
+    listed_now
+}
+
+test "an agent only gets episodes the show lists" {
+    let show = std.json.Value.parse("{\"name\":\"Ferry\",\"episodes\":[{\"number\":1,\"url\":\"/1\"},{\"number\":2.5,\"url\":\"/2\"}]}")?
+    assert chosen_episodes(show, .Null)?.len() == 2 && chosen_episodes(show, std.json.Value.parse("[2.5]")?)?.len() == 1
+    assert (try chosen_episodes(show, std.json.Value.parse("[1,7]")?)) is .Err(e) && e.why == "Episodes 7 aren't listed for Ferry; listed: 1, 2.5"
+    assert (try chosen_episodes(.Null, .Null)) is .Err(n) && n.why == "Episodes requested aren't listed for ; listed: none"
+}
+
+priv fn queue_show(c: Connection, args: std.json.Value) -> std.json.Value needs { Web } fails { ToolFailed } {
+    let folder: std.json.Value = .Str(needed(args, "showFolder")?)
+    let show = one_show(c, args)?
+    let chosen = chosen_episodes(show, member(args, "episodes"))?
+    let episodes = list_of([picked(e, ["url", "number"]) for e in chosen])
+    let got = ask_nanime(c, "/api/sources/download", .Some(object([("id", member(args, "sourceId")), ("showFolder", folder.clone()), ("episodes", episodes)])))?
+    object([("added", member(got, "added")), ("show", member(show, "name")), ("showFolder", folder), ("episodes", list_of([member(e, "number") for e in chosen]))])
+}
+
+priv fn download_view(d: std.json.Value) -> std.json.Value {
+    let done = std.f64.round((member(d, "progress").as_f64() ?? 0.0) * 1000.0) / 10.0
+    object([("id", member(d, "id")), ("kind", member(d, "kind")), ("name", member(d, "name")), ("showFolder", member(d, "showFolder")), ("state", member(d, "state")), ("percent", std.json.Value.from_f64(done)), ("size", member(d, "size")), ("etaSeconds", member(d, "eta")), ("error", member(d, "error"))])
+}
+
+priv fn show_folders(c: Connection) -> std.json.Value needs { Web } fails { ToolFailed } {
+    let out: Vec<str> = []
+    for v in items_in(ask_nanime(c, "/api/list", .None)?) {
+        let parts = path_parts(member(v, "folder").as_str() ?? "")
+        if !parts.is_empty() && !out.contains(parts[0]) { out.push(parts[0].clone()) }
+    }
+    out.sort_by { a, b => std.Ord.cmp(std.text.lower(a), std.text.lower(b)) }
+    list_of([std.json.Value.Str(f.clone()) for f in out])
+}
+
+priv fn use_tool(c: Connection, name: str, args: std.json.Value) -> std.json.Value needs { Web, std.tasks.Tasks } fails { ToolFailed } {
+    match name {
+        "list_sources" => list_of(my_sources(c)?),
+        "search" => search_all(c, args)?,
+        "show_episodes" => one_show(c, args)?,
+        "list_show_folders" => show_folders(c)?,
+        "list_downloads" => { let got = ask_nanime(c, "/api/downloads", .None)?; object([("downloads", list_of([download_view(d) for d in items_in(member(got, "downloads"))])), ("torrentError", member(got, "torrentError"))]) }
+        "download" => queue_show(c, args)?,
+        "control_download" => {
+            let action = needed(args, "action")?
+            if action != "pause" && action != "resume" && action != "cancel" { fail tool_failed("action must be pause, resume or cancel") }
+            let id = ""
+            std.url.encode_component(mut id, needed(args, "id")?)
+            ask_nanime(c, "/api/downloads/$id/$action", .Some(if action == "cancel" { object([("deleteFiles", .Bool(member(args, "deleteFiles") == .Bool(true)))]) } else { object([]) }))?
+        }
+        _ => fail tool_failed("There is no tool called $name"),
+    }
+}
+
+priv fn versions(asked: str) -> str { if listed(" 2025-11-25 2025-06-18 2025-03-26 2024-11-05 2024-10-07 ", asked) { asked.clone() } else { "2025-11-25" } }
+
+/// The reply to one message. None for a notification, which gets none.
+priv fn mcp_reply(c: Connection, line: str) -> Option<str> needs { Web, std.tasks.Tasks } {
+    let .Some(m) = (try std.json.Value.parse(line)).ok() else { return .Some("{\"jsonrpc\":\"2.0\",\"id\":null,\"error\":{\"code\":-32700,\"message\":\"Parse error\"}}") }
+    let id = member(m, "id")
+    let method = member(m, "method").as_str() ?? return .None
+    if id.is_null() { return .None }
+    let params = member(m, "params")
+    let result: Option<std.json.Value> = match method {
+        "initialize" => .Some(object([("protocolVersion", .Str(versions(member(params, "protocolVersion").as_str() ?? ""))), ("capabilities", object([("tools", object([]))])), ("serverInfo", object([("name", .Str("nanime")), ("version", .Str("1.0.0"))]))])),
+        "ping" => .Some(object([])),
+        "tools/list" => .Some(object([("tools", std.json.Value.parse(TOOLS) ?? .Null)])),
+        "tools/call" => {
+            // A failure goes to the model as text it can act on.
+            let (text, bad) = match try use_tool(c, member(params, "name").as_str() ?? "", member(params, "arguments")) { .Ok(v) => (std.json.format_pretty(v.encode()) ?? v.encode(), false), .Err(e) => (e.why.clone(), true) }
+            let content = list_of([object([("type", .Str("text")), ("text", .Str(text))])])
+            .Some(if bad { object([("content", content), ("isError", .Bool(true))]) } else { object([("content", content)]) })
+        }
+        _ => .None,
+    }
+    let last: (str, std.json.Value) = if result is .Some(v) { ("result", v.clone()) } else { ("error", object([("code", std.json.Value.from_i64(-32_601)), ("message", .Str("Method not found"))])) }
+    .Some(object([("jsonrpc", .Str("2.0")), ("id", id), last]).encode())
+}
+
+test "the tool list is whole JSON" { assert items_in(std.json.Value.parse(TOOLS)?).len() == 7 && versions("2025-06-18") == "2025-06-18" && versions("1999-01-01") == "2025-11-25" }
+
+/// Serves one agent until it hangs up.
+pub fn run_mcp(url: str, key: str) -> u8 needs { Web, std.tasks.Tasks, std.sys.Stdio } {
+    let u = (try std.url.parse(url)).ok()
+    if u.is_none() || std.text.trim(key) == "" { std.sys.Stdio.eprintln("Set NANIME_URL and NANIME_KEY (create a key in Nanime under Admin → Agents)"); return 2 }
+    let c = Connection { origin: match u { .Some(x) => x.origin(), .None => "" }, key: std.text.trim(key) }
+    let rx = std.bytes.Bytes.new()
+    while (std.sys.Stdio.read_in(mut rx) ?? 0) > 0 {
+        while std.bytes.find_byte_opt(rx.view_of(), '\n') is .Some(at) {
+            let line = std.text.trim(std.text.from_utf8_lossy(rx.view_of()[..at]))
+            rx.consume(at + 1)
+            if line == "" { continue }
+            if mcp_reply(c, line) is .Some(out) { std.sys.Stdio.write_out(std.bytes.of_str("$out\n")) ?? return 1 }
+        }
+    }
+    0
+}

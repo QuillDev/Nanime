@@ -48,8 +48,8 @@ async function agentKey(target: LibraryTestServer): Promise<string> {
 /** The MCP server as an agent runs it: its own process over stdio, signed with an agent key. */
 async function connect(target: LibraryTestServer, key: string): Promise<Client> {
   const transport = new StdioClientTransport({
-    command: process.execPath,
-    args: [join(import.meta.dir, "mcp.ts")],
+    command: process.env["NANIME_SERVER_BINARY"] ?? "",
+    args: ["mcp"],
     env: { NANIME_URL: target.origin, NANIME_KEY: key },
     stderr: "pipe",
   });
