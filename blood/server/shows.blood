@@ -1,0 +1,154 @@
+/// Which show and season a folder stands for, and each person's track choices per show.
+namespace nanime.server
+
+pub struct FolderName { pub show: str, pub season: str }
+
+pub fn path_parts(folder: str) -> Vec<str> { folder.split("/").filter({ p => p != "" }) }
+
+/// Skips spaces from `at`.
+priv fn past_spaces(s: str, at: u64) -> u64 { std.text.skip_bytes(s, at, { c => std.text.is_ascii_space(c) }) }
+priv fn past_digits(s: str, at: u64) -> u64 { std.text.skip_bytes(s, at, { c => std.text.is_ascii_digit(c) }) }
+priv fn plain_number(s: str) -> str { let n = std.num.parse_u64(s) ?? return s.clone(); "$n" }
+
+priv struct Tag { at: u64, season: str }
+
+/// `(Season 03)`, `(Season 03 pt.2)` or `(Season 3 Part 2)`.
+priv fn bracket_tag(top: str) -> Option<Tag> {
+    let low = std.text.ascii_lower_str(top)
+    let from: u64 = 0
+    while true {
+        let at = low.find_from("(season", from) ?? return .None
+        from = at + 1
+        let first = past_spaces(low, at + 7)
+        let last = past_digits(low, first)
+        if first == at + 7 || last == first { continue }
+        let number = plain_number(low[first..last].clone())
+        let next = past_spaces(low, last)
+        if next < low.len() && low.byte(next) == ')' { return .Some(Tag { at, season: "Season $number" }) }
+        let word = if low[next..].starts_with("part") { next + 4 } else if low[next..].starts_with("pt.") { next + 3 } else if low[next..].starts_with("pt") { next + 2 } else { continue }
+        let part = past_spaces(low, word)
+        let end = past_digits(low, part)
+        if end > part && end < low.len() && low.byte(end) == ')' { return .Some(Tag { at, season: "Season $number Part ${plain_number(low[part..end].clone())}" }) }
+    }
+    .None
+}
+
+/// A bare ` S03 `, but not ` S03E01`.
+priv fn short_tag(top: str) -> Option<Tag> {
+    for at in 0..top.len() {
+        if !std.text.is_ascii_space(top.byte(at)) || at + 2 >= top.len() || (top.byte(at + 1) | 32) != 's' { continue }
+        let end = past_digits(top, at + 2)
+        if end == at + 2 { continue }
+        let digits = std.text.skip_bytes(top, at + 2, { c => c == '0' })
+        if end - digits > 2 || (end < top.len() && (top.byte(end) | 32) == 'e') { continue }
+        return .Some(Tag { at, season: "Season ${plain_number(top[at + 2..end].clone())}" })
+    }
+    .None
+}
+
+/// The title before a season tag: the last bracketed name, or everything after the group's tag.
+priv fn release_title(before: str) -> str {
+    let title = std.text.trim(before)
+    if title.ends_with(")") {
+        let open = title.rfind("(") ?? title.len()
+        if open < title.len() {
+            let inside = std.text.trim(title[open + 1..title.len() - 1].clone())
+            if inside != "" && !inside.contains(")") { return inside }
+        }
+    }
+    if title.starts_with("[") {
+        let close = title.find("]") ?? 0
+        if close > 1 { return title[past_spaces(title, close + 1)..].clone() }
+    }
+    title
+}
+
+pub fn folder_name(folder: str) -> FolderName {
+    let parts = path_parts(folder)
+    if parts.is_empty() { return FolderName { show: "Unsorted", season: "Episodes" } }
+    let top = parts[0].clone()
+    if parts.len() > 1 { return FolderName { show: top, season: std.text.join(parts.slice(1, parts.len()), " / ") } }
+    let tag = bracket_tag(top) ?? short_tag(top) ?? return FolderName { show: top.clone(), season: "Episodes" }
+    FolderName { show: release_title(top[..tag.at].clone()), season: tag.season.clone() }
+}
+
+pub fn show_for(rel: str) -> str { folder_name(parent_path(rel) ?? "").show }
+
+test "folders name the same show and season as the app reads from them" {
+    let cases: Vec<(str, str, str)> = [
+        ("Show/Season 1", "Show", "Season 1"), ("Show", "Show", "Episodes"), ("", "Unsorted", "Episodes"), ("Show/A/B", "Show", "A / B"),
+        ("[Group] Some Show (Season 03 pt.2)", "Some Show", "Season 3 Part 2"), ("Long Name (Short) (Season 3 Part 02) [1080p]", "Short", "Season 3 Part 2"),
+        ("[Group] Some Show S02 [1080p]", "Some Show", "Season 2"), ("Some Show S02E01", "Some Show S02E01", "Episodes"),
+    ]
+    for c in cases { let n = folder_name(c.0); assert n.show == c.1 && n.season == c.2 }
+}
+
+@derive(std.Json)
+pub struct AudioChoice { pub language: str, pub label: str }
+@derive(std.Json)
+pub struct SubtitleChoice { pub mode: str, @std.Json(omit_empty: true) pub language: Option<str>, @std.Json(omit_empty: true) pub label: Option<str> }
+@derive(std.Json)
+pub struct Choices { pub audio: Option<AudioChoice>, pub subtitle: Option<SubtitleChoice> }
+@derive(sql.Row)
+priv struct ChoiceRow { show: str, audio_language: Option<str>, audio_label: Option<str>, subtitle_mode: Option<str>, subtitle_language: Option<str>, subtitle_label: Option<str> }
+
+priv fn ChoiceRow.choices(r: ChoiceRow) -> Choices {
+    let audio: Option<AudioChoice> = if r.audio_language is .Some(language) && r.audio_label is .Some(label) { .Some(AudioChoice { language: language.clone(), label: label.clone() }) } else { .None }
+    let mode: str = r.subtitle_mode.clone() ?? ""
+    let whole = mode == "track" && r.subtitle_language.is_some() && r.subtitle_label.is_some()
+    let subtitle: Option<SubtitleChoice> = if mode == "off" { .Some(SubtitleChoice { mode, language: .None, label: .None }) } else if whole { .Some(SubtitleChoice { mode, language: r.subtitle_language.clone(), label: r.subtitle_label.clone() }) } else { .None }
+    Choices { audio, subtitle }
+}
+
+priv const CHOICE: str = "show, audio_language, audio_label, subtitle_mode, subtitle_language, subtitle_label"
+
+priv fn choices_for(user: i64, show: str) -> Option<Choices> needs { sql.Db } fails { sql.Error } {
+    let row = sql"SELECT ${sql.frag(CHOICE)} FROM user_show_preferences WHERE user_id = $user AND show = $show".query_opt<ChoiceRow>()?
+    match row { .Some(r) => .Some(r.choices()), .None => .None }
+}
+
+pub fn audio_choice_for(user: i64, rel: str) -> Option<AudioChoice> needs { sql.Db } fails { sql.Error } {
+    match choices_for(user, show_for(rel))? { .Some(c) => c.audio.clone(), .None => .None }
+}
+
+priv fn track_text(v: str, most: u64) -> str fails { Refused } { let t = std.text.trim(v); if t == "" || js_len(v) > most { fail invalid() }; t }
+
+priv fn sent_audio(v: std.json.Value) -> Option<AudioChoice> fails { Refused } {
+    if v.is_null() { return .None }
+    let a = std.json.decode<AudioChoice>(v.encode()) ?? fail invalid()
+    .Some(AudioChoice { language: track_text(a.language, 200)?, label: track_text(a.label, 200)? })
+}
+priv fn sent_subtitle(v: std.json.Value) -> Option<SubtitleChoice> fails { Refused } {
+    if v.is_null() { return .None }
+    let s = std.json.decode<SubtitleChoice>(v.encode()) ?? fail invalid()
+    if s.mode == "off" { return .Some(SubtitleChoice { mode: "off", language: .None, label: .None }) }
+    if s.mode != "track" { fail invalid() }
+    .Some(SubtitleChoice { mode: "track", language: .Some(track_text(s.language ?? "", 200)?), label: .Some(track_text(s.label ?? "", 200)?) })
+}
+
+@derive(std.Json)
+priv struct SavedChoice { show: str, preference: Choices }
+
+pub fn shows_reply(r: Request, user: User) -> Reply needs { sql.Db, std.sys.Clock } fails { Refused, sql.Error } {
+    let id = user.id
+    if r.method is .Get {
+        let all = std.json.ObjectBuilder { keys: std.buf.new<str>(), values: std.buf.new<std.json.Value>() }
+        for row in sql"SELECT ${sql.frag(CHOICE)} FROM user_show_preferences WHERE user_id = $id".query_as<ChoiceRow>()? { all.push(row.show, std.json.Value.parse(std.json.encode(row.choices())) ?? .Null) }
+        return Reply.json(all.finish())
+    }
+    if !(r.method is .Put) { fail refused(404, "Not found") }
+    let sent = body_as<std.json.Value>(r)?
+    let named: Option<str> = match sent.get_view("show") { .Some(v) => v.as_str(), .None => .None }
+    let show = track_text(named ?? "", 500)?
+    let now = choices_for(id, show)? ?? Choices { audio: .None, subtitle: .None }
+    // Leaving one out keeps it. Null clears it.
+    let audio = match sent.get_view("audio") { .Some(v) => sent_audio(v)?, .None => now.audio.clone() }
+    let subtitle = match sent.get_view("subtitle") { .Some(v) => sent_subtitle(v)?, .None => now.subtitle.clone() }
+    let audio_language: Option<str> = match audio { .Some(a) => .Some(a.language.clone()), .None => .None }
+    let audio_label: Option<str> = match audio { .Some(a) => .Some(a.label.clone()), .None => .None }
+    let mode: Option<str> = match subtitle { .Some(s) => .Some(s.mode.clone()), .None => .None }
+    let language: Option<str> = match subtitle { .Some(s) => s.language.clone(), .None => .None }
+    let label: Option<str> = match subtitle { .Some(s) => s.label.clone(), .None => .None }
+    let _ = sql"INSERT INTO user_show_preferences (user_id, show, audio_language, audio_label, subtitle_mode, subtitle_language, subtitle_label, updated_at) VALUES ($id, $show, $audio_language, $audio_label, $mode, $language, $label, ${now_ms()}) ON CONFLICT(user_id, show) DO UPDATE SET audio_language = excluded.audio_language, audio_label = excluded.audio_label, subtitle_mode = excluded.subtitle_mode, subtitle_language = excluded.subtitle_language, subtitle_label = excluded.subtitle_label, updated_at = excluded.updated_at".exec()?
+    Reply.json(SavedChoice { show, preference: Choices { audio, subtitle } })
+}
