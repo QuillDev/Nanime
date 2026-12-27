@@ -1,7 +1,8 @@
 /** Carries out what the app asks of the page. */
 import { z } from "zod";
-import { mediaHost } from "../../../clients/web/media.ts";
-import { leaveFor } from "./arrival.ts";
+import { copyText } from "./lib/clipboard.ts";
+import { pickAndUpload } from "./lib/upload.ts";
+import { applyRoute, leaveFor, watchRoute } from "./arrival.ts";
 import { artwork } from "./art.ts";
 import { keep, keepParty, keepSaves, partyKeep, partyRecall, partyTicket, recall, recallParty, recallSaves, ticket } from "./storage.ts";
 
@@ -13,6 +14,15 @@ const visit = z.object({ op: z.literal("visit"), url: z.url({ protocol: /^https$
 const when = z.object({ op: z.literal("when"), times: z.array(z.number()) });
 const app = z.object({ op: z.literal("app"), code: z.string() });
 const leave = z.object({ op: z.literal("leave"), path: z.literal("/api/auth/anilist/start") });
+
+const upload = z.object({
+  op: z.literal("pickUpload"), kind: z.enum(["media", "subtitle"]),
+  folder: z.string().optional(), path: z.string().optional(), offsetSeconds: z.number().optional(),
+});
+const invite = z.object({ op: z.literal("copyInvite"), url: z.string() });
+const copy = z.object({ op: z.literal("copyText"), tag: z.string(), text: z.string() });
+const frost = z.object({ op: z.literal("frost"), fraction: z.number().min(0).max(1) });
+const route = z.object({ op: z.literal("route"), path: z.string(), replace: z.boolean() });
 
 interface Moment { readonly at: number; readonly day: string; readonly time: string }
 
@@ -53,6 +63,24 @@ function on<T>(schema: z.ZodType<T>, run: (command: T) => void): (value: unknown
   };
 }
 
+async function copyInvite(url: string, event: (json: string) => void): Promise<void> {
+  const copiedInvite = await copyText(url).catch(() => false);
+  event(JSON.stringify({ copiedInvite }));
+}
+
+async function copyTaggedText(tag: string, text: string, event: (json: string) => void): Promise<void> {
+  const ok = await copyText(text).catch(() => false);
+  event(JSON.stringify({ copiedText: tag, ok }));
+}
+
+function shade(fraction: number): void {
+  const layer = document.querySelector<HTMLElement>("#frost");
+  if (layer !== null) {
+    layer.hidden = fraction === 0;
+    layer.style.width = `${String(fraction * 100)}%`;
+  }
+}
+
 interface Host {
   readonly tell: (json: string) => void;
   readonly ask: (request: Request) => void;
@@ -60,14 +88,7 @@ interface Host {
 }
 
 export function commands({ tell, ask, paint }: Host): (json: string) => void {
-  const media = mediaHost((json) => {
-    // A setup link opened in this tab starts over, so its token leaves the address first.
-    if (location.hash.startsWith("#setup=")) {
-      location.reload();
-    } else {
-      tell(json);
-    }
-  });
+  watchRoute(tell);
   const known = [
     on(artwork, paint),
     on(request, ask),
@@ -80,11 +101,16 @@ export function commands({ tell, ask, paint }: Host): (json: string) => void {
     on(app, ({ code }) => { openApp(code); }),
     on(visit, ({ url }) => { open(url, "_blank", "noopener"); }),
     on(leave, ({ path }) => { leaveFor(path); }),
+    on(route, ({ path, replace }) => { applyRoute(path, replace); }),
+    on(frost, ({ fraction }) => { shade(fraction); }),
+    on(copy, ({ tag, text }) => { void copyTaggedText(tag, text, tell); }),
+    on(invite, ({ url }) => { void copyInvite(url, tell); }),
+    on(upload, (action) => { pickAndUpload(action, (uploadEvent) => tell(JSON.stringify({ uploadEvent }))); }),
   ];
   return (json) => {
     const command: unknown = JSON.parse(json);
     if (!known.some((run) => run(command))) {
-      media(json);
+      throw new Error("Unknown browser command");
     }
   };
 }

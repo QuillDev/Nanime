@@ -11,8 +11,8 @@ The current Linux deployment uses `nanime.service` as user `quill`, with
 runtime `/home/quill/.local/share/nanime-runtime/1.4.0/bun`. Its private environment
 files are `~/.config/nanime/host.env` and `~/.config/nanime/qbittorrent.env`; do not
 print their contents. The public origin is `https://tv.nako.bot`. Building `dist/`
-also requires `cargo` with the `wasm32-unknown-unknown` target and
-`wasm-bindgen-cli` 0.2.130 on `PATH`.
+also requires Blood 0.0.24, Clang, `wasm-ld` and the pinned submodules (see
+[setup](setup.md)).
 
 Before a release, verify these values with `systemctl show nanime.service` and
 inspect only the required non-secret path settings. Use the same isolated-test,
@@ -25,6 +25,7 @@ systemctl show nanime.service -p WorkingDirectory -p ExecStart -p EnvironmentFil
 # After the reviewed commit is merged, privately back up state and stop the service.
 sudo -n systemctl stop nanime.service
 # In the clean deployment worktree, fast-forward to the verified merged main commit.
+git submodule update --init --recursive
 # Use the pinned Bun and scratch TMPDIR, install with bun ci, then bun run build.
 sudo -n systemctl start nanime.service
 systemctl is-active nanime.service
@@ -39,12 +40,12 @@ configurations fail closed instead of attempting ordinary overwriting renames.
 
 ### Android app updates
 
-The Android phone and Android TV app ships the shared Rune UI natively over
+The Android phone and Android TV app ships the shared Blood UI natively over
 Media3 ExoPlayer (both `arm64-v8a` and `armeabi-v7a`), so Android UI and native
 changes go out through a signed APK release. To ship one, publish a release
 tagged `android-v<version>` from `main`
 (`gh release create android-v0.4.0 --target main --generate-notes`); CI builds
-the native Rust libraries and signed APK, and attaches `nanime.apk` and
+the native Blood libraries and signed APK, and attaches `nanime.apk` and
 `android-release.json` to it. CI signs release APKs with the key in the `NANIME_ANDROID_KEYSTORE_BASE64`
 and `NANIME_ANDROID_KEYSTORE_PASSWORD` repository secrets. Its private backup is
 `~/.config/nanime/android-release.jks`, with its password in
@@ -139,7 +140,7 @@ changed. Do not use another package manager.
 bun run check
 ```
 
-TypeScript and Oxlint must have no findings (`bun run check`), and Rust formatting must pass (`cd clients && cargo fmt --check`).
+TypeScript and Oxlint must have no findings. In `blood/`, run `blood pkg fetch`, `blood check --all-errors` and `blood test nanime` with the pinned compiler.
 Run relevant unit suites. For the full suite, use an isolated database:
 
 ```bash

@@ -1,10 +1,10 @@
 name: Android
 
-# PRs check Rust Android cross-compilation and run Android unit tests and lint.
+# PRs build the unsigned phone and TV APK and run Android unit tests and lint.
 # Signed APKs are built when a GitHub release tagged android-v<version> is published (see DEPLOYMENT.md).
 on:
   pull_request:
-    paths: [android/**, clients/**, .github/workflows/android.yml]
+    paths: [android/**, blood/**, .gitmodules, patches/blood-*, .github/install-blood.sh, .github/workflows/android.yml]
   release:
     types: [published]
 
@@ -26,31 +26,21 @@ jobs:
     steps:
       - name: Check out source
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - name: Install Rust Android targets
-        working-directory: clients
-        run: rustup target add aarch64-linux-android armv7-linux-androideabi
-      - name: Cache Cargo
-        uses: actions/cache@v4
         with:
-          path: |
-            ~/.cargo/registry/index
-            ~/.cargo/registry/cache
-            ~/.cargo/git/db
-            clients/target
-          key: ${{ runner.os }}-android-rune-${{ hashFiles('clients/Cargo.lock') }}
-          restore-keys: |
-            ${{ runner.os }}-android-rune-
-      - name: Check Rust Android targets
-        run: ./build.sh --check-only
+          submodules: recursive
+      - name: Install Blood
+        run: ../.github/install-blood.sh
       - name: Install JDK
         uses: actions/setup-java@b843ebf9b913146b38da2eaa7aeddf76074ae1ad # v6.1.0
         with:
           distribution: temurin
           java-version: 21
+      - name: Build phone and TV libraries
+        run: ANDROID_NDK_HOME="$ANDROID_HOME/ndk/29.0.14206865" ./build.sh --release --native-only
       - name: Set up Gradle
         uses: gradle/actions/setup-gradle@3f5f9adaf7d9fecd50b5935e54106014257a94e6 # v6.4.0
-      - name: Run unit tests and lint
-        run: ./gradlew --no-daemon testDebugUnitTest lintDebug
+      - name: Run unit tests, lint and build unsigned APK
+        run: ./gradlew --no-daemon testDebugUnitTest lintDebug assembleRelease
 
   # A published android-v<version> release gets the signed APK that installed
   # apps pick up through the Nanime server. The run number keeps version codes increasing.
@@ -67,6 +57,7 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ github.event.release.tag_name }}
+          submodules: recursive
       - name: Read version from the tag
         working-directory: .
         run: |
@@ -76,28 +67,15 @@ jobs:
             exit 1
           fi
           echo "NANIME_ANDROID_VERSION_NAME=$version" >> "$GITHUB_ENV"
-      - name: Install Rust Android targets
-        working-directory: clients
-        run: rustup target add aarch64-linux-android armv7-linux-androideabi
-      - name: Cache Cargo
-        uses: actions/cache@v4
-        with:
-          path: |
-            ~/.cargo/registry/index
-            ~/.cargo/registry/cache
-            ~/.cargo/git/db
-            clients/target
-          key: ${{ runner.os }}-android-rune-release-${{ hashFiles('clients/Cargo.lock') }}
-          restore-keys: |
-            ${{ runner.os }}-android-rune-release-
-            ${{ runner.os }}-android-rune-
-      - name: Build native Rune Android libraries
-        run: ./build.sh --release --native-only
+      - name: Install Blood
+        run: ../.github/install-blood.sh
       - name: Install JDK
         uses: actions/setup-java@b843ebf9b913146b38da2eaa7aeddf76074ae1ad # v6.1.0
         with:
           distribution: temurin
           java-version: 21
+      - name: Build phone and TV libraries
+        run: ANDROID_NDK_HOME="$ANDROID_HOME/ndk/29.0.14206865" ./build.sh --release --native-only
       - name: Set up Gradle
         uses: gradle/actions/setup-gradle@3f5f9adaf7d9fecd50b5935e54106014257a94e6 # v6.4.0
       # Before the key is restored: with NANIME_ANDROID_KEYSTORE set, Gradle requires the signing passwords.

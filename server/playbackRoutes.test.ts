@@ -376,7 +376,7 @@ Dialogue: 0,0:00:00.50,0:00:02.00,Default,,0,0,0,,{\\pos(500,20)}Lantern Street
 test("styled subtitles keep their placement and come with only the attached fonts they use", async () => {
   const directory = join(target().media, "Sign Show");
   const episode = "Sign Show/Sign Show - 01.mkv";
-  const fonts = join(import.meta.dir, "../clients/assets");
+  const fonts = join(import.meta.dir, "../blood/assets");
   await mkdir(directory);
   await makeClip(join(directory, "plain.mkv"), { seconds: 3 });
   await writeFile(join(directory, "signs.ass"), STYLED);

@@ -14,7 +14,7 @@ const membership = z.object({
 type Membership = z.infer<typeof membership>;
 type Ticket = Omit<Membership, "id">;
 
-// The same keys the Rune client uses, so unsent saves and the party survive the change.
+// Keep these keys stable so pending saves and party membership survive updates.
 const savesKey = (user: number): string => `nanime-pending-progress-v1:${String(user)}`;
 const olderKey = (user: number): string => `nanime.offline.playback-outbox.${String(user)}`;
 const partyKey = (user: number): string => `nanime-party:${String(user)}`;

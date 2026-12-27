@@ -1,188 +1,321 @@
 package dev.nanime.android.shell
 
 import android.app.UiModeManager
+import android.content.ClipData
+import android.content.ClipDescription
+import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
 import android.content.res.Configuration
+import android.graphics.PixelFormat
+import android.os.Build
 import android.os.Bundle
+import android.os.PersistableBundle
 import android.view.Gravity
 import android.view.KeyEvent
 import android.view.SurfaceView
 import android.view.View
 import android.widget.FrameLayout
+import androidx.activity.ComponentActivity
+import androidx.activity.addCallback
+import androidx.core.content.edit
+import androidx.core.net.toUri
+import androidx.core.view.ViewCompat
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
 import androidx.media3.common.util.UnstableApi
 import dev.nanime.android.BuildConfig
 import dev.nanime.android.update.AppUpdater
-import dev.rune.RuneActivity
-import dev.rune.RuneClipboard
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import moe.quill.nativeui.BloodView
+import moe.quill.platform.StreamHost
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
+import org.json.JSONArray
 import org.json.JSONObject
+import java.io.File
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
+import java.security.SecureRandom
+import java.text.SimpleDateFormat
+import java.util.Base64
+import java.util.Calendar
+import java.util.Date
+import java.util.Locale
+import java.util.UUID
 import kotlin.math.roundToInt
 
-/**
- * Hosts the native Rune UI above a Media3 ExoPlayer surface for Android phones
- * and Android TV.
- */
-@UnstableApi
-class MainActivity : RuneActivity() {
-    private external fun bind()
-    private external fun unbind()
-    private external fun event(json: String)
-    private external fun response(id: Int, status: Int, bytes: ByteArray)
+private val FONTS = listOf("Geist-Regular", "Geist-Medium", "Geist-SemiBold", "Geist-Bold", "Bricolage", "NotoNanime")
+private val MEDIA_KEYS = mapOf(
+    KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE to "toggle", KeyEvent.KEYCODE_MEDIA_PLAY to "play", KeyEvent.KEYCODE_MEDIA_PAUSE to "pause",
+    KeyEvent.KEYCODE_MEDIA_STOP to "stop", KeyEvent.KEYCODE_MEDIA_NEXT to "next", KeyEvent.KEYCODE_MEDIA_PREVIOUS to "previous",
+    KeyEvent.KEYCODE_MEDIA_REWIND to "rewind", KeyEvent.KEYCODE_MEDIA_FAST_FORWARD to "forward",
+)
 
-    private val store by lazy { PreferencesSessionStore(getSharedPreferences("shell", Context.MODE_PRIVATE)) }
+/** Holds the Blood window above the video. The app itself is in blood/. */
+@UnstableApi
+class MainActivity : ComponentActivity() {
+    private val preferences by lazy { getSharedPreferences("shell", Context.MODE_PRIVATE) }
+    private val store by lazy { PreferencesSessionStore(preferences) }
     private val updater by lazy { AppUpdater(this) }
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private val television by lazy {
         getSystemService(UiModeManager::class.java)?.currentModeType == Configuration.UI_MODE_TYPE_TELEVISION
     }
-
+    private lateinit var view: BloodView
     private lateinit var video: SurfaceView
+    private lateinit var subtitles: SurfaceView
+    private lateinit var streams: Streams
+    private lateinit var player: StreamHost
+    private var playerId = -1L
     private var aspect = 16f / 9f
-    private var session: Session? = null
-    private var playback: Playback? = null
     private var fullscreen = false
+    private var session: Session? = null
     private var startup: Startup? = null
-    private var stopped = false
     private var pairing: LocalPairing? = null
     private var pairingActive = false
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        bind()
+        WindowCompat.setDecorFitsSystemWindows(window, false)
+        view = BloodView(this, ::told, true)
         video = SurfaceView(this).apply { visibility = View.GONE }
-        val root = findViewById<FrameLayout>(android.R.id.content)
-        root.addView(video, 0, FrameLayout.LayoutParams(1, 1, Gravity.CENTER))
-        // Keep the video SurfaceView behind the window so Rune's translucent overlay renders above it.
-        runeView.setZOrderOnTop(true)
-        runeView.setSurfaceTranslucent(true)
-        runeView.addOnLayoutChangeListener { _, _, _, _, _, _, _, _, _ -> fitVideo(aspect) }
-        runeView.requestFocus()
+        subtitles = SurfaceView(this).apply {
+            setZOrderMediaOverlay(true)
+            holder.setFormat(PixelFormat.TRANSLUCENT)
+        }
+        streams = Streams(this, { session }, subtitles, ::fitVideo) { setFullscreen(!fullscreen) }
+        player = StreamHost(video, streams, ::event)
+        val root = FrameLayout(this)
+        root.addView(video, FrameLayout.LayoutParams(1, 1, Gravity.CENTER))
+        // Surfaces on the same level stack in the order they're made, so this one is never hidden and shown again.
+        root.addView(subtitles, FrameLayout.LayoutParams(1, 1, Gravity.CENTER))
+        root.addView(view)
+        root.addOnLayoutChangeListener { _, _, _, _, _, _, _, _, _ -> fitVideo(aspect) }
+        ViewCompat.setOnApplyWindowInsetsListener(root) { _, insets ->
+            val edge = insets.getInsets(
+                WindowInsetsCompat.Type.systemBars() or WindowInsetsCompat.Type.displayCutout() or WindowInsetsCompat.Type.ime(),
+            )
+            val density = resources.displayMetrics.density.toDouble()
+            tell(
+                "insets",
+                JSONObject().put("top", edge.top / density).put("right", edge.right / density)
+                    .put("bottom", edge.bottom / density).put("left", edge.left / density),
+            )
+            WindowInsetsCompat.CONSUMED
+        }
+        setContentView(root)
+        onBackPressedDispatcher.addCallback(this) { tell("back", true) }
+        view.setOnKeyListener { _, key, event ->
+            val media = MEDIA_KEYS[key]
+            if (media == null || playerId < 0) return@setOnKeyListener false
+            if (event.action == KeyEvent.ACTION_DOWN) tell("media", media)
+            true
+        }
+        view.requestFocus()
 
-        val savedOrigin = store.loadOrigin()
-        if (savedOrigin != null) {
-            session = Session.create(savedOrigin, television, store, ::onSessionSaved)
-        }
-        @Suppress("DEPRECATION")
-        if (lastNonConfigurationInstance == null) {
-            startup = Startup(this) { startup = null }
-            val deviceCode = if (savedInstanceState == null) deviceLinkCode(intent) else null
-            val init = JSONObject()
-                .put("origin", savedOrigin?.value ?: JSONObject.NULL)
+        // The app reads this before anything else.
+        if (!started) view.send(unpackFonts().toByteArray())
+        started = true
+        val origin = store.loadOrigin()
+        session = origin?.let { Session.create(it, television, store, ::onSessionSaved) }
+        startup = Startup(this) { startup = null }
+        val fresh = savedInstanceState == null
+        tell(
+            "androidInit",
+            JSONObject().put("origin", origin?.value ?: JSONObject.NULL)
                 .put("hasSession", session?.cookieHeader() != null)
-                .put("deviceCode", deviceCode ?: JSONObject.NULL)
-                .put("television", television)
-            event(JSONObject().put("androidInit", init).toString())
-            val pairTarget = if (savedInstanceState == null) pairingTarget(intent) else null
-            if (pairTarget != null) {
-                handlePairingTarget(pairTarget)
-            }
+                .put("deviceCode", (if (fresh) link(intent)?.let(ServerOrigin::deviceLinkCode) else null) ?: JSONObject.NULL)
+                .put("television", television).put("seed", UUID.randomUUID().toString()),
+        )
+        if (fresh) link(intent)?.let(ServerOrigin::pairingTarget)?.let(::sendServer)
+    }
+
+    private fun unpackFonts(): String {
+        val folder = File(filesDir, "fonts").apply { mkdirs() }
+        for (name in FONTS) {
+            assets.open("$name.ttf").use { input -> File(folder, "$name.ttf").outputStream().use(input::copyTo) }
         }
+        return folder.path
     }
 
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
-        val code = deviceLinkCode(intent)
-        if (code != null) {
-            event(JSONObject().put("deviceLink", code).toString())
-            return
-        }
-        val pairTarget = pairingTarget(intent) ?: return
-        handlePairingTarget(pairTarget)
+        val link = link(intent) ?: return
+        val code = ServerOrigin.deviceLinkCode(link)
+        if (code != null) tell("deviceLink", code) else ServerOrigin.pairingTarget(link)?.let(::sendServer)
     }
 
-    override fun dispatchViewIntent(intent: Intent?) = false
+    private fun link(intent: Intent?): String? =
+        intent?.takeIf { it.flags and Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY == 0 }?.dataString
 
-    private fun deviceLinkCode(intent: Intent?): String? {
-        if (intent == null || (intent.flags and Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY) != 0) {
-            return null
-        }
-        return intent.dataString?.let(ServerOrigin::deviceLinkCode)
-    }
-
-    private fun pairingTarget(intent: Intent?): PairingTarget? {
-        if (intent == null || (intent.flags and Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY) != 0) {
-            return null
-        }
-        return intent.dataString?.let(ServerOrigin::pairingTarget)
-    }
-
-    private fun handlePairingTarget(target: PairingTarget) {
-        val origin = session?.origin ?: store.loadOrigin()
+    /** Gives another device this one's server, never its session. */
+    private fun sendServer(target: PairingTarget) {
+        val origin = session?.origin
         if (origin == null) {
-            event(
-                JSONObject()
-                    .put("pairingError", "Sign in to a server on this device first, then scan the QR code again.")
-                    .toString(),
-            )
+            tell("pairingError", "Sign in to a server on this device first, then scan the QR code again.")
             return
         }
-        scope.launch(Dispatchers.IO) {
-            val result = LocalPairing.sendOrigin(target, origin)
-            runeView.post {
-                if (isDestroyed) return@post
-                when (result) {
-                    is SendOriginResult.Code -> event(JSONObject().put("deviceLink", result.userCode).toString())
-                    is SendOriginResult.Failed -> event(JSONObject().put("pairingError", result.message).toString())
-                }
+        scope.launch {
+            when (val result = withContext(Dispatchers.IO) { LocalPairing.sendOrigin(target, origin) }) {
+                is SendOriginResult.Code -> tell("deviceLink", result.userCode)
+                is SendOriginResult.Failed -> tell("pairingError", result.message)
             }
         }
     }
 
-    override fun dispatchKeyEvent(event: KeyEvent): Boolean {
-        if (event.keyCode != KeyEvent.KEYCODE_DPAD_CENTER) return super.dispatchKeyEvent(event)
-        return super.dispatchKeyEvent(
-            KeyEvent(
-                event.downTime,
-                event.eventTime,
-                event.action,
-                KeyEvent.KEYCODE_ENTER,
-                event.repeatCount,
-                event.metaState,
-                event.deviceId,
-                event.scanCode,
-                event.flags,
-                event.source,
-            ),
-        )
+    private fun event(json: String) = view.send(("e$json").toByteArray())
+
+    private fun tell(name: String, value: Any) = event(JSONObject().put(name, value).toString())
+
+    private fun reply(id: Int, status: Int, body: ByteArray) {
+        val message = ByteBuffer.allocate(9 + body.size).order(ByteOrder.LITTLE_ENDIAN)
+        view.send(message.put('r'.code.toByte()).putInt(id).putInt(status).put(body).array())
+    }
+
+    private fun told(bytes: ByteArray) {
+        if (isDestroyed || bytes.isEmpty()) return
+        val json = String(bytes, 1, bytes.size - 1)
+        if (bytes[0] == 'p'.code.toByte()) order(json) else command(JSONObject(json))
+    }
+
+    private fun order(json: String) {
+        val order = JSONObject(json)
+        val id = order.getLong("id")
+        when (order.getString("op")) {
+            "open" -> {
+                if (id != playerId) streams.reset()
+                playerId = id
+                video.visibility = View.VISIBLE
+                event(JSONObject().put("id", id).put("fullscreen", fullscreen).toString())
+            }
+            "close" -> if (id == playerId) {
+                playerId = -1
+                video.visibility = View.GONE
+                if (fullscreen) setFullscreen(false)
+            }
+        }
+        player.order(json)
+    }
+
+    private fun command(message: JSONObject) {
+        val user = message.optLong("user")
+        when (message.getString("op")) {
+            "http" -> request(message)
+            "art" -> art(message)
+            "origin" -> {
+                pairingActive = false
+                stopPairing()
+                session = Session.create(message.getString("url"), television, store, ::onSessionSaved)
+                session?.let { store.saveOrigin(it.origin) }
+            }
+            "clearSession" -> session?.clear()
+            "startPairing" -> { pairingActive = true; startPairing() }
+            "stopPairing" -> { pairingActive = false; stopPairing() }
+            "leave" -> moveTaskToBack(true)
+            "copyInvite" -> tell("copiedInvite", copy(message.getString("url")))
+            "copyText" -> event(
+                JSONObject().put("copiedText", message.getString("tag")).put("ok", copy(message.getString("text"))).toString(),
+            )
+            "recall" -> event(
+                JSONObject().put("recalled", user).put("items", preferences.getString("saves:$user", null) ?: JSONObject.NULL).toString(),
+            )
+            "keep" -> preferences.edit { putString("saves:$user", if (message.isNull("items")) null else message.getString("items")) }
+            // A party lasts as long as the app does, as it did before.
+            "partyRecall" -> tell("party", JSONObject().put("saved", JSONObject.NULL).put("invite", JSONObject.NULL).put("ticket", ticket()))
+            "partyTicket" -> tell("ticket", ticket())
+            "when" -> message.getJSONArray("times").let { times -> tell("when", JSONArray((0 until times.length()).map { moment(times.getLong(it)) })) }
+            "visit" -> message.getString("url").takeIf { it.startsWith("https://") }?.let {
+                runCatching { startActivity(Intent(Intent.ACTION_VIEW, it.toUri())) }
+            }
+        }
+    }
+
+    private fun request(message: JSONObject) {
+        val id = message.getInt("id")
+        val server = session ?: return reply(id, 0, byteArrayOf())
+        server.request(message.getString("path"), message.getString("method"), if (message.isNull("body")) null else message.getString("body")) {
+            if (!isDestroyed && server === session) reply(id, it.status, it.data)
+            startup?.ready = true
+        }
+    }
+
+    private fun art(message: JSONObject) {
+        val density = resources.displayMetrics.density
+        session?.request(message.getString("path")) { reply ->
+            if (reply.status != 200) return@request
+            scope.launch {
+                val picture = withContext(Dispatchers.Default) {
+                    cropArt(reply.data, message.getString("key"), message.getInt("w"), message.getInt("h"), density)
+                }
+                picture?.let(view::send)
+            }
+        }
+    }
+
+    private fun copy(text: String): Boolean = text.isNotBlank() && runCatching {
+        val clip = ClipData.newPlainText("secret", text)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            clip.description.extras = PersistableBundle().apply { putBoolean(ClipDescription.EXTRA_IS_SENSITIVE, true) }
+        }
+        getSystemService(ClipboardManager::class.java).setPrimaryClip(clip)
+    }.isSuccess
+
+    private fun ticket(): JSONObject {
+        val secret = ByteArray(32).also(SecureRandom()::nextBytes)
+        return JSONObject().put("memberToken", Base64.getUrlEncoder().withoutPadding().encodeToString(secret))
+            .put("connectionId", UUID.randomUUID().toString()).put("incarnation", 1)
+    }
+
+    /** A moment as people here would say it, such as Today or Dec 4. */
+    private fun moment(at: Long): JSONObject {
+        fun day(offset: Int) = Calendar.getInstance().apply { add(Calendar.DATE, offset) }
+        val then = Calendar.getInstance().apply { timeInMillis = at }
+        fun same(other: Calendar) =
+            then[Calendar.YEAR] == other[Calendar.YEAR] && then[Calendar.DAY_OF_YEAR] == other[Calendar.DAY_OF_YEAR]
+        val said = when {
+            same(day(0)) -> "Today"
+            same(day(-1)) -> "Yesterday"
+            then[Calendar.YEAR] == day(0)[Calendar.YEAR] -> SimpleDateFormat("MMM d", Locale.US).format(Date(at))
+            else -> SimpleDateFormat("MMM d, yyyy", Locale.US).format(Date(at))
+        }
+        return JSONObject().put("at", at).put("day", said).put("time", SimpleDateFormat("h:mm a", Locale.US).format(Date(at)))
     }
 
     private fun fitVideo(ratio: Float) {
         aspect = ratio
-        val width = runeView.width
-        val height = runeView.height
+        val w = minOf(view.width, (view.height * ratio).roundToInt())
+        val h = minOf(view.height, (view.width / ratio).roundToInt())
         val params = video.layoutParams
-        val w = minOf(width, (height * ratio).roundToInt())
-        val h = minOf(height, (width / ratio).roundToInt())
-        if (params.width != w || params.height != h) {
-            params.width = w
-            params.height = h
+        if (params.width == w && params.height == h) return
+        params.width = w
+        params.height = h
+        video.post {
             video.layoutParams = params
+            subtitles.layoutParams = FrameLayout.LayoutParams(w, h, Gravity.CENTER)
         }
     }
 
     private fun setFullscreen(on: Boolean) {
         fullscreen = on
-        val bars = WindowCompat.getInsetsController(window, runeView)
+        val bars = WindowCompat.getInsetsController(window, view)
         if (on) {
             bars.systemBarsBehavior = WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
             bars.hide(WindowInsetsCompat.Type.systemBars())
         } else {
             bars.show(WindowInsetsCompat.Type.systemBars())
         }
+        if (playerId >= 0) event(JSONObject().put("id", playerId).put("fullscreen", on).toString())
     }
 
     private fun onSessionSaved() {
-        runeView.post { if (!isDestroyed) checkForUpdate() }
+        view.post { if (!isDestroyed) checkForUpdate() }
     }
 
     private fun checkForUpdate() {
@@ -191,206 +324,103 @@ class MainActivity : RuneActivity() {
         scope.launch { updater.checkAndInstall(current.origin, cookie, this@MainActivity) }
     }
 
-    // Enqueue commands so Media3 callbacks never re-enter Rune during a frame.
-    fun command(json: String) {
-        runeView.post { if (!isDestroyed) dispatch(JSONObject(json)) }
-    }
-
-    private fun dispatch(message: JSONObject) {
-        val op = message.getString("op")
-        val server = session
-        val id = message.optLong("id")
-        when (op) {
-            "ready" -> startup?.ready = true
-            "copyInvite" -> {
-                val url = message.optString("url")
-                val copied = url.isNotBlank() && RuneClipboard.getOrCreate(this).writeText(url, sensitive = true) == null
-                event(JSONObject().put("copiedInvite", copied).toString())
-            }
-            "copyText" -> {
-                val tag = message.optString("tag")
-                val text = message.optString("text")
-                val copied = text.isNotBlank() && RuneClipboard.getOrCreate(this).writeText(text, sensitive = true) == null
-                event(JSONObject().put("copiedText", tag).put("ok", copied).toString())
-            }
-            "close" -> if (playback == null || id == playback?.id) close()
-            "startPairing" -> {
-                pairingActive = true
-                startPairingServer()
-            }
-            "stopPairing" -> {
-                pairingActive = false
-                stopPairingServer()
-            }
-            "origin" -> {
-                close()
-                pairingActive = false
-                stopPairingServer()
-                val created = Session.create(message.getString("url"), television, store, ::onSessionSaved)
-                if (created != null) {
-                    store.saveOrigin(created.origin)
-                }
-                session = created
-            }
-            "clearSession" -> session?.clear()
-            "http" -> {
-                val body = if (message.isNull("body")) null else message.getString("body")
-                if (server == null) {
-                    response(id.toInt(), 0, byteArrayOf())
-                } else {
-                    server.request(message.getString("path"), message.getString("method"), body) {
-                        if (!isDestroyed && server === session) response(id.toInt(), it.status, it.data)
-                    }
-                }
-            }
-            "open" -> {
-                playback?.close()
-                playback = null
-                val sample = message.optBoolean("sample")
-                if (sample && !BuildConfig.DEBUG) {
-                    event(JSONObject().put("id", id).put("error", "Sample playback is unavailable in release builds.").toString())
-                    return
-                }
-                if (!sample && server == null) {
-                    event(JSONObject().put("id", id).put("error", "Sign in to play this video.").toString())
-                    return
-                }
-                event(JSONObject().put("id", id).put("fullscreen", fullscreen).toString())
-                video.visibility = View.VISIBLE
-                val source = if (sample) null else server
-                playback = Playback(source, video, message, ::fitVideo, ::event).also {
-                    if (!stopped) it.start()
-                }
-            }
-            else -> if (id == playback?.id) {
-                when (op) {
-                    "fullscreen" -> {
-                        setFullscreen(!fullscreen)
-                        event(JSONObject().put("id", id).put("fullscreen", fullscreen).toString())
-                    }
-                    else -> playback?.command(message)
-                }
-            }
-        }
-    }
-
-    private fun startPairingServer() {
-        stopPairingServer()
+    private fun startPairing() {
+        stopPairing()
         val host = LocalPairing.localLanAddress()
-        if (host == null) {
+        val created = host?.let {
+            runCatching { LocalPairing(it, television, BuildConfig.APPLICATION_ID, ::completePairing) }.getOrNull()
+        }
+        if (created == null) {
             pairingActive = false
-            event(
-                JSONObject()
-                    .put("pairingError", "Connect to Wi-Fi to sign in with a QR code, or enter your server address.")
-                    .toString(),
+            tell(
+                "pairingError",
+                if (host == null) "Connect to Wi-Fi to sign in with a QR code, or enter your server address."
+                else "Could not start QR code sign-in. Enter your server address.",
             )
             return
         }
-        val created = runCatching {
-            LocalPairing(host, television, BuildConfig.APPLICATION_ID, ::completePairing)
-        }.getOrNull()
-        if (created == null) {
-            pairingActive = false
-            event(JSONObject().put("pairingError", "Could not start QR code sign-in. Enter your server address.").toString())
-            return
-        }
         pairing = created
-        event(JSONObject().put("pairingReady", JSONObject().put("url", created.pairingUrl)).toString())
+        tell("pairingReady", created.pairingUrl)
     }
 
-    private fun stopPairingServer() {
+    private fun stopPairing() {
         pairing?.close()
         pairing = null
     }
 
+    /** Runs on the pairing server's own thread. */
     private fun completePairing(origin: ServerOrigin): PairResult {
-        if (isDestroyed) {
-            return PairResult.Failed("Pairing was cancelled.")
-        }
+        if (isDestroyed) return PairResult.Failed("Pairing was cancelled.")
         val candidate = Session.create(origin, television, store, ::onSessionSaved)
             ?: return PairResult.Failed("Enter a server address like https://anime.example.com")
-        val request = Request.Builder()
-            .url("${origin.url}api/auth/device")
-            .post(byteArrayOf().toRequestBody())
-            .build()
+        val request = Request.Builder().url("${origin.url}api/auth/device").post(byteArrayOf().toRequestBody()).build()
         val payload = try {
             candidate.client.newCall(request).execute().use { response ->
-                if (!response.isSuccessful) {
-                    return PairResult.Failed("Could not reach that Nanime server.")
-                }
-                val raw = if (response.body.source().request(65536L + 1)) "" else response.body.string()
-                JSONObject(raw)
+                if (!response.isSuccessful) return PairResult.Failed("Could not reach that Nanime server.")
+                JSONObject(if (response.body.source().request(65536L + 1)) "" else response.body.string())
             }
         } catch (_: Exception) {
             return PairResult.Failed("Could not reach that Nanime server. Check the address and try again.")
         }
         val deviceCode = payload.optString("deviceCode")
         val userCode = payload.optString("userCode")
-        val rawInterval = payload.optDouble("interval", 2.0)
-        val interval = if (rawInterval.isFinite() && rawInterval > 0.0) rawInterval else 2.0
+        val interval = payload.optDouble("interval", 2.0).takeIf { it.isFinite() && it > 0.0 } ?: 2.0
         if (deviceCode.isBlank() || !ServerOrigin.isValidDeviceCode(userCode)) {
             return PairResult.Failed("That address does not look like a Nanime server.")
         }
-        runeView.post {
+        view.post {
             if (isDestroyed || !pairingActive) return@post
             pairingActive = false
             pairing = null
             store.saveOrigin(origin)
             session = candidate
-            val complete = JSONObject()
-                .put("origin", origin.value)
-                .put("deviceCode", deviceCode)
-                .put("userCode", userCode)
-                .put("interval", interval)
-            event(JSONObject().put("pairingComplete", complete).toString())
+            tell(
+                "pairingComplete",
+                JSONObject().put("origin", origin.value).put("deviceCode", deviceCode).put("userCode", userCode).put("interval", interval),
+            )
         }
         return PairResult.Paired(userCode)
     }
 
-    private fun close() {
-        playback?.close()
-        playback = null
-        video.visibility = View.GONE
-        if (fullscreen) setFullscreen(false)
-    }
-
     override fun onStart() {
         super.onStart()
-        stopped = false
         startup?.start()
-        playback?.start()
-        if (pairingActive && pairing == null) {
-            startPairingServer()
-        }
+        player.start()
+        if (pairingActive && pairing == null) startPairing()
     }
 
     override fun onResume() {
         super.onResume()
-        event(JSONObject().put("hidden", false).toString())
+        tell("hidden", false)
+        tell("online", true)
+        // Without a server nothing is asked for, so there is nothing to wait for.
+        if (session?.cookieHeader() == null) startup?.ready = true
         checkForUpdate()
     }
 
     override fun onPause() {
-        event(JSONObject().put("hidden", true).toString())
+        tell("hidden", true)
         super.onPause()
     }
 
     override fun onStop() {
-        stopped = true
         startup?.pause()
-        playback?.stop()
-        stopPairingServer()
+        player.stop()
+        stopPairing()
         super.onStop()
     }
 
     override fun onDestroy() {
         scope.cancel()
         pairingActive = false
-        stopPairingServer()
-        close()
+        stopPairing()
+        player.close()
         startup?.dismiss()
-        session = null
-        unbind()
         super.onDestroy()
+    }
+
+    private companion object {
+        /** The app's thread outlives the activity. */
+        var started = false
     }
 }

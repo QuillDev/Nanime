@@ -1,22 +1,17 @@
 /** Nanime's side of the shared player: which address an episode has, and keeping its server session alive. */
 import { z } from "zod";
-import { HLS_SESSION_IDLE_MS, HLS_WARM_IDLE_MS } from "../../../shared/playback.ts";
-import { attachmentLifecycle } from "../../../clients/web/lib/attachmentLifecycle.ts";
-import { markCodecUnplayable } from "../../../clients/web/lib/hevcPlayback.ts";
-import { hlsUrl, leasedHlsUrl, type HlsPlaybackLease } from "../../../clients/web/lib/hlsApi.ts";
-import { createSessionRenewal, releaseSafely, sessionDetails } from "../../../clients/web/lib/managedHlsPlayback.ts";
-import { hlsTimelineOffset } from "../../../clients/web/lib/mediaTimeline.ts";
-import { convertedStreamPreferred } from "../../../clients/web/lib/streamPreference.ts";
-import { streamUrl, subtitleUrl } from "../../../clients/web/lib/urls.ts";
+import { HLS_SEGMENT_SECONDS, HLS_SESSION_IDLE_MS, HLS_WARM_IDLE_MS } from "../../../shared/playback.ts";
+import { markCodecUnplayable } from "./lib/hevcPlayback.ts";
+import { hlsUrl, leasedHlsUrl, type HlsPlaybackLease } from "./lib/hlsApi.ts";
+import { ConversionNeededError, createSessionRenewal, releaseSafely, sessionDetails } from "./lib/managedHlsPlayback.ts";
+import { convertedStreamPreferred } from "./lib/streamPreference.ts";
+import { streamUrl, subtitleUrl } from "./lib/urls.ts";
 import { streamHost, type Found, type Problem } from "nako-stream";
 
 const episode = z.object({ rel: z.string(), sample: z.boolean(), direct: z.boolean(), audio: z.int32().nullable() });
 const read = (source: string): z.infer<typeof episode> => episode.parse(JSON.parse(source));
 
 const NEEDS_CONVERSION = "This video needs conversion on the server before it can play.";
-class ConversionNeededError extends Error {
-  override readonly name = "ConversionNeededError";
-}
 
 type NanimeFound = Found & { readonly codec?: string | null };
 interface Wanted { readonly rel: string; readonly audio: number | null; readonly position: number; readonly signal: AbortSignal }
@@ -24,31 +19,20 @@ async function openSession({ rel, audio, position, signal }: Wanted): Promise<Na
   const baseUrl = hlsUrl(rel, audio, position);
   const playerId = crypto.randomUUID();
   let lease: HlsPlaybackLease = { playerId, leaseId: crypto.randomUUID() };
-  const lifecycle = attachmentLifecycle(() => { void releaseSafely(lease); });
-  signal.addEventListener("abort", lifecycle.dispose);
-  async function attach(): Promise<NanimeFound> {
-    const url = leasedHlsUrl(baseUrl, lease);
-    const [{ hlsConfig }, details] = await Promise.all([import("../../../clients/web/lib/hlsPlayback.ts"), sessionDetails(url)]);
-    if (details.transcodeRequired) {
-      throw new ConversionNeededError();
-    }
-    const offset = details.offset ?? hlsTimelineOffset(position);
-    // A finished stream's session is renewed in place, so a long pause doesn't start it over.
-    const renewal = details.vod && details.sessionId !== null
-      ? { sessionRenewal: createSessionRenewal({ baseUrl, initial: { session: details.sessionId, lease: lease.leaseId }, lifecycle, onLeaseChange(next) { lease = next; }, playerId }) }
-      : null;
-    const playlist = details.playlist === null ? null : { playlist: details.playlist };
-    return {
-      url, hls: true, offset, codec: details.passthroughCodec, release: lifecycle.dispose,
-      idleMs: details.vod ? HLS_WARM_IDLE_MS : HLS_SESSION_IDLE_MS, config: () => hlsConfig({ url, resumeAt: position, timelineOffset: offset, ...playlist, ...renewal }),
-    };
-  }
-  try {
-    return await attach();
-  } catch (error) {
-    lifecycle.dispose();
-    throw error;
-  }
+  // The host aborts on stop, including when a stream fails or is still opening.
+  signal.addEventListener("abort", () => { void releaseSafely(lease); }, { once: true });
+  const url = leasedHlsUrl(baseUrl, lease);
+  const [{ hlsConfig }, details] = await Promise.all([import("./lib/hlsPlayback.ts"), sessionDetails(url)]);
+  const offset = details.offset ?? Math.floor(position / HLS_SEGMENT_SECONDS) * HLS_SEGMENT_SECONDS;
+  // A finished stream's session is renewed in place, so a long pause doesn't start it over.
+  const renewal = details.vod && details.sessionId !== null
+    ? { sessionRenewal: createSessionRenewal({ baseUrl, initial: { session: details.sessionId, lease: lease.leaseId }, signal, onLeaseChange(next) { lease = next; }, playerId }) }
+    : null;
+  const playlist = details.playlist === null ? null : { playlist: details.playlist };
+  return {
+    url, hls: true, offset, codec: details.passthroughCodec,
+    idleMs: details.vod ? HLS_WARM_IDLE_MS : HLS_SESSION_IDLE_MS, config: () => hlsConfig({ url, resumeAt: position, timelineOffset: offset, ...playlist, ...renewal }),
+  };
 }
 
 /** Which way each episode plays here, after its own file or codec has failed. */
@@ -92,8 +76,7 @@ export function nanimeStreams(event: (json: string) => void): (json: string) => 
       if (direct && audio === null && choices.direct(source)) {
         return { url: streamUrl(rel), hls: false };
       }
-      const session = await openSession({ rel, audio, position, signal });
-      return session;
+      return await openSession({ rel, audio, position: Number.isFinite(position) ? Math.max(0, position) : 0, signal });
     },
     captions: ({ source, track, offset }) => subtitleUrl(read(source).rel, Number(track), offset),
     async styled({ source, track, ...player }) {

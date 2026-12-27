@@ -19,9 +19,7 @@
     "es2024": true
   },
   "ignorePatterns": [
-    "clients/web/generated/**",
-    "clients/web/dist/**",
-    "clients/target/**",
+    "blood/web/generated/**",
     "dist/**"
   ],
   "jsPlugins": [

@@ -58,3 +58,30 @@ export function arrival(): Arrival {
     android: navigator.userAgent.includes("Android") && !navigator.userAgent.includes("NanimeAndroid/"),
   };
 }
+
+export function applyRoute(path: string, replace: boolean): void {
+  if (!path.startsWith("/") || path.startsWith("//") || path.includes("#setup=")) {
+    return;
+  }
+  const current = `${location.pathname}${location.search}${location.hash}`;
+  if (path === current) {
+    return;
+  }
+  if (replace) {
+    history.replaceState(null, "", path);
+  } else {
+    history.pushState(null, "", path);
+  }
+}
+
+export function watchRoute(tell: (json: string) => void): void {
+  globalThis.addEventListener("popstate", () => {
+    // Reload setup links so the token leaves the address before anything handles it.
+    if (location.hash.startsWith("#setup=")) {
+      location.reload();
+      return;
+    }
+    const { pathname, search, hash } = location;
+    tell(JSON.stringify({ routeChange: { pathname, search, hash } }));
+  });
+}

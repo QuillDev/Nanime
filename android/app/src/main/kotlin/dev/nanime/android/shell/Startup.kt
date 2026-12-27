@@ -15,7 +15,7 @@ import android.view.View
 import android.view.WindowManager
 import kotlin.math.roundToInt
 
-// A separate window keeps the sign above Rune's on-top SurfaceView, including on TV.
+// A separate window keeps the sign above the on-top SurfaceView, including on TV.
 internal class Startup(activity: Activity, private val finished: () -> Unit) :
     Dialog(activity, android.R.style.Theme_Translucent_NoTitleBar_Fullscreen) {
     var ready = false

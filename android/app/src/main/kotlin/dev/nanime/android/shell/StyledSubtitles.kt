@@ -6,6 +6,7 @@ import android.os.Handler
 import android.os.HandlerThread
 import android.system.Os
 import android.view.SurfaceView
+import androidx.media3.common.util.UnstableApi
 import io.github.peerless2012.ass.Ass
 import io.github.peerless2012.ass.AssTexType
 import moe.quill.platform.StreamHost
@@ -15,6 +16,7 @@ import java.util.concurrent.atomic.AtomicLong
 import java.util.function.Consumer
 
 /** Draws one ASS track on its own thread, between the video and the app. */
+@UnstableApi
 private class StyledSubtitles(private val surface: SurfaceView, text: ByteArray, fonts: List<ByteArray>) : StreamHost.Drawn {
     private val thread = HandlerThread("Subtitles").apply { start() }
     private val worker = Handler(thread.looper)
@@ -78,6 +80,7 @@ private class StyledSubtitles(private val surface: SurfaceView, text: ByteArray,
 }
 
 /** Gets a track and the fonts it uses. Answers null when it has no styling. A font that can't be read is left out. */
+@UnstableApi
 internal fun loadStyledSubtitles(
     server: Session, query: String, track: String, surface: SurfaceView, answer: Consumer<StreamHost.Drawn?>,
 ): Runnable {

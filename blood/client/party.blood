@@ -3,7 +3,7 @@ namespace nanime
 
 @derive(std.Json) @std.Json(rename_all: "camelCase")
 struct Ticket { member_token: str, connection_id: str, incarnation: u64 }
-/// What this tab needs to stay in a party, kept in the form the Rune client uses.
+/// What this tab needs to stay in a party across reloads.
 @derive(std.Json) @std.Json(rename_all: "camelCase")
 struct Membership { id: str, member_token: str, connection_id: str, incarnation: u64 }
 @derive(std.Json) @std.Json(rename_all: "camelCase")

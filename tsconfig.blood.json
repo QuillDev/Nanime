@@ -1,7 +1,0 @@
-{
-  "extends": "./tsconfig.json",
-  "compilerOptions": {
-    "paths": { "nako-window": ["./blood/web/page/nakoWindow.d.ts"], "nako-stream": ["./blood/web/page/nakoStream.d.ts"] }
-  },
-  "include": ["blood/web/page/*.ts"]
-}

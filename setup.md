@@ -5,7 +5,8 @@ with Git available.
 
 ## Requirements
 
-- [Bun](https://bun.sh/) 1.3 or newer
+- [Bun](https://bun.sh/) 1.4.0
+- [Blood](https://github.com/anomalyco/blood/releases/tag/v0.0.24) 0.0.24 in `~/.blood/toolchains/v0.0.24` (or set `BLOOD` to its executable), Clang and `wasm-ld`
 - `ffmpeg` and `ffprobe` on `PATH`
 - A directory containing your media
 
@@ -20,7 +21,7 @@ ffprobe -version
 ## Install
 
 ```sh
-git clone https://github.com/QuillDev/Nanime.git
+git clone --recurse-submodules https://github.com/QuillDev/Nanime.git
 cd Nanime
 bun install
 cp .env.example .env
@@ -115,9 +116,10 @@ credentials out of the repository.
 
 ## Local development
 
-Set the local browser origin:
+Use a separate development database and media directory. The dev server proxies API and media requests to port 18096 on loopback:
 
 ```dotenv
+PORT=18096
 NANIME_PUBLIC_ORIGIN=http://localhost:5173
 NANIME_SECURE_COOKIES=false
 NANIME_TRUST_PROXY=false
@@ -133,7 +135,7 @@ bun run start
 bun run dev
 ```
 
-Open `http://localhost:5173`.
+Open `http://localhost:5173`. Restart `bun run dev` after changing Blood code.
 
 ## Update
 

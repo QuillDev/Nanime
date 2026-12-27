@@ -7,11 +7,15 @@
     "module": "ESNext",
     "moduleResolution": "bundler",
     "types": ["vite/client"],
+    "paths": {
+      "nako-window": ["./blood/web/page/nakoWindow.d.ts"],
+      "nako-stream": ["./blood/web/page/nakoStream.d.ts"]
+    },
     "noEmit": true,
     "allowImportingTsExtensions": true,
     "verbatimModuleSyntax": true,
     "isolatedModules": true,
     "skipLibCheck": true
   },
-  "include": ["clients/web/*.ts", "clients/web/lib/*.ts", "shared/*.ts"]
+  "include": ["blood/web/page/**/*.ts", "shared/*.ts"]
 }

@@ -1,5 +1,5 @@
-import sign from "../assets/startup/sign.webp";
-import sound from "../assets/startup/sign.wav";
+import sign from "../../assets/startup/sign.webp";
+import sound from "../../assets/startup/sign.wav";
 
 function requestSound(context: AudioContext, signal: AbortSignal) {
   async function resume() {
@@ -57,7 +57,6 @@ function dismiss(status: HTMLDialogElement, view: HTMLElement) {
   if (view.isConnected) {
     status.close();
     status.remove();
-    document.querySelector<HTMLCanvasElement>("canvas[data-rune-canvas]")?.focus();
   }
 }
 
@@ -125,7 +124,7 @@ function animate(status: HTMLDialogElement, view: HTMLElement, playback: Playbac
   function tick() {
     const ms = (hidden ?? performance.now()) - start;
     const done = ms >= 2000 && status.dataset["ready"] !== undefined;
-    if (!view.isConnected || done || document.querySelector("[data-rune-error]")) {
+    if (!view.isConnected || done) {
       events.abort();
       dismiss(status, view);
       return;
