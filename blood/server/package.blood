@@ -1,0 +1,11 @@
+/// Nanime's server: accounts, the library, playback and downloads over HTTP.
+Package {
+    name: "nanime.server"
+    entry: "nanime.server.main"
+    deps: [
+        Dep { name: "nako_sqlite", source: .Path { path: "../sqlite" }, caps: [.Clock], allow_ffi: true }
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "sql", source: .Blood, caps: [.Clock] }
+    ]
+    ffi: Ffi { symbols: ["getpeername"] }
+}
