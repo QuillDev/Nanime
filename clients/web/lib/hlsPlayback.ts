@@ -214,7 +214,7 @@ function prefetchedPlaylistLoader(url: string, playlist: string): PlaylistLoader
   };
 }
 
-function hlsConfig(options: HlsAttachment): Partial<HlsConfig> {
+export function hlsConfig(options: Omit<HlsAttachment, "video" | "onError">): Partial<HlsConfig> {
   const config: Partial<HlsConfig> = {
     autoStartLoad: false,
     maxBufferLength: 30,

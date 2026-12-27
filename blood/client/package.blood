@@ -1,0 +1,13 @@
+/// Nanime's screens and state. A host sends events in and carries out the commands left in `App.out`.
+Package {
+    name: "nanime"
+    caps: []
+    deps: [
+        Dep { name: "ui", allow_ffi: true }
+        Dep { name: "ui.app", allow_ffi: true }
+        Dep { name: "nako.ui", allow_ffi: true }
+        Dep { name: "nako.native", allow_ffi: true }
+        Dep { name: "nako.platform", allow_ffi: true }
+        Dep { name: "regex", source: .Blood }
+    ]
+}

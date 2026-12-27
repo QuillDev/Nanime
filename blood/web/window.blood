@@ -1,0 +1,92 @@
+namespace nanime.web
+
+extern service Page {
+    /// Carries out one JSON command. The page answers later with `nanime_event`.
+    fn send(json: [u8]) = "nanime_send";
+}
+
+/// Hands the page every waiting command, and the player its orders.
+priv fn tell(mut s: nanime.App) needs { Page, nako.platform.StreamPage } {
+    provide { nako.platform.Streams.Browser } { s.carry_out() }
+    for json in s.out { Page.send(json) }
+    s.out.clear()
+}
+
+priv struct Tab { runner: ui.app.Runner<ui.app.Main, nanime.Msg>, app: nanime.App }
+
+@derive(std.Json)
+priv struct Start { origin: str, seed: str, pathname: str, search: str, error: str, user: str, setup: str, reset: bool, android: bool }
+
+@export("nanime_open")
+pub fn open(w: f32, h: f32, now: f64, json: [u8]) -> u64 {
+    provide { nako.native.Window } {
+        let runner = ui.app.Runner.open<ui.app.Main, nanime.Msg>()
+        for (face, name) in nanime.FONTS { runner.font(face, name) }
+        let app = nanime.App { w, h, now }
+        let from = std.json.decode_bytes<Start>(json) catch { std.json.Bad { .. } => Start { origin: "", seed: "", pathname: "", search: "", error: "", user: "", setup: "", reset: false, android: false } }
+        app.origin = from.origin
+        app.seed = from.seed
+        app.is_android = from.android
+        if from.search == "?episode=sample" { app.sample() } else {
+            app.arrive(nanime.Address { pathname: from.pathname, search: from.search })
+            app.auth.error = nanime.anilist_error(from.error)
+            if !from.user.is_empty() && !from.setup.is_empty() { app.invite(from.user, from.setup, from.reset) }
+            app.restore()
+        }
+        std.hot.box_new(Tab { runner: move runner, app: move app })
+    }
+}
+
+@export("nanime_event")
+pub fn event(id: u64, now: f64, json: [u8]) {
+    let text = std.text.from_utf8_lossy(json)
+    provide { Page, nako.platform.StreamPage } {
+        std.hot.with_box_mut<Tab, ()>(id) { mut t =>
+            t.app.now = now
+            t.app.event(text)
+            // A page being closed gets no more turns, and its last save must still be kept.
+            tell(mut t.app)
+            t.runner.invalidate_all()
+        }
+    }
+}
+
+@export("nanime_reply")
+pub fn reply(id: u64, now: f64, request: u32, status: u32, body: [u8]) {
+    std.hot.with_box_mut<Tab, ()>(id) { mut t =>
+        t.app.now = now
+        t.app.reply(request, status, body)
+        t.runner.invalidate_all()
+    }
+}
+
+/// A picture the app asked for, as RGBA. An empty one could not be loaded.
+@export("nanime_art")
+pub fn art(id: u64, w: u32, h: u32, key: [u8], rgba: [u8]) {
+    provide { nako.native.Window } {
+        std.hot.with_box_mut<Tab, ()>(id) { mut t => t.app.painted(mut t.runner, std.text.from_utf8_lossy(key), w, h, rgba) }
+    }
+}
+
+@export("nanime_pointer")
+pub fn pointer(id: u64, x: f32, y: f32, now: f64) -> u32 {
+    std.hot.with_box_mut<Tab, u32>(id) { mut t =>
+        t.app.now = now
+        if !t.app.pointed(x, y) { return 0 }
+        t.runner.invalidate_all()
+        1
+    }
+}
+
+@export("nanime_turn")
+pub fn turn(id: u64, w: f32, h: f32, now: f64) -> u32 {
+    provide { nako.native.Window, Page, nako.platform.StreamPage } {
+        std.hot.with_box_mut<Tab, u32>(id) { mut t =>
+            t.app.now = now
+            if t.app.w != w || t.app.h != h { t.app.w = w; t.app.h = h; t.runner.invalidate_all() }
+            let running = t.app.turn(mut t.runner)
+            tell(mut t.app)
+            if running { 1 } else { 0 }
+        }
+    }
+}

@@ -1,0 +1,42 @@
+/// Pictures, cropped to size by the host and kept as uploaded images.
+namespace nanime
+
+/// The renderer holds 256 pictures. Leave some for everything else.
+const MOST_ART: u64 = 200
+
+pub struct Piece { pub key: str, pub image: ui.ImageId = ui.ImageId.none(), used: u64 = 0 }
+
+pub struct Art { pub pieces: Vec<Piece> = [], turn: u64 = 0 }
+
+@derive(std.Json)
+struct ArtAsk { op: str = "art", key: str, path: str, w: u32, h: u32 }
+
+struct Wanted { key: str, path: str, w: u32, h: u32 }
+
+fn art_path(source: Option<str>, width: u32, rel: str) -> str {
+    if source is .Some(url) { "/api/art?src=${escaped(url)}&w=$width" } else { "/thumbnail?path=${escaped(rel)}" }
+}
+
+fn Art.find(a: Art, key: str) -> Option<u64> {
+    for i in 0..a.pieces.len() { if a.pieces[i].key == key { return .Some(i) } }
+    .None
+}
+
+/// Asks for what the last frame wanted and drops what has gone unused the longest. Returns images to free.
+fn Art.settle(mut a: Art, wanted: [Wanted], mut out: Vec<str>) -> Vec<ui.ImageId> {
+    a.turn += 1
+    for one in wanted {
+        if a.find(one.key) is .Some(i) { a.pieces[i].used = a.turn; continue }
+        a.pieces.push(Piece { key: one.key.clone(), used: a.turn })
+        put(ArtAsk { key: one.key.clone(), path: one.path.clone(), w: one.w, h: one.h }, mut out)
+    }
+    let freed: Vec<ui.ImageId> = []
+    while a.pieces.len() > MOST_ART {
+        let old: u64 = 0
+        for i in 1..a.pieces.len() { if a.pieces[i].used < a.pieces[old].used { old = i } }
+        if a.pieces[old].used == a.turn { break }
+        if !a.pieces[old].image.is_none() { freed.push(a.pieces[old].image) }
+        let _ = try a.pieces.remove(old)
+    }
+    freed
+}

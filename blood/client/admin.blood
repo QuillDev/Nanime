@@ -1,0 +1,429 @@
+/// The admin pages: their navigation, what they load and the system page.
+namespace nanime
+
+@derive(Copy, Eq)
+pub enum Desktab { System, Users, Agents, Find, Downloads, History, Files, Videos }
+
+/// Something an admin page reads from the server.
+enum Read<T> { Loading, Failed(str), Ready(T) }
+
+@derive(Copy, Eq)
+enum Part { Storage, Scan, Metadata, Users, Agents, History, Files }
+
+@derive(Copy, Eq)
+pub enum Job { Scan, Metadata }
+
+@derive(std.Json) @std.Json(rename_all: "camelCase")
+struct Storage { total_bytes: u64, available_bytes: u64 }
+@derive(std.Json) @std.Json(rename_all: "camelCase")
+struct Scan { entry_count: u64, scanning: bool, last_scanned_at: Option<i64> = .None }
+@derive(std.Json) @std.Json(rename_all: "camelCase")
+struct Refreshed { state: str, total: u64, completed: u64, failed: u64, completed_at: Option<i64> = .None, error: Option<str> = .None }
+
+@derive(std.Json) @std.Json(rename_all: "camelCase")
+struct Download { id: str, kind: str, name: str, show_folder: Option<str> = .None, state: str, progress: f64, size: u64, completed: u64, download_speed: f64, eta: f64, error: Option<str> = .None }
+@derive(std.Json) @std.Json(rename_all: "camelCase")
+struct Downloads { downloads: Vec<Download>, torrent_error: Option<str> = .None }
+
+struct Chore { pending: bool = false, next: f64 = 0.0, error: str = "" }
+
+pub struct Admin {
+    pub open: bool = false
+    /// Goes up with every visit to a page, so an answer for an older one is ignored.
+    visit: u32 = 0
+    pub tab: Desktab = .System
+    page: u64 = 0
+    storage: Read<Storage> = .Loading
+    scan: Read<Scan> = .Loading
+    metadata: Read<Refreshed> = .Loading
+    downloads: Read<Downloads> = .Loading
+    /// Downloads are being read, and were last asked for at `read_at`.
+    reading: bool = false
+    read_again: bool = false
+    read_at: f64 = 0.0
+    jobs_failed: bool = false
+    users: Read<Vec<UserRow>> = .Loading
+    agents: Read<Agents> = .Loading
+    editor: Editor = Editor {}
+    bell: bool = false
+    media: MediaDesk = MediaDesk {}
+    find: Finder = Finder {}
+    files: Read<FileList> = .Loading
+    filer: Filer = Filer {}
+    videos: VideoDesk = VideoDesk {}
+    history: Read<Vec<Deed>> = .Loading
+    picker: Option<Picker> = .None
+    matcher: Matcher = Matcher {}
+    /// How far a slide to confirm has been dragged.
+    slide: f32 = 0.0
+    scanning: Chore = Chore {}
+    refreshing: Chore = Chore {}
+}
+
+fn App.is_admin(s: App) -> bool { if s.user is .Some(u) { u.is_admin } else { false } }
+
+fn Desktab.name(t: Desktab) -> str { match t { .System => "System", .Users => "Users", .Agents => "Agents", .Find => "Find", .Downloads => "Downloads", .History => "History", .Files => "Files", .Videos => "Videos" } }
+
+fn Desktab.icon(t: Desktab) -> str {
+    match t {
+        .System => "m12 14 4-4M3.34 19a10 10 0 1 1 17.32 0"
+        .Users => PERSON
+        .Agents => "M2.586 17.414A2 2 0 0 0 2 18.828V21a1 1 0 0 0 1 1h3a1 1 0 0 0 1-1v-1a1 1 0 0 1 1-1h1a1 1 0 0 0 1-1v-1a1 1 0 0 1 1-1h.172a2 2 0 0 0 1.414-.586l.814-.814a6.5 6.5 0 1 0-4-4zM16.5 7.5h.01"
+        .Find => FIND
+        .Downloads => "M12 17V3M6 11l6 6 6-6M19 21H5"
+        .History => "M2 12a10 10 0 1 0 20 0a10 10 0 1 0 -20 0M12 6v6l4 2"
+        .Files => "M20 20a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.9a2 2 0 0 1-1.69-.9L9.6 3.9A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2Z"
+        .Videos => "M4 3h16a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2zM8 21h8M12 17v4"
+    }
+}
+
+fn read_tab(name: Option<str>) -> Desktab {
+    match name ?? "" { "system" => .System, "users" => .Users, "agents" => .Agents, "find" => .Find, "history" => .History, "files" => .Files, "videos" => .Videos, _ => .Downloads }
+}
+
+fn App.look_up(mut s: App, path: str, part: Part) { s.ask("GET", path, .None, .Admin { visit: s.admin.visit, part }) }
+
+/// Opens an admin page and reads everything on it afresh.
+fn App.open_tab(mut s: App, tab: Desktab) {
+    if !s.is_admin() { return }
+    // Both pages show the same files, so going between them doesn't read the disk again.
+    if s.admin.open && s.admin.files is .Ready(_) && (s.admin.tab is .Files && tab is .Videos || s.admin.tab is .Videos && tab is .Files) {
+        s.admin.tab = tab
+        s.open_folder("")
+        if tab is .Videos { s.load_scans() }
+        return
+    }
+    s.admin = Admin { open: true, visit: s.admin.visit + 1, tab }
+    s.look_up("/api/storage", .Storage)
+    s.read_downloads()
+    match tab {
+        .System => { s.look_up("/api/library/status", .Scan); s.look_up("/api/metadata/refresh", .Metadata) }
+        .Users => s.look_up("/api/users", .Users)
+        .Agents => s.look_up("/api/agent-keys", .Agents)
+        .Find => s.load_sources(false)
+        .Files => s.look_up("/api/library/files", .Files)
+        .Videos => { s.look_up("/api/library/files", .Files); s.load_scans() }
+        .History => s.look_up("/api/library/activity?limit=100", .History)
+        _ => {}
+    }
+}
+
+fn App.leave_admin(mut s: App) { s.admin = Admin { visit: s.admin.visit + 1 } }
+
+fn took<T: std.Clone>(status: u32, move got: Option<T>) -> Read<T> {
+    match status {
+        200 => match got { .Some(own) => .Ready(own.clone()), .None => .Failed("Unexpected server response.") }
+        401 => .Failed("Session expired. Sign in again.")
+        403 => .Failed("Admin access required.")
+        _ => .Failed("Could not load data. Try reloading.")
+    }
+}
+
+/// Why a change was refused, in the server's own words when it gave any.
+fn refusal(status: u32, body: [u8]) -> str {
+    match status { 0 => return "Could not reach the server. Try again.", 401 => return "Session expired. Sign in again.", 403 => return "Admin access required.", _ => {} }
+    let said = std.text.from_utf8_lossy(body).trim().clone()
+    if said.is_empty() || said.len() > 300 || said.starts_with("<") || said.starts_with("{") || said.starts_with("[") { "Request failed ($status). Try again." } else { said }
+}
+
+fn App.admin_in(mut s: App, visit: u32, part: Part, status: u32, body: [u8]) {
+    if !s.is_admin() || s.admin.visit != visit { return }
+    match part {
+        .Storage => s.admin.storage = took(status, try std.json.decode_bytes<Storage>(body))
+        .Scan => { s.admin.scan = took(status, try std.json.decode_bytes<Scan>(body)); s.ask_scan_time() }
+        .Metadata => { s.admin.metadata = took(status, try std.json.decode_bytes<Refreshed>(body)); s.ask_scan_time() }
+        .Users => s.admin.users = took(status, try std.json.decode_bytes<Vec<UserRow>>(body))
+        .Files => { s.admin.files = took(status, try std.json.decode_bytes<FileList>(body)); s.ask_file_times(); s.tend_videos() }
+        .History => {
+            s.admin.history = took(status, try std.json.decode_bytes<Vec<Deed>>(body))
+            let times: Vec<i64> = []
+            if s.admin.history is .Ready(all) { for d in all { times.push(d.created_at) } }
+            if times.len() > 0 { put(AskMoments { times }, mut s.out) }
+        }
+        .Agents => {
+            s.admin.agents = took(status, try std.json.decode_bytes<Agents>(body))
+            let times: Vec<i64> = []
+            if s.admin.agents is .Ready(all) { for k in all.keys { if k.last_used_at is .Some(at) { times.push(at) } } }
+            if times.len() > 0 { put(AskMoments { times }, mut s.out) }
+        }
+    }
+}
+
+fn App.ask_scan_time(mut s: App) {
+    let times: Vec<i64> = []
+    if s.admin.scan is .Ready(one) && one.last_scanned_at is .Some(at) { times.push(at) }
+    if s.admin.metadata is .Ready(one) && one.completed_at is .Some(at) { times.push(at) }
+    if times.len() > 0 { put(AskMoments { times }, mut s.out) }
+}
+
+/// A moment in words, once the host has said it.
+fn App.said_at(s: App, at: i64) -> str { if s.moments.get_view(at) is .Some(m) { "${m.day} ${m.time.replace(" ", "\u{a0}")}" } else { "" } }
+
+fn Admin.busy(a: Admin, job: Job) -> bool {
+    match job {
+        .Scan => if a.scan is .Ready(one) { one.scanning } else { false }
+        .Metadata => if a.metadata is .Ready(one) { one.state == "running" } else { false }
+    }
+}
+fn Admin.chore(a: Admin, job: Job) -> Chore { match job { .Scan => a.scanning.clone(), .Metadata => a.refreshing.clone() } }
+fn Admin.keep(mut a: Admin, job: Job, move c: Chore) { match job { .Scan => a.scanning = c, .Metadata => a.refreshing = c } }
+
+fn App.run_job(mut s: App, job: Job, start: bool) {
+    let c = s.admin.chore(job)
+    if !s.admin.open || !(s.admin.tab is .System) || c.pending || (start && s.admin.busy(job)) { return }
+    c.pending = true
+    c.error = ""
+    s.admin.keep(job, move c)
+    let path = match job { .Scan => if start { "/api/library/refresh" } else { "/api/library/status" }, .Metadata => "/api/metadata/refresh" }
+    s.ask(if start { "POST" } else { "GET" }, path, .None, .Chore { visit: s.admin.visit, job })
+}
+
+fn App.job_in(mut s: App, visit: u32, job: Job, status: u32, body: [u8]) {
+    if !s.is_admin() || s.admin.visit != visit { return }
+    let c = s.admin.chore(job)
+    c.pending = false
+    // Another admin may have started it already, and then a 409 says how far it is.
+    if !(status >= 200 && status < 300) && !(job is .Metadata && status == 409) { c.error = refusal(status, body); s.admin.keep(job, move c); return }
+    let bad = false
+    match job {
+        .Scan => { let got: Option<Scan> = try std.json.decode_bytes<Scan>(body); if got is .Some(one) { s.admin.scan = .Ready(one) } else { bad = true } }
+        .Metadata => { let got: Option<Refreshed> = try std.json.decode_bytes<Refreshed>(body); if got is .Some(one) { s.admin.metadata = .Ready(one) } else { bad = true } }
+    }
+    if bad { c.error = "Unexpected server response." }
+    s.admin.keep(job, move c)
+    s.ask_scan_time()
+    if !bad && !s.admin.busy(job) { s.lib.stale = true }
+}
+
+/// Follows a scan or refresh that is running.
+fn App.tend_admin(mut s: App) {
+    s.tend_downloads()
+    s.tend_videos()
+    if !s.admin.open || !(s.admin.tab is .System) { return }
+    for job in [Job.Scan, Job.Metadata] {
+        let c = s.admin.chore(job)
+        if !s.admin.busy(job) || c.pending { continue }
+        if c.next == 0.0 || s.now >= c.next {
+            let due = c.next > 0.0
+            c.next = s.now + 2000.0
+            s.admin.keep(job, move c)
+            if due { s.run_job(job, false) }
+        }
+    }
+}
+pub fn App.tending(s: App) -> bool { s.is_admin() && s.player is .None && !s.hidden }
+
+fn sized(bytes: u64) -> str {
+    if bytes < 1024 { return "$bytes B" }
+    let value = bytes.to_f64() / 1024.0
+    for unit in ["KB", "MB", "GB"] { if value < 1024.0 { return "${nako.ui.digits(value, 1, false)} $unit" }; value /= 1024.0 }
+    "${nako.ui.digits(value, 1, false)} TB"
+}
+
+fn meter(mut v: ui.View<Msg>, key: str, w: f32, part: f32, h: f32, ink: ui.Color) {
+    v.stack(key, ui.Box.fixed(w, h)) { mut v =>
+        v.decorative()
+        v.rect("all", ui.Box { w: .Fixed(w), h: .Fixed(h), style: v.style(ui.Style { bg: .Some(rgb(LINE)), radius: h / 2.0 }) })
+        v.rect("done", ui.Box { w: .Fixed(w * std.num.clamp(part, 0.0, 1.0)), h: .Fixed(h), style: v.style(ui.Style { bg: .Some(ink), radius: h / 2.0 }) })
+    }
+}
+
+fn Downloads.part(d: Downloads) -> f32 {
+    let (done, all) = (0.0f64, 0.0f64)
+    for one in d.downloads { done += one.completed.to_f64(); all += one.size.to_f64() }
+    if all > 0.0 { (done / all).to_f32() } else { 0.0 }
+}
+
+/// How the admin pages fit the window. `w` is the room inside a page.
+@derive(Copy)
+struct Bench { edge: f32, wide: bool, narrow: bool, w: f32 }
+fn App.bench(s: App) -> Bench {
+    let edge: f32 = if s.w < 640.0 { 18.0 } else { 32.0 }
+    let across = s.w - s.safe.left - s.safe.right
+    let wide = across >= 900.0 && s.h - s.safe.top - s.safe.bottom >= 530.0
+    let pad: f32 = if wide { 42.0 } else { edge }
+    let room = std.num.min(if wide { across - 233.0 } else { across }, 1104.0)
+    Bench { edge, wide, narrow: s.w < 640.0, w: room - pad * 2.0 }
+}
+
+fn App.tab_link(s: App, mut v: ui.View<Msg>, tab: Desktab, wide: bool) {
+    let on = s.admin.tab == tab
+    let ink = if on { white(1.0) } else { rgb(MUTED_INK) }
+    let (count, part) = (0u64, 0.0f32)
+    if tab is .Downloads && s.admin.downloads is .Ready(d) { count = d.downloads.len(); part = d.part() }
+    v.col(tab.name(), ui.Box { w: .Hug }) { mut v =>
+        area(mut v, "link", tab.name(), ui.Box { w: if wide { .Fixed(208.0) } else { .Hug }, h: .Fixed(40.0), align: .Center, gap: 10.0, pad: ui.Insets.xy(12.0, 0.0) }, 8.0, if on { .Some(rgb(0x202024)) } else { .None }, .AdminTab(tab)) { mut v =>
+            glyph(mut v, tab.icon(), 16.0, ink)
+            words(mut v, "name", tab.name(), 14.0, 0, ink)
+            if count > 0 {
+                if wide { v.spacer("gap", .Fill, .Fixed(1.0)) }
+                words(mut v, "count", "$count", 12.0, 1, rgb(PINK))
+            }
+        }
+        if wide && count > 0 { v.row("part", ui.Box { pad: pads(38.0, 0.0, 12.0, 0.0) }) { mut v => meter(mut v, "meter", 158.0, part, 2.0, rgb(PINK)) } }
+    }
+}
+
+fn App.rail(s: App, mut v: ui.View<Msg>) {
+    v.col("rail", ui.Box { w: .Fixed(232.0), h: .Fill, pad: pads(0.0, 0.0, 0.0, 12.0) }) { mut v =>
+        v.scroll("links", ui.Box { w: .Fixed(232.0), h: .Fill }) { mut v =>
+            v.col("groups", ui.Box { gap: 12.0, pad: pads(12.0, 14.0, 12.0, 8.0) }) { mut v =>
+                for (title, from, to) in [("Activity", 0u64, 3u64), ("Library", 3u64, 5u64), ("Server", 5u64, 8u64)] {
+                    v.col(title, ui.Box { gap: 2.0 }) { mut v =>
+                        v.row("title", ui.Box { pad: pads(12.0, 0.0, 0.0, 2.0) }) { mut v => words(mut v, "text", title, 12.0, 1, rgb(MUTED_INK)) }
+                        let all: [Desktab; 8] = [.Find, .Downloads, .History, .Files, .Videos, .Users, .Agents, .System]
+                        for i in from..to { s.tab_link(mut v, all[i], true) }
+                    }
+                }
+            }
+        }
+        if s.admin.storage is .Ready(one) { v.col("storage", ui.Box { gap: 9.0, pad: pads(24.0, 12.0, 24.0, 0.0) }) { mut v => one.small_view(mut v) } }
+    }
+}
+
+fn Storage.part(t: Storage) -> f32 { if t.total_bytes == 0 { 0.0 } else { ((t.total_bytes - std.num.min(t.available_bytes, t.total_bytes)).to_f64() / t.total_bytes.to_f64()).to_f32() } }
+fn Storage.ink(t: Storage) -> ui.Color { if t.part() > 0.9 { rgb(AMBER) } else { white(1.0) } }
+
+fn Storage.small_view(t: Storage, mut v: ui.View<Msg>) {
+    if t.total_bytes == 0 { note(mut v, "none", "Storage capacity unavailable.", 184.0, MUTED_INK); return }
+    words(mut v, "title", "Storage", 12.0, 1, rgb(MUTED_INK))
+    meter(mut v, "meter", 184.0, t.part(), 4.0, t.ink())
+    words(mut v, "free", "${sized(t.available_bytes)} free of ${sized(t.total_bytes)}", 12.0, 1, rgb(MUTED_INK))
+}
+
+const REFRESH: str = "M3 12a9 9 0 0 1 9-9 9.75 9.75 0 0 1 6.74 2.74L21 8M21 3v5h-5M21 12a9 9 0 0 1-9 9 9.75 9.75 0 0 1-6.74-2.74L3 16M8 16H3v5"
+
+/// A round button with a picture, which can be off.
+fn tool(mut v: ui.View<Msg>, key: str, label: str, icon: str, fill: Option<ui.Color>, ink: ui.Color, off: bool, msg: Msg) {
+    if !off {
+        press(mut v, key, label, .Hug, 40.0, 16.0, fill, msg) { mut v => if !icon.is_empty() { glyph(mut v, icon, 16.0, ink) }; words(mut v, "label", label, 13.0, 1, ink) }
+        return
+    }
+    v.row(key, ui.Box { w: .Hug, h: .Fixed(40.0), align: .Center, gap: 9.0, style: v.style(ui.Style { radius: 20.0, bg: fill, pad: ui.Insets.xy(16.0, 0.0), opacity: 0.45 }) }) { mut v =>
+        v.describe(ui.DISABLED, label)
+        if !icon.is_empty() { glyph(mut v, icon, 16.0, ink) }
+        words(mut v, "label", label, 13.0, 1, ink)
+    }
+}
+fn tool_width(mut v: ui.View<Msg>, label: str, icon: bool) -> f32 { v.measure_text(label, sized_font(13.0, 1)) + (if icon { 58.0 } else { 33.0 }) }
+
+fn waiting<T>(mut v: ui.View<Msg>, r: Read<T>, w: f32) { match r { .Loading => note(mut v, "loading", "Loading…", w, MUTED_INK), .Failed(why) => note(mut v, "failed", why, w, AMBER), .Ready(_) => {} } }
+
+fn App.job_row(s: App, mut v: ui.View<Msg>, b: Bench, job: Job) {
+    let c = s.admin.chore(job)
+    let busy = s.admin.busy(job) || c.pending
+    let loading = match job { .Scan => s.admin.scan is .Loading, .Metadata => s.admin.metadata is .Loading }
+    let label = match job { .Scan => if busy { "Scanning…" } else { "Rescan" }, .Metadata => if busy { "Refreshing…" } else { "Refresh all" } }
+    let room = b.w - tool_width(mut v, label, true) - 12.0
+    v.row(match job { .Scan => "scan", .Metadata => "refresh" }, ui.Box { w: .Fixed(b.w), align: .Center, gap: 12.0, pad: ui.Insets.xy(0.0, 16.0) }) { mut v =>
+        v.col("about", ui.Box { w: .Fixed(room), gap: 5.0 }) { mut v =>
+            words(mut v, "name", match job { .Scan => "Library scan", .Metadata => "Show metadata" }, 15.0, 2, white(1.0))
+            match job {
+                .Scan => if s.admin.scan is .Ready(one) {
+                    let when = if one.last_scanned_at is .Some(at) { "Last scan: ${s.said_at(at)}" } else { "Never scanned" }
+                    note(mut v, "state", "${one.entry_count} episodes · $when", room, MUTED_INK)
+                } else { waiting(mut v, s.admin.scan, room) }
+                .Metadata => if s.admin.metadata is .Ready(one) {
+                    let said = "Never refreshed"
+                    if one.state == "running" { said = "Refreshing ${one.completed} of ${one.total} shows" }
+                    if one.state == "complete" { said = if one.completed_at is .Some(at) { "Refreshed ${s.said_at(at)}" } else { "Complete" }; if one.failed > 0 { said = "$said · ${one.failed} failed" } }
+                    note(mut v, "state", said, room, MUTED_INK)
+                    if one.state == "running" && one.total > 0 { meter(mut v, "meter", room, (one.completed.to_f64() / one.total.to_f64()).to_f32(), 3.0, rgb(PINK)) }
+                    if one.error is .Some(why) { note(mut v, "why", why, room, AMBER) }
+                } else { waiting(mut v, s.admin.metadata, room) }
+            }
+            if !c.error.is_empty() { note(mut v, "error", c.error, room, AMBER) }
+        }
+        tool(mut v, "go", label, REFRESH, .Some(rgb(0x111114)), white(1.0), loading || busy, .RunJob(job))
+    }
+}
+
+fn App.system_tab(s: App, mut v: ui.View<Msg>, b: Bench) {
+    if s.admin.storage is .Ready(one) {
+        let w = std.num.min(b.w, 672.0)
+        v.col("storage", ui.Box { w: .Fixed(w), gap: 9.0 }) { mut v =>
+            if one.total_bytes == 0 { note(mut v, "none", "Storage capacity unavailable.", w, MUTED_INK) } else {
+                words(mut v, "title", "Storage", 20.0, HEADING, white(1.0))
+                v.row("free", ui.Box { align: .Center, gap: 9.0 }) { mut v =>
+                    words(mut v, "size", sized(one.available_bytes), 31.0, HEADING, one.ink())
+                    words(mut v, "of", "free of ${sized(one.total_bytes)}", 14.0, 0, rgb(MUTED_INK))
+                }
+                meter(mut v, "meter", w, one.part(), 6.0, one.ink())
+                words(mut v, "used", "${sized(one.total_bytes - std.num.min(one.available_bytes, one.total_bytes))} used", 12.0, 1, rgb(MUTED_INK))
+            }
+        }
+    } else { waiting(mut v, s.admin.storage, b.w) }
+    v.col("library", ui.Box { pad: pads(0.0, 36.0, 0.0, 0.0) }) { mut v => words(mut v, "title", "Library", 20.0, HEADING, white(1.0)) }
+    s.job_row(mut v, b, .Scan)
+    rule(mut v, "rule", b.w)
+    s.job_row(mut v, b, .Metadata)
+}
+
+fn App.admin_body(s: App, mut v: ui.View<Msg>, b: Bench) {
+    v.col("main", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+        v.scroll(s.admin.tab.name(), ui.Box { w: .Fill, h: .Fill }) { mut v =>
+            v.col("middle", ui.Box { align: .Center }) { mut v =>
+                v.col("page", ui.Box { w: .Fixed(b.w), pad: pads(0.0, 26.0, 0.0, 40.0 + s.safe.bottom) }) { mut v =>
+                    v.row("title", ui.Box { w: .Fixed(b.w), align: .Center, pad: pads(0.0, 0.0, 0.0, 22.0) }) { mut v =>
+                        words(mut v, "name", if s.admin.tab is .History { "Library activity" } else { s.admin.tab.name() }, if b.narrow { 30.0 } else { 36.0 }, HEADING, white(1.0))
+                        v.spacer("gap", .Fill, .Fixed(1.0))
+                        let people = s.admin.tab is .Users || s.admin.tab is .Agents
+                        if !people || !b.narrow || s.admin.users is .Failed(_) || s.admin.agents is .Failed(_) { tool(mut v, "reload", "Reload", REFRESH, .None, quiet(), false, .ReloadAdmin) }
+                        if s.admin.tab is .Users { tool(mut v, "new", "Invite user", PLUS, pink(), black(1.0), s.admin.users is .Loading, .EditAccount { step: .Invite, id: 0, name: "", off: false }) }
+                        if s.admin.tab is .Agents { tool(mut v, "new", "New key", PLUS, pink(), black(1.0), !(s.admin.agents is .Ready(_)), .EditAccount { step: .NewKey, id: 0, name: "", off: false }) }
+                    }
+                    match s.admin.tab { .System => s.system_tab(mut v, b), .Users => s.users_tab(mut v, b), .Agents => s.agents_tab(mut v, b), .Downloads => s.downloads_tab(mut v, b), .History => s.history_tab(mut v, b), .Find => s.find_tab(mut v, b), .Files => s.files_tab(mut v, b), .Videos => s.videos_tab(mut v, b) }
+                }
+            }
+        }
+        if s.admin.tab is .Videos && s.admin.videos.ticked.len() > 0 { s.video_bar(mut v, b) }
+    }
+}
+
+fn App.admin_page(s: App, mut v: ui.View<Msg>) {
+    let b = s.bench()
+    v.stack("admin", ui.Box { w: .Fill, h: .Fill, style: v.style(ui.Style { bg: .Some(black(1.0)) }) }) { mut v =>
+        v.key(.Escape, ui.Mods {}, .AdminBack)
+        v.col("all", ui.Box { w: .Fill, h: .Fill, pad: pads(s.safe.left, s.safe.top, s.safe.right, 0.0) }) { mut v =>
+            v.row("bar", ui.Box { h: .Fixed(66.0), align: .Center, pad: ui.Insets.xy(b.edge, 0.0) }) { mut v =>
+                area(mut v, "library", "Back to library", ui.Box { w: .Hug, h: .Fixed(44.0), align: .Center, gap: 10.0 }, 8.0, .None, .LeaveAdmin) { mut v =>
+                    glyph(mut v, LEFT, 20.0, white(1.0))
+                    v.row("mark", ui.Box { w: .Hug, align: .Center }) { mut v => words(mut v, "na", "ナ", 26.0, 17, rgb(PINK)); words(mut v, "nime", "ニメ", 26.0, 17, white(1.0)) }
+                }
+                v.spacer("gap", .Fill, .Fixed(1.0))
+                s.bell(mut v)
+                s.party_button(mut v, false)
+            }
+            rule(mut v, "under", s.w - s.safe.left - s.safe.right)
+            if b.wide {
+                v.row("split", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+                    s.rail(mut v)
+                    v.rect("line", ui.Box { w: .Fixed(1.0), h: .Fill, style: v.style(ui.Style { bg: .Some(rgb(LINE)) }) })
+                    s.admin_body(mut v, b)
+                }
+            } else {
+                v.scroll("tabs", ui.Box { w: .Fixed(s.w - s.safe.left - s.safe.right), h: .Fixed(54.0), style: v.style(ui.Style { scroll_x: true }) }) { mut v =>
+                    v.row("items", ui.Box { w: .Hug, h: .Fixed(54.0), gap: 4.0, align: .Center, pad: ui.Insets.xy(10.0, 0.0) }) { mut v =>
+                        let all: [Desktab; 8] = [.System, .Find, .Downloads, .History, .Files, .Videos, .Users, .Agents]
+                        for tab in all { s.tab_link(mut v, tab, false) }
+                    }
+                }
+                rule(mut v, "beneath", s.w - s.safe.left - s.safe.right)
+                s.admin_body(mut v, b)
+            }
+        }
+        s.overlays(mut v)
+    }
+}
+
+const GEAR: str = "M9.671 4.136a2.34 2.34 0 0 1 4.659 0 2.34 2.34 0 0 0 3.319 1.915 2.34 2.34 0 0 1 2.33 4.033 2.34 2.34 0 0 0 0 3.831 2.34 2.34 0 0 1-2.33 4.033 2.34 2.34 0 0 0-3.319 1.915 2.34 2.34 0 0 1-4.659 0 2.34 2.34 0 0 0-3.32-1.915 2.34 2.34 0 0 1-2.33-4.033 2.34 2.34 0 0 0 0-3.831A2.34 2.34 0 0 1 6.35 6.051a2.34 2.34 0 0 0 3.319-1.915M9 12a3 3 0 1 0 6 0a3 3 0 1 0 -6 0"
+
+fn App.forbidden_page(s: App, mut v: ui.View<Msg>) {
+    let w = std.num.min(s.w - 48.0, 344.0)
+    s.form(mut v, w, 20.0) { mut v =>
+        v.key(.Escape, ui.Mods {}, .LeaveForbidden)
+        brand(mut v)
+        paragraph(mut v, "title", "Administrator access required", 14.0, 0, rgb(0xfafafa), w, 19.0, 0)
+        wide_press(mut v, "home", "Return to library", true, .LeaveForbidden)
+    }
+}

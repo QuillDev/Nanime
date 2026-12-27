@@ -95,6 +95,19 @@ user code at `/link?code=…` or via `nanime://link?code=…`; agent keys can't
 approve. Build native Android libraries and APKs with `android/build.sh` (both
 `arm64-v8a` and `armeabi-v7a` for release APKs).
 
+## Blood clients
+
+`blood/` and `android-blood/` are a second version of the web and Android clients,
+written in Blood on `blood/nako-native`. The Rune clients are still the ones that
+ship. Shared app code is in `blood/client/`, the browser page in `blood/web/`, and
+the Android entry point in `blood/android/`. Use Blood 0.0.24 and run
+`git submodule update --init --recursive` first. Build with `blood/web/build.sh`
+(into `blood/web/dist`) and `android-blood/build.sh` (arm64 by default). For 32-bit
+ARM on Android 11 or newer, pass `--armv7` and set `BLOOD` to a patched compiler
+with the `android-armv7` target. Stock 0.0.24 lacks that target. In `blood/`, run
+`blood check --all-errors` and `blood test nanime`. CI checks the page's TypeScript
+but not the Blood code.
+
 ## Client and design
 
 - Surfaces are solid black with the `#ec4899` accent; amber (`#fbbf24`) marks

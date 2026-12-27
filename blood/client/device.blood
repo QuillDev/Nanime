@@ -1,0 +1,124 @@
+/// Letting another device sign in with this account.
+namespace nanime
+
+@derive(std.Json) @std.Json(rename_all: "camelCase")
+struct Waiting { user_code: str, device: str }
+@derive(std.Json) @std.Json(rename_all: "camelCase")
+struct UserCode { user_code: str }
+/// Opens the same link in the Android app.
+@derive(std.Json)
+struct OpenApp { op: str = "app", code: str }
+
+struct DeviceForm {
+    code: ui.TextField = ui.TextField {}
+    pending: bool = false
+    /// The request being waited on, so an older answer is ignored.
+    ticket: u32 = 0
+    waiting: Option<Waiting> = .None
+    approved: bool = false
+    error: str = ""
+}
+
+fn device_trouble(status: u32) -> str {
+    match status {
+        404 => "This code expired or was already used. Check the code on your other device."
+        429 => "Too many attempts. Try again later."
+        401 | 403 => "Sign in again to approve this device."
+        _ => "Could not check the sign-in request. Try again."
+    }
+}
+
+/// The code as the server keeps it, or empty when it can't be one.
+fn device_code(typed: str) -> str {
+    let out = ""
+    for b in std.bytes.of_str(std.text.upper(typed)) {
+        if b == ' ' || b == '-' || b == 9 { continue }
+        if b > 127 { return "" }
+        let one = std.text.from_scalar(b.to_u32())
+        if !"ACDEFGHJKMNPQRTUVWXY34679".contains(one) { return "" }
+        out.push(one)
+    }
+    if out.len() == 8 { out } else { "" }
+}
+
+fn App.open_link(mut s: App, code: str) {
+    s.linking = .Some(code.clone())
+    s.account.device = DeviceForm {}
+    s.account.device.code.set(code)
+    if !code.is_empty() { s.check_code() }
+}
+
+fn App.close_link(mut s: App) { s.linking = .None; s.account.device = DeviceForm {} }
+
+fn App.check_code(mut s: App) {
+    let f = s.account.device
+    if s.auth.pending || f.pending || f.waiting is .Some(_) || f.approved { return }
+    let code = device_code(f.code.value)
+    if code.is_empty() { s.account.device.error = "Enter the eight characters shown on your other device."; return }
+    if s.linking is .Some(_) { s.linking = .Some(code.clone()) }
+    s.account.device.error = ""
+    s.account.device.pending = true
+    s.ask("GET", "/api/auth/device/$code", .None, .Found { ticket: s.next_id + 1, code: code.clone() })
+    s.account.device.ticket = s.next_id
+}
+
+fn App.approve_code(mut s: App) {
+    let .Some(one) = s.account.device.waiting.clone() else { return }
+    if s.auth.pending || s.account.device.pending { return }
+    s.account.device.pending = true
+    s.ask("POST", "/api/auth/device/approve", .Some(std.json.encode<UserCode>(UserCode { user_code: one.user_code.clone() })), .Approved { ticket: s.next_id + 1 })
+    s.account.device.ticket = s.next_id
+}
+
+fn App.found_device(mut s: App, ticket: u32, code: str, status: u32, body: [u8]) {
+    if s.account.device.ticket != ticket { return }
+    s.account.device.pending = false
+    let got: Option<Waiting> = if status == 200 { try std.json.decode_bytes<Waiting>(body) } else { .None }
+    if got is .Some(one) && one.user_code == code { s.account.device.waiting = got } else { s.account.device.error = device_trouble(status) }
+}
+
+fn App.device_controls(s: App, mut v: ui.View<Msg>, room: f32) {
+    let f = s.account.device
+    v.col("device", ui.Box { w: .Fixed(room), gap: 12.0 }) { mut v =>
+        if f.approved {
+            note(mut v, "done", "Device approved. You can return to it now.", room, MUTED_INK)
+            if s.linking is .None { pill(mut v, "again", "Enter another code", plain(), white(1.0), false, .CancelCode) }
+        } else if f.waiting is .Some(one) && s.user is .Some(user) {
+            note(mut v, "ask", "${one.device} will use your account, ${user.username}. Only approve if this code matches your other device.", room, MUTED_INK)
+            words(mut v, "letters", "${one.user_code[0..4]}-${one.user_code[4..8]}", 26.0, HEADING, rgb(PINK))
+            v.row("answer", ui.Box { gap: 8.0 }) { mut v =>
+                pill(mut v, "approve", if f.pending { "Signing in…" } else { "Sign in device" }, .Some(rgb(0xdb2777)), white(1.0), f.pending, .ApproveCode)
+                pill(mut v, "cancel", "Cancel", .None, white(1.0), f.pending, .CancelCode)
+            }
+        } else {
+            let label = if f.pending { "Checking…" } else { "Continue" }
+            let wide = room - v.measure_text(label, sized_font(13.0, 1)) - 52.0
+            note(mut v, "label", "Code on your other device", room, MUTED_INK)
+            v.row("enter", ui.Box { gap: 10.0, align: .Center }) { mut v =>
+                v.stack("field", ui.Box.fixed(wide, 38.0)) { mut v =>
+                    let empty = f.code.value.is_empty()
+                    let own = f.code.clone()
+                    own.read_only = f.pending
+                    let look = v.style(ui.Style { font: sized_font(13.0, 0), radius: 18.0, bg: .Some(rgb(0x09090b)), border_w: 0.5, border: .Some(white(0.08)), pad: ui.Insets.xy(14.0, 10.0), color: .Some(if empty { ui.Color.clear() } else { rgb(0xfafafa) }), caret_ink: .Some(rgb(0xfafafa)) })
+                    v.text_field("code", "Code on your other device", own, .{ h: .Fixed(38.0), style: look }) { move change => Msg.CodeTyped(change) }
+                    v.on_key(.Enter, ui.Mods {}, .CheckCode)
+                    if empty { v.row("hint", ui.Box { w: .Hug, h: .Fill, align: .Center, pad: pads(14.0, 0.0, 0.0, 0.0) }) { mut v => v.decorative(); words(mut v, "text", "ACDE-FGHJ", 13.0, 0, rgb(0x63636e)) } }
+                }
+                pill(mut v, "check", label, plain(), white(1.0), f.pending, .CheckCode)
+            }
+        }
+        if !f.error.is_empty() { note(mut v, "error", f.error, room, RED) }
+    }
+}
+
+fn App.link_page(s: App, mut v: ui.View<Msg>) {
+    let f = s.account.device
+    let w = std.num.min(s.w - 48.0, 344.0)
+    s.form(mut v, w, 20.0) { mut v =>
+        v.key(.Escape, ui.Mods {}, .LeaveLink)
+        brand(mut v)
+        heading_text(mut v, "title", if f.approved { "Your device is signed in" } else if f.waiting is .Some(_) { "Sign in this device?" } else { "Sign in a device" }, 28.0, w, 0)
+        s.device_controls(mut v, w)
+        if f.waiting is .None { wide_press(mut v, "home", "Return to library", f.approved, .LeaveLink) }
+    }
+}

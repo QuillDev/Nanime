@@ -1,0 +1,238 @@
+/// The bell: what is downloading and what has no match, and the dialog that picks a match.
+namespace nanime
+
+@derive(std.Json) @std.Json(rename_all: "camelCase")
+struct Match { id: i64, title: Title, format: Option<str> = .None, season_year: Option<i64> = .None, episodes: Option<i64> = .None }
+@derive(std.Json) @std.Json(rename_all: "camelCase")
+struct LinkTo { provider: str, key: str, id: i64, @std.Json(omit_empty) manual_title: Option<str> = .None }
+
+@derive(Copy, Eq)
+pub enum MatchBox { Query, Id, Title }
+
+pub struct Matcher {
+    key: str = ""
+    query: ui.TextField = ui.TextField {}
+    tv: bool = false
+    results: Vec<Match> = []
+    manual: bool = false
+    id: ui.TextField = ui.TextField {}
+    title: ui.TextField = ui.TextField {}
+    /// The search being waited on, so an older answer is ignored.
+    ticket: u32 = 0
+    linking: bool = false
+    error: str = ""
+}
+
+/// Shows no page can list yet, with how many files each has.
+fn unmatched(entries: [Entry], shows: [Show]) -> Vec<(str, u64)> {
+    let n = Names.new() catch { regex.Refused { .. } => return [] }
+    let mapped = Map.new<str, bool>()
+    for show in shows { for e in show.episodes { mapped.insert(e.rel.clone(), true) } }
+    let count = Map.new<str, u64>()
+    for e in entries { if !mapped.contains(e.rel) { let (show, _) = n.folder(e.folder); count.insert(show.clone(), (count.get_cloned(show) ?? 0) + 1) } }
+    let names = count.keys()
+    names.sort()
+    [(name.clone(), count.get_cloned(name) ?? 0) for name in names]
+}
+
+fn App.count_unmatched(mut s: App) { if s.is_admin() { s.lib.unmatched = unmatched(s.lib.entries, s.lib.shows) } }
+
+fn Download.stopped(d: Download) -> bool { d.state == "paused" || d.state == "failed" }
+fn Download.said(d: Download) -> (str, ui.Color) {
+    match d.state { "downloading" => ("Downloading", rgb(PINK)), "stalled" => ("Stalled", rgb(AMBER)), "failed" => ("Failed", rgb(AMBER)), "paused" => ("Paused", rgb(MUTED_INK)), _ => ("Queued", rgb(MUTED_INK)) }
+}
+
+fn App.read_downloads(mut s: App) {
+    if s.admin.reading { s.admin.read_again = true; return }
+    s.admin.reading = true
+    s.admin.read_at = s.now
+    s.ask("GET", "/api/downloads", .None, .Jobs { visit: s.admin.visit })
+}
+
+fn App.jobs_in(mut s: App, visit: u32, status: u32, body: [u8]) {
+    if !s.is_admin() || s.admin.visit != visit { return }
+    s.admin.reading = false
+    if s.admin.read_again { s.admin.read_again = false; s.read_downloads(); return }
+    let got: Option<Downloads> = if status == 200 { try std.json.decode_bytes<Downloads>(body) } else { .None }
+    s.admin.jobs_failed = got is .None
+    if got is .Some(own) { s.admin.downloads = .Ready(own.clone()) } else if s.admin.open { s.admin.downloads = .Failed("Could not load downloads. Retrying…") }
+}
+
+/// Checks downloads every few seconds while one is moving or on show, and now and then otherwise.
+fn App.tend_downloads(mut s: App) {
+    let quick = s.admin.open && s.admin.tab is .Downloads
+    if s.admin.open && s.admin.downloads is .Ready(d) { for one in d.downloads { if !one.stopped() { quick = true } } }
+    if s.admin.reading || (s.admin.read_at > 0.0 && s.now - s.admin.read_at < (if quick { 3000.0 } else { 10000.0 })) { return }
+    s.read_downloads()
+}
+
+fn App.bell(s: App, mut v: ui.View<Msg>) {
+    if !s.is_admin() { return }
+    let tone: Option<ui.Color> = if s.lib.unmatched.len() > 0 { .Some(rgb(AMBER)) } else { .None }
+    if s.admin.downloads is .Ready(d) {
+        if tone is .None && d.downloads.len() > 0 { tone = pink() }
+        for one in d.downloads { if one.state == "failed" || one.state == "stalled" { tone = .Some(rgb(AMBER)) } }
+    }
+    v.stack("bell", ui.Box.fixed(40.0, 40.0)) { mut v =>
+        icon_press(mut v, "open", "Notifications", BELL, .None, .Bell)
+        if tone is .Some(ink) { v.col("mark", ui.Box { w: .Hug, pad: pads(26.0, 5.0, 0.0, 0.0) }) { mut v => v.decorative(); spot(mut v, ink) } }
+    }
+}
+fn spot(mut v: ui.View<Msg>, ink: ui.Color) { v.rect("dot", ui.Box { w: .Fixed(8.0), h: .Fixed(8.0), style: v.style(ui.Style { radius: 4.0, bg: .Some(ink) }) }) }
+
+fn App.bell_dialog(s: App, mut v: ui.View<Msg>) {
+    let w = s.inside(440.0)
+    let shows = s.lib.unmatched
+    let jobs: Vec<Download> = if s.admin.downloads is .Ready(d) { d.downloads.clone() } else { [] }
+    s.dialog(mut v, "notices", "Notifications", "", 440.0, .CloseBell, { mut v =>
+        if shows.len() > 0 {
+            v.col("missing", ui.Box { w: .Fixed(w) }) { mut v =>
+                words(mut v, "title", "Needs a match", 19.0, HEADING, white(1.0))
+                for i in 0..shows.len() {
+                    let (name, n) = (shows[i].0.clone(), shows[i].1)
+                    area(mut v, name, "Match $name", ui.Box { w: .Fixed(w), align: .Center, gap: 12.0, pad: ui.Insets.xy(6.0, 12.0) }, 8.0, .None, .Match { key: "show:$name", title: name.clone() }) { mut v =>
+                        spot(mut v, rgb(AMBER))
+                        v.col("words", ui.Box { w: .Fixed(w - 60.0), gap: 3.0 }) { mut v => label(mut v, "name", name, w - 60.0); small(mut v, "count", if n == 1 { "1 episode" } else { "$n episodes" }, w - 60.0) }
+                        glyph(mut v, RIGHT, 16.0, rgb(MUTED_INK))
+                    }
+                    rule(mut v, "rule$i", w)
+                }
+            }
+        }
+        if jobs.len() > 0 {
+            v.col("jobs", ui.Box { w: .Fixed(w) }) { mut v =>
+                words(mut v, "title", "Downloads", 19.0, HEADING, white(1.0))
+                for one in jobs {
+                    let folder = one.show_folder.clone() ?? ""
+                    let name = if folder.is_empty() { one.name.clone() } else if one.name.starts_with("Season ") { "$folder · ${one.name}" } else { folder }
+                    let (state, ink) = one.said()
+                    area(mut v, one.id, "Downloads: $name", ui.Box { w: .Fixed(w), align: .Center, gap: 12.0, pad: ui.Insets.xy(6.0, 12.0) }, 8.0, .None, .SeeDownloads) { mut v =>
+                        v.col("words", ui.Box { w: .Fixed(w - 40.0), gap: 5.0 }) { mut v =>
+                            label(mut v, "name", name, w - 40.0)
+                            words(mut v, "state", "$state · ${nako.ui.digits(one.progress * 100.0, 0, false)}%", 14.0, 0, rgb(MUTED_INK))
+                            meter(mut v, "meter", w - 40.0, one.progress.to_f32(), 3.0, ink)
+                        }
+                        glyph(mut v, RIGHT, 16.0, rgb(MUTED_INK))
+                    }
+                }
+            }
+        }
+        if s.admin.jobs_failed { note(mut v, "error", "Could not update downloads.", w, AMBER) } else if shows.len() == 0 && jobs.len() == 0 { note(mut v, "none", "All caught up.", w, MUTED_INK) }
+    }, { mut v => })
+}
+
+fn App.open_match(mut s: App, key: str, title: str) {
+    if !s.is_admin() { return }
+    s.lib.menu = .None
+    s.admin.bell = false
+    s.admin.matcher = Matcher { key: key.clone() }
+    s.admin.matcher.query.set(title)
+    s.search_match()
+}
+
+fn App.close_match(mut s: App) { if !s.admin.matcher.linking { s.admin.matcher = Matcher {} } }
+
+fn Matcher.short(m: Matcher) -> bool { let n: u64 = 0; for _ in std.text.chars(m.query.value.trim()) { n += 1 }; n < 2 }
+fn Matcher.provider(m: Matcher) -> str { if m.tv { "tvmaze" } else { "anilist" } }
+fn Matcher.manual_id(m: Matcher) -> Option<i64> { if whole(m.id.value.trim()) is .Some(n) && n >= 1 && n <= 9007199254740991 { .Some(n) } else { .None } }
+
+fn App.search_match(mut s: App) {
+    let m = s.admin.matcher.clone()
+    if m.linking || m.key.is_empty() { return }
+    s.admin.matcher.ticket = 0
+    s.admin.matcher.error = ""
+    s.admin.matcher.results = []
+    if m.short() { return }
+    s.ask("GET", "/api/anilist/search?provider=${m.provider()}&q=${escaped(m.query.value.trim())}", .None, .Matches { ticket: s.next_id + 1 })
+    s.admin.matcher.ticket = s.next_id
+}
+
+fn App.matches_in(mut s: App, ticket: u32, status: u32, body: [u8]) {
+    if !s.is_admin() || s.admin.matcher.ticket != ticket { return }
+    s.admin.matcher.ticket = 0
+    if status != 200 { s.admin.matcher.error = refusal(status, body); return }
+    let got: Option<Vec<Match>> = try std.json.decode_bytes<Vec<Match>>(body)
+    if got is .Some(all) { s.admin.matcher.results = all.clone() } else { s.admin.matcher.error = "Could not read search results." }
+}
+
+fn App.link_match(mut s: App, id: i64, manual: bool) {
+    let m = s.admin.matcher.clone()
+    if !s.is_admin() || m.linking || m.key.is_empty() { return }
+    let title = m.title.value.trim().clone()
+    let named: Option<str> = if manual && !m.tv && !title.is_empty() { .Some(title) } else { .None }
+    s.admin.matcher.linking = true
+    s.admin.matcher.ticket = 0
+    s.admin.matcher.error = ""
+    s.ask("POST", "/api/anilist/link", .Some(std.json.encode<LinkTo>(LinkTo { provider: m.provider(), key: m.key.clone(), id, manual_title: named })), .Matched { key: m.key.clone() })
+}
+
+fn App.matched(mut s: App, key: str, status: u32, body: [u8]) {
+    if !s.is_admin() { return }
+    let ok = status >= 200 && status < 300
+    if ok { s.lib.stale = true }
+    if s.admin.matcher.key != key { return }
+    if ok { s.admin.matcher = Matcher {} } else { s.admin.matcher.linking = false; s.admin.matcher.error = refusal(status, body) }
+}
+
+fn match_row(mut v: ui.View<Msg>, one: Match, w: f32, busy: bool) {
+    let name = one.title.english.clone() ?? one.title.romaji
+    let parts: Vec<str> = []
+    if one.format is .Some(f) { parts.push(f.clone()) }
+    if one.season_year is .Some(y) { parts.push("$y") }
+    if one.episodes is .Some(n) { parts.push(if n == 1 { "1 episode" } else { "$n episodes" }) }
+    let at = ui.Box { w: .Fixed(w), align: .Center, gap: 8.0, pad: ui.Insets.xy(6.0, 12.0) }
+    let room = w - 36.0
+    v.stack("match${one.id}", ui.Box { w: .Fixed(w) }) { mut v =>
+        v.row("face", at) { mut v =>
+            v.col("words", ui.Box { w: .Fixed(room), gap: 4.0 }) { mut v =>
+                label(mut v, "name", name, room)
+                if name != one.title.romaji { note(mut v, "romaji", one.title.romaji, room, MUTED_INK) }
+                if parts.len() > 0 { small(mut v, "about", std.text.join(parts, " · "), room) }
+            }
+            glyph(mut v, RIGHT, 16.0, rgb(MUTED_INK))
+        }
+        if !busy { hit(mut v, "Match $name", 8.0, white(0.1), white(0.16), .LinkMatch { id: one.id, manual: false }) }
+    }
+}
+
+fn App.manual_match(s: App, mut v: ui.View<Msg>, w: f32) {
+    let m = s.admin.matcher
+    area(mut v, "manual", "Manual AniList ID", ui.Box { w: .Fixed(w), h: .Fixed(36.0), align: .Center, gap: 8.0 }, 8.0, .None, .MatchManual) { mut v => glyph(mut v, if m.manual { DOWN } else { RIGHT }, 16.0, rgb(MUTED_INK)); words(mut v, "label", "Manual AniList ID", 15.0, 2, white(1.0)) }
+    if !m.manual { return }
+    let id = m.manual_id() ?? 0
+    let off = id == 0 || m.linking || units(m.title.value.trim()) > 300
+    note(mut v, "about", "Add a title to save without contacting AniList. The ID won’t be verified.", w, MUTED_INK)
+    typing(mut v, "named", "Manual title", "Title (optional)", m.title, w, false, m.linking, .LinkMatch { id, manual: true }) { move change => Msg.MatchTyped { at: .Title, change } }
+    let wide = tool_width(mut v, "Link ID", false)
+    v.row("number", ui.Box { w: .Fixed(w), align: .Center, gap: 10.0 }) { mut v =>
+        typing(mut v, "id", "AniList ID", "AniList ID", m.id, w - wide - 10.0, false, m.linking, .LinkMatch { id, manual: true }) { move change => Msg.MatchTyped { at: .Id, change } }
+        tool(mut v, "link", "Link ID", "", pink(), black(1.0), off, .LinkMatch { id, manual: true })
+    }
+}
+
+fn App.match_dialog(s: App, mut v: ui.View<Msg>) {
+    let m = s.admin.matcher
+    let w = s.inside(570.0)
+    let name = m.key[(m.key.find(":") ?? 0) + 1..m.key.len()].clone()
+    s.dialog(mut v, "match", "Match metadata", "", 570.0, .CloseMatch, { mut v =>
+        note(mut v, "name", name, w, MUTED_INK)
+        v.row("providers", ui.Box { gap: 22.0 }) { mut v => tab_choice(mut v, "AniList", !m.tv, .MatchProvider(false)); tab_choice(mut v, "TVmaze", m.tv, .MatchProvider(true)) }
+        let wide = tool_width(mut v, "Search", true)
+        v.row("search", ui.Box { w: .Fixed(w), align: .Center, gap: 10.0 }) { mut v =>
+            typing(mut v, "query", "Show title", "Show title", m.query, w - wide - 10.0, false, m.linking, .MatchSearch) { move change => Msg.MatchTyped { at: .Query, change } }
+            tool(mut v, "go", "Search", FIND, pink(), black(1.0), m.short() || m.linking, .MatchSearch)
+        }
+        if m.linking { note(mut v, "saving", "Saving match…", w, MUTED_INK) }
+        if !m.error.is_empty() { note(mut v, "error", m.error, w, AMBER) }
+        if m.results.len() > 0 {
+            v.scroll("results", ui.Box { w: .Fixed(w), max_h: s.h * (if m.manual && !m.tv { 0.32 } else { 0.45 }) }) { mut v => for i in 0..m.results.len() { match_row(mut v, m.results[i], w, m.linking); rule(mut v, "rule$i", w) } }
+        } else if m.error.is_empty() && !m.linking { note(mut v, "state", if m.ticket != 0 { "Searching…" } else if m.short() { "Enter at least two characters." } else { "No matches found." }, w, MUTED_INK) }
+        if m.tv { small(mut v, "credit", "Data from TVmaze · CC BY-SA 4.0", w) } else { s.manual_match(mut v, w) }
+    }, { mut v => })
+}
+
+fn App.admin_overlays(s: App, mut v: ui.View<Msg>) {
+    if !s.is_admin() || s.player is .Some(_) { return }
+    if !s.admin.matcher.key.is_empty() { s.match_dialog(mut v) } else if s.admin.editor.step is .Some(_) { s.account_dialog(mut v) } else if s.admin.bell { s.bell_dialog(mut v) } else if s.admin.media.removal is .Some(r) { s.removal_dialog(mut v, r) } else if s.admin.videos.ask is .Some(what) { s.video_dialog(mut v, what) } else if s.admin.filer.act is .Some(act) { s.file_dialog(mut v, act) } else if s.admin.find.settings is .Some(own) { s.settings_dialog(mut v, own) }
+    s.picker_panel(mut v)
+}

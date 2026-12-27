@@ -1,0 +1,328 @@
+/// The files page: browsing the library's folders and renaming, moving or trashing what is in them.
+namespace nanime
+
+@derive(std.Json)
+struct FileLock { source: str, reason: str }
+@derive(std.Json) @std.Json(rename_all: "camelCase")
+struct FileItem { id: str, name: str, path: str, kind: str, size: Option<u64> = .None, media: Option<str> = .None, modified_at: f64, lock: Option<FileLock> = .None }
+@derive(std.Json) @std.Json(rename_all: "camelCase")
+struct FileList { items: Vec<FileItem>, torrent_ownership: str }
+
+@derive(std.Json)
+struct FileRef { id: str, path: str }
+@derive(std.Json)
+struct MakeFolder { parent: Option<FileRef>, name: str }
+@derive(std.Json)
+struct RenameFile { item: FileRef, name: str }
+@derive(std.Json)
+struct MoveFiles { items: Vec<FileRef>, target: Option<FileRef> }
+@derive(std.Json)
+struct TrashFiles { items: Vec<FileRef> }
+@derive(std.Json) @std.Json(rename_all: "camelCase")
+struct FileDone { operation_id: Option<str> = .None, kind: Option<str> = .None, revertible: Option<bool> = .None }
+@derive(std.Json)
+struct Said { message: Option<str> = .None }
+
+@derive(Copy, Eq)
+pub enum FileAct { Create, Rename, Move, Trash }
+
+/// What the files and videos pages share: the folder on show, what is ticked and how the last change went.
+pub struct Filer {
+    folder: str = ""
+    query: ui.TextField = ui.TextField {}
+    ticked: Vec<str> = []
+    status: str = ""
+    undo: Option<str> = .None
+    busy: bool = false
+    error: str = ""
+    act: Option<FileAct> = .None
+    paths: Vec<str> = []
+    name: ui.TextField = ui.TextField {}
+    target: Option<str> = .None
+}
+
+const LOCK: str = "M5 11h14a2 2 0 0 1 2 2v7a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-7a2 2 0 0 1 2-2zM7 11V7a5 5 0 0 1 10 0v4"
+const TRASH: str = "M10 11v6M14 11v6M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6M3 6h18M8 6V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"
+const PENCIL: str = "M21.174 6.812a1 1 0 0 0-3.986-3.987L3.842 16.174a2 2 0 0 0-.5.83l-1.321 4.352a.5.5 0 0 0 .623.622l4.353-1.32a2 2 0 0 0 .83-.497zM15 5l4 4"
+priv const PAPER: str = "M6 22a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h8l6 6v12a2 2 0 0 1-2 2zM14 2v5a1 1 0 0 0 1 1h5M10 9H8M16 13H8M16 17H8"
+
+fn parent(path: str) -> str { let at = std.text.rfind(path, "/") ?? 0; path[0..at].clone() }
+fn base(path: str) -> str { let dir = parent(path); if dir.is_empty() { path.clone() } else { path[dir.len() + 1..path.len()].clone() } }
+
+fn FileAct.name(a: FileAct) -> str { match a { .Create => "New folder", .Rename => "Rename", .Move => "Move", .Trash => "Trash" } }
+fn FileAct.icon(a: FileAct) -> str { match a { .Create => PLUS, .Rename => PENCIL, .Move => Desktab.Files.icon(), .Trash => TRASH } }
+
+/// Why a file change was refused, in the server's own words when it gave any.
+fn file_refusal(status: u32, body: [u8]) -> str {
+    match status { 0 => return "Connection lost. Reload to check what changed.", 401 => return "Session expired. Sign in again.", 403 => return "Admin access required.", _ => {} }
+    let got: Option<Said> = try std.json.decode_bytes<Said>(body)
+    if got is .Some(own) && own.message is .Some(text) && !text.trim().is_empty() { return text.clone() }
+    let said = std.text.from_utf8_lossy(body).trim().clone()
+    if said.is_empty() || said.len() > 450 || said.starts_with("<") || said.starts_with("{") { "Request failed ($status). Reload and try again." } else { said }
+}
+
+fn App.file_list(s: App) -> Option<view FileList> { if s.admin.files is .Ready(all) { .Some(all) } else { .None } }
+fn FileList.guarded(l: FileList) -> bool { l.torrent_ownership == "unavailable" }
+fn FileList.find(l: FileList, path: str) -> Option<FileRef> { for one in l.items { if one.path == path { return .Some(FileRef { id: one.id.clone(), path: one.path.clone() }) } }; .None }
+
+/// Which files are on show, folders first.
+fn App.files_shown(s: App) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let .Some(all) = s.file_list() else { return out }
+    let query = std.text.lower(s.admin.filer.query.value.trim())
+    for folders in [true, false] {
+        for i in 0..all.items.len() {
+            let one = all.items[i]
+            if (one.kind == "folder") != folders { continue }
+            if if query.is_empty() { parent(one.path) == s.admin.filer.folder } else { std.text.lower(one.path).contains(query) } { out.push(i) }
+        }
+    }
+    out
+}
+
+/// Asks how to say the times on this page. A whole library would be thousands.
+fn App.ask_file_times(mut s: App) {
+    if !(s.admin.tab is .Files) { return }
+    let shown = s.files_shown()
+    let times: Vec<i64> = []
+    if s.file_list() is .Some(all) {
+        let (from, to) = s.admin.rows(shown.len())
+        for i in from..to { let at = all.items[shown[i]].modified_at.to_i64(); if s.moments.get_view(at) is .None { times.push(at) } }
+    }
+    if times.len() > 0 { put(AskMoments { times }, mut s.out) }
+}
+
+fn App.open_folder(mut s: App, path: str) {
+    s.admin.filer.folder = path.clone()
+    s.admin.filer.query = ui.TextField {}
+    s.admin.filer.ticked = []
+    s.admin.page = 0
+    s.ask_file_times()
+}
+
+/// True when there was a search or folder to go back from.
+fn App.files_up(mut s: App) -> bool {
+    if !s.admin.filer.query.value.is_empty() { let here = s.admin.filer.folder.clone(); s.open_folder(here); return true }
+    if s.admin.filer.folder.is_empty() { return false }
+    let up = parent(s.admin.filer.folder)
+    s.open_folder(up)
+    true
+}
+
+fn App.tick_file(mut s: App, path: str) {
+    let left = [one.clone() for one in s.admin.filer.ticked if one != path]
+    if left.len() == s.admin.filer.ticked.len() { left.push(path.clone()) }
+    s.admin.filer.ticked = left
+}
+
+fn App.tick_all_files(mut s: App) {
+    let out: Vec<str> = []
+    if s.file_list() is .Some(all) { for i in s.files_shown() { if all.items[i].lock is .None { out.push(all.items[i].path.clone()) } } }
+    s.admin.filer.ticked = out
+}
+
+fn App.start_file(mut s: App, act: FileAct, path: Option<str>) {
+    s.admin.slide = 0.0
+    s.admin.filer.act = .Some(act)
+    s.admin.filer.paths = if path is .Some(own) { [own.clone()] } else if act is .Create { [] } else { s.admin.filer.ticked.clone() }
+    s.admin.filer.name = ui.TextField {}
+    if path is .Some(own) { s.admin.filer.name.set(base(own)) }
+    s.admin.filer.target = .None
+    s.admin.filer.error = ""
+}
+
+fn App.close_file(mut s: App) { if !s.admin.filer.busy { s.admin.filer.act = .None; s.admin.filer.error = ""; s.admin.slide = 0.0 } }
+
+fn App.change_files(mut s: App, route: str, body: Option<str>) {
+    if s.admin.filer.busy || !s.is_admin() { return }
+    s.admin.filer.busy = true
+    s.admin.filer.error = ""
+    s.ask("POST", "/api/library/files/$route", body, .FileDone { visit: s.admin.visit })
+}
+
+fn App.submit_file(mut s: App) {
+    s.admin.slide = 0.0
+    let f = s.admin.filer.clone()
+    let .Some(act) = f.act else { return }
+    let .Some(all) = s.file_list() else { return }
+    let items: Vec<FileRef> = []
+    if !all.guarded() { for one in all.items { if one.lock is .None && f.paths.contains(one.path) { items.push(FileRef { id: one.id.clone(), path: one.path.clone() }) } } }
+    if items.len() != f.paths.len() { return }
+    let name = f.name.value.trim().clone()
+    let (route, body) = match act {
+        .Create => {
+            let into = all.find(f.folder)
+            if into is .None && !f.folder.is_empty() { s.admin.filer.error = "Folder no longer available. Go back to the library root."; return }
+            ("folders", std.json.encode<MakeFolder>(MakeFolder { parent: into, name }))
+        }
+        .Rename => ("rename", std.json.encode<RenameFile>(RenameFile { item: items[0].clone(), name }))
+        .Move => {
+            let .Some(to) = f.target else { return }
+            let into = all.find(to)
+            if into is .None && !to.is_empty() { return }
+            ("move", std.json.encode<MoveFiles>(MoveFiles { items, target: into }))
+        }
+        .Trash => ("trash", std.json.encode<TrashFiles>(TrashFiles { items }))
+    }
+    s.change_files(route, .Some(body))
+}
+
+fn App.file_done(mut s: App, visit: u32, status: u32, body: [u8]) {
+    if !s.is_admin() || s.admin.visit != visit { return }
+    s.admin.filer.busy = false
+    let got: Option<FileDone> = if status == 200 { try std.json.decode_bytes<FileDone>(body) } else { .None }
+    let own = got ?? FileDone {}
+    if own.operation_id is .None { s.admin.filer.error = file_refusal(status, body); return }
+    s.admin.filer.act = .None
+    s.admin.filer.status = match own.kind ?? "" { "trash" => "Moved to Nanime’s trash.", "rename" => "Renamed successfully.", "move" => "Moved successfully.", "create-folder" => "Folder created.", _ => "Change undone." }
+    s.admin.filer.undo = if own.revertible == .Some(true) { own.operation_id.clone() } else { .None }
+    s.reread_files()
+}
+
+/// Reads the files again after a change, and has the library follow once the server has looked too.
+fn App.reread_files(mut s: App) {
+    s.admin.filer.ticked = []
+    s.reset_videos()
+    if s.admin.open { s.admin.files = .Loading; s.look_up("/api/library/files", .Files) }
+    s.ask("POST", "/api/library/refresh", .None, .Reindexed)
+}
+
+fn App.file_status(s: App, mut v: ui.View<Msg>, w: f32, quiet_error: bool) {
+    let f = s.admin.filer
+    if !f.status.is_empty() {
+        let side: f32 = if f.undo is .Some(_) { tool_width(mut v, "Undo", false) + 8.0 } else { 0.0 }
+        v.row("status", ui.Box { w: .Fixed(w), align: .Center, gap: 8.0, pad: ui.Insets.xy(0.0, 4.0) }) { mut v =>
+            glyph(mut v, CHECK, 16.0, rgb(PINK))
+            note(mut v, "said", f.status, w - 24.0 - side, 0xffffff)
+            if f.undo is .Some(_) { tool(mut v, "undo", "Undo", "", .Some(rgb(0x111114)), white(1.0), f.busy, .UndoFile) }
+        }
+    }
+    if !f.error.is_empty() && !quiet_error { note(mut v, "trouble", f.error, w, AMBER) }
+}
+
+/// A small button named for the row it is in.
+fn row_tool(mut v: ui.View<Msg>, act: FileAct, item: str, compact: bool, msg: Msg) {
+    // A fixed width, so a long file name in the label can't push the columns apart.
+    let w = if compact { 36.0 } else { v.measure_text(act.name(), sized_font(13.0, 1)) + 51.0 }
+    press(mut v, act.name(), "${act.name()} $item", .Fixed(w), 38.0, if compact { 0.0 } else { 12.0 }, .None, msg) { mut v =>
+        glyph(mut v, act.icon(), 16.0, rgb(MUTED_INK))
+        if !compact { words(mut v, "label", act.name(), 13.0, 1, quiet()) }
+    }
+}
+
+fn App.file_row(s: App, mut v: ui.View<Msg>, b: Bench, one: FileItem, full: bool, guarded: bool) {
+    let folder = one.kind == "folder"
+    let can = !guarded && one.lock is .None && !s.admin.filer.busy
+    let compact = b.narrow
+    let side: f32 = if !can { 0.0 } else if compact { 113.0 } else { v.measure_text("RenameMoveTrash", sized_font(13.0, 1)) + 160.0 }
+    let art: f32 = if !compact || folder { 26.0 } else { 0.0 }
+    let room = b.w - 35.0 - side - art - (if folder { 23.0 } else { 0.0 })
+    v.row(one.path, ui.Box { w: .Fixed(b.w), align: .Center, gap: 5.0, pad: ui.Insets.xy(0.0, 5.0) }) { mut v =>
+        if can { tick_box(mut v, "tick", "Select ${one.name}", s.admin.filer.ticked.contains(one.path), false, false, 30.0, .TickFile(one.path.clone())) }
+        else { v.row("lock", ui.Box { w: .Fixed(30.0), justify: .Center }) { mut v => glyph(mut v, LOCK, 15.0, rgb(MUTED_INK)) } }
+        let look = ui.Box { w: .Hug, align: .Center, gap: 9.0, pad: ui.Insets.xy(0.0, 8.0) }
+        if folder { area(mut v, "open", one.name, look, 8.0, .None, .OpenFolder(one.path.clone())) { mut v => s.file_words(mut v, one, room, art, full, guarded); glyph(mut v, RIGHT, 14.0, rgb(MUTED_INK)) } }
+        else { v.row("info", look) { mut v => s.file_words(mut v, one, room, art, full, guarded) } }
+        if can { v.row("actions", ui.Box { w: .Hug, align: .Center }) { mut v => for act in [FileAct.Rename, FileAct.Move, FileAct.Trash] { row_tool(mut v, act, one.name, compact, .StartFile { act, path: .Some(one.path.clone()) }) } } }
+    }
+}
+
+fn App.file_words(s: App, mut v: ui.View<Msg>, one: FileItem, room: f32, art: f32, full: bool, guarded: bool) {
+    if art > 0.0 { glyph(mut v, if one.kind == "folder" { Desktab.Files.icon() } else if one.media == .Some("video") { Desktab.Videos.icon() } else { PAPER }, 17.0, rgb(MUTED_INK)) }
+    v.col("words", ui.Box { w: .Fixed(room), gap: 3.0 }) { mut v =>
+        label(mut v, "name", one.name, room)
+        if full && !parent(one.path).is_empty() { small(mut v, "where", parent(one.path), room) }
+        if one.size is .Some(n) { small(mut v, "about", "${sized(n)} · ${s.said_at(one.modified_at.to_i64())}", room) }
+        if one.lock is .Some(l) && !guarded { paragraph(mut v, "why", if l.source == "transcode" || l.source == "offline" { "File in use. Try again later." } else { l.reason.clone() }, 12.0, 1, rgb(AMBER), room, 16.0, 0) }
+    }
+}
+
+fn App.files_tab(s: App, mut v: ui.View<Msg>, b: Bench) {
+    let f = s.admin.filer
+    let full = !f.query.value.trim().is_empty()
+    v.col("top", ui.Box { w: .Fixed(b.w), gap: 10.0 }) { mut v =>
+        looking(mut v, "search", "Search all files", "Search all files", f.query, b.w, .AskFileTimes) { move change => Msg.FileQuery(change) }
+        if !full && !f.folder.is_empty() {
+            // The end of a long path says the most.
+            let shown = f.folder.clone()
+            while v.measure_text(shown, sized_font(14.0, 0)) > b.w - 30.0 { let cut = if shown.starts_with("…") { shown[3..shown.len()].clone() } else { shown.clone() }; shown = "…${cut[cut.next_grapheme(0)..cut.len()]}" }
+            area(mut v, "up", "Parent folder", ui.Box { w: .Fixed(b.w), h: .Fixed(38.0), align: .Center, gap: 8.0 }, 8.0, .None, .OpenFolder(parent(f.folder))) { mut v => glyph(mut v, "m5 12 7-7 7 7M12 19V5", 16.0, white(1.0)); words(mut v, "path", shown, 14.0, 0, rgb(MUTED_INK)) }
+        }
+        s.file_status(mut v, b.w, f.act is .Some(_))
+    }
+    let .Some(all) = s.file_list() else { waiting(mut v, s.admin.files, b.w); return }
+    let guarded = all.guarded()
+    let shown = s.files_shown()
+    let free = false
+    for i in shown { if all.items[i].lock is .None { free = true } }
+    v.col("tools", ui.Box { w: .Fixed(b.w), gap: 6.0, pad: pads(0.0, 6.0, 0.0, 0.0) }) { mut v =>
+        if guarded { note(mut v, "guarded", "Can’t check torrent ownership. Until qBittorrent reconnects, you can browse and create folders but can’t rename, move or trash items.", b.w, AMBER) }
+        v.row("line", ui.Box { w: .Fixed(b.w), align: .Center, justify: .SpaceBetween }) { mut v =>
+            tool(mut v, "new", "New folder", PLUS, .None, quiet(), f.busy, .StartFile { act: .Create, path: .None })
+            if !guarded { if f.ticked.len() == 0 { tool(mut v, "all", "Select all", "", .None, quiet(), !free || f.busy, .TickAllFiles) } else { tool(mut v, "clear", "Clear selection", "", .None, quiet(), false, .ClearFiles) } }
+        }
+        if f.ticked.len() > 0 && !guarded {
+            let many = f.ticked.len() > 500
+            v.row("chosen", ui.Box { w: .Fixed(b.w), align: .Center }) { mut v =>
+                words(mut v, "count", "${f.ticked.len()} selected", 14.0, 0, rgb(PINK))
+                v.spacer("gap", .Fill, .Fixed(1.0))
+                for act in [FileAct.Move, FileAct.Trash] { tool(mut v, act.name(), act.name(), act.icon(), .None, quiet(), f.busy || many, .StartFile { act, path: .None }) }
+            }
+            if many { note(mut v, "many", "Choose up to 500 items at once.", b.w, AMBER) }
+        }
+    }
+    rule(mut v, "first", b.w)
+    if shown.len() == 0 { v.col("empty", ui.Box { pad: ui.Insets.xy(0.0, 12.0) }) { mut v => note(mut v, "none", if full { "No matches." } else { "This folder is empty." }, b.w, MUTED_INK) } }
+    let (from, to) = s.admin.rows(shown.len())
+    for i in from..to { s.file_row(mut v, b, all.items[shown[i]], full, guarded); rule(mut v, "rule$i", b.w) }
+    s.admin.pager(mut v, shown.len(), b.w)
+}
+
+/// The buttons under a dialog that changes files. What can't be taken back is slid on a phone.
+fn App.file_foot(s: App, mut v: ui.View<Msg>, go: str, final: bool, off: bool, w: f32, msg: Msg) {
+    let busy = s.admin.filer.busy
+    if final && s.w < 640.0 && !off { s.slider(mut v, "Slide to ${std.text.lower(go)}", w, busy, msg); return }
+    if s.w >= 640.0 { tool(mut v, "cancel", "Cancel", "", .None, quiet(), busy, if s.admin.videos.ask is .Some(_) { Msg.CloseVideo } else { Msg.CloseFile }) }
+    tool(mut v, "go", if busy { "Working…" } else { go }, "", if final { .Some(rgb(0xdc2626)) } else { pink() }, if final { white(1.0) } else { black(1.0) }, busy || off, msg)
+}
+
+fn path_list(mut v: ui.View<Msg>, all: [str], w: f32) { v.col("paths", ui.Box { w: .Fixed(w), gap: 7.0 }) { mut v => for i in 0..all.len { note(mut v, "path$i", all[i], w, MUTED_INK) } } }
+
+fn App.file_dialog(s: App, mut v: ui.View<Msg>, act: FileAct) {
+    let f = s.admin.filer
+    let w = s.inside(420.0)
+    let draft = f.name.value.trim().clone()
+    let place = if act is .Create { if f.folder.is_empty() { "Library root" } else { f.folder.clone() } } else if f.paths.len() > 0 { f.paths[0].clone() } else { "" }
+    let (title, go, off) = match act {
+        .Create => ("New folder", "Create folder", draft.is_empty())
+        .Rename => ("Rename", "Rename", draft.is_empty() || draft == base(place))
+        .Move => ("Move items", "Move", f.target is .None)
+        .Trash => ("Move to trash?", "Trash", false)
+    }
+    s.dialog(mut v, "file", title, "", 420.0, .CloseFile, { mut v =>
+        match act {
+            .Create | .Rename => { note(mut v, "place", place, w, MUTED_INK); typing(mut v, "name", "Name", "Name", f.name, w, false, f.busy, .SubmitFile) { move change => Msg.FileName(change) } }
+            .Move => { label(mut v, "to", "Destination", w); s.picker_button(mut v, "target", "Destination", .MoveTo, f.busy); path_list(mut v, f.paths, w) }
+            .Trash => { note(mut v, "about", "These items and their contents will move to Nanime’s trash.", w, MUTED_INK); path_list(mut v, f.paths, w) }
+        }
+        if !f.error.is_empty() { note(mut v, "error", f.error, w, AMBER) }
+    }, { mut v => s.file_foot(mut v, go, act is .Trash, off, w, .SubmitFile) })
+}
+
+/// Whether any of `paths` is right inside `folder`.
+fn holds(paths: [str], folder: str) -> bool { for one in paths { if parent(one) == folder { return true } }; false }
+
+/// Where the chosen items can go: anywhere but into themselves or where they already are.
+fn App.move_options(s: App) -> Vec<Choosable> {
+    let from = s.admin.filer.paths
+    let out: Vec<Choosable> = []
+    let .Some(all) = s.file_list() else { return out }
+    out.push(Choosable { id: "", label: "Library root", off: holds(from, "") })
+    for one in all.items {
+        if one.kind != "folder" { continue }
+        let inside = false
+        for own in from { if one.path == own || one.path.starts_with("$own/") { inside = true } }
+        if !inside { out.push(Choosable { id: one.path.clone(), label: one.path.clone(), off: holds(from, one.path) }) }
+    }
+    out
+}

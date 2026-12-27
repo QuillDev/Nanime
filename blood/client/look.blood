@@ -1,0 +1,87 @@
+/// Colors, type and the plain controls every screen shares.
+namespace nanime
+
+const PINK: u32 = 0xec4899
+const AMBER: u32 = 0xfbbf24
+const HEADING: u8 = 16
+
+/// Fonts by slot. The host loads each by its name.
+pub const FONTS: [(u8, str); 6] = [(18, "Geist-Regular"), (19, "Geist-Medium"), (20, "Geist-SemiBold"), (21, "Geist-Bold"), (HEADING, "Bricolage"), (17, "NotoNanime")]
+
+/// Weights 0 to 3 are Geist. Slots under 16 belong to the system's own fonts, so ours sit after the others.
+fn slot(face: u8) -> u8 { if face < 4 { face + 18 } else { face } }
+fn sized_font(size: f32, face: u8) -> ui.Font { ui.Font.sized(size, slot(face)) }
+fn aligned_font(size: f32, face: u8, align: ui.TextAlign) -> ui.Font { ui.Font.aligned(size, slot(face), align) }
+
+fn rgb(color: u32) -> ui.Color { ui.Color.from_rgb(color, 1.0) }
+fn white(a: f32) -> ui.Color { ui.Color.from_rgb(0xffffff, a) }
+fn black(a: f32) -> ui.Color { ui.Color.from_rgb(0x000000, a) }
+
+fn words(mut v: ui.View<Msg>, key: str, text: str, size: f32, face: u8, ink: ui.Color) {
+    v.text(key, text, v.style(ui.Style { font: sized_font(size, face), color: .Some(ink) }))
+}
+
+/// Something round to press, with whatever `body` draws inside.
+fn press(mut v: ui.View<Msg>, key: str, label: str, w: ui.Sizing, h: f32, pad: f32, fill: Option<ui.Color>, msg: Msg, body: |mut ui.View<Msg>| -> ()) {
+    let look = v.style(ui.Style { radius: h / 2.0, bg: fill, pad: ui.Insets.xy(pad, 0.0) })
+    v.stack(key, ui.Box { w, h: .Fixed(h) }) { mut v =>
+        v.row("face", ui.Box { w, h: .Fixed(h), gap: 9.0, align: .Center, justify: .Center, style: look }) { mut v => body(mut v) }
+        hit(mut v, label, h / 2.0, if fill is .None { white(0.12) } else { black(0.1) }, if fill is .None { white(0.22) } else { black(0.2) }, msg)
+    }
+}
+
+/// What takes the press, over what is drawn. A screen reader says its label, which is never seen and set too small to widen what it covers.
+fn hit(mut v: ui.View<Msg>, label: str, radius: f32, over: ui.Color, down: ui.Color, msg: Msg) {
+    let look = v.style(ui.Style { font: sized_font(1.0, 0), radius, bg: .Some(ui.Color.clear()), hover_bg: .Some(over), pressed_bg: .Some(down), color: .Some(ui.Color.clear()), focus_ink: .Some(rgb(PINK)) })
+    v.button_box("hit", label, .Fill, .Fill, look, msg.clone())
+}
+
+/// A row with nothing to press, which a remote stops on to scroll the list.
+fn resting(mut v: ui.View<Msg>) -> ui.StyleId { v.style(ui.Style { focus_look: .Fill, pressed_bg: .Some(white(0.15)), radius: 8.0 }) }
+
+fn glyph(mut v: ui.View<Msg>, path: str, size: f32, ink: ui.Color) {
+    let k = size / 24.0
+    let style = ui.canvas.StrokeStyle { width: 1.9 * k, ink, caps: ui.CAP_ROUND }
+    v.canvas_static("glyph", ui.Size { w: size, h: size }) { mut c =>
+        for one in nako.ui.path_segments(path) { c.line(ui.canvas.Pt.new(one.x0 * k, one.y0 * k), ui.canvas.Pt.new(one.x1 * k, one.y1 * k), style) }
+    }
+}
+
+const REWIND: str = "M3 2.5V7h4.5M3 7l2.5-2A9.5 9.5 0 1 1 2.5 12"
+const FORWARD: str = "M21 2.5V7h-4.5M21 7l-2.5-2A9.5 9.5 0 1 0 21.5 12"
+const NEXT: str = "M5 4l12 8-12 8zM20 4v16"
+const EPISODES: str = "M2 5h20M2 12h10M2 19h7M16 11l6 4.5-6 4.5z"
+const CC: str = "M5 4h14a3 3 0 0 1 3 3v10a3 3 0 0 1-3 3H5a3 3 0 0 1-3-3V7a3 3 0 0 1 3-3zM10 10a2.6 2.6 0 1 0 0 4M18 10a2.6 2.6 0 1 0 0 4"
+const VOLUME: str = "M2 9h4l5-5v16l-5-5H2zM15 8a5.6 5.6 0 0 1 0 8M18 4a11 11 0 0 1 0 16"
+const MUTED: str = "M2 9h4l5-5v16l-5-5H2zM16 9l6 6M16 15l6-6"
+const FULL: str = "M4 9V4h5M15 4h5v5M4 15v5h5M15 20h5v-5"
+const EXIT: str = "M4 9h5V4M15 4v5h5M4 15h5v5M15 20v-5h5"
+const LEFT: str = "M19 12H5M12 19l-7-7 7-7"
+const CROSS: str = "M18 6 6 18M6 6l12 12"
+const CHECK: str = "M20 6 9 17l-5-5"
+
+fn play_mark(mut v: ui.View<Msg>, size: f32, playing: bool) {
+    let k = size / 24.0
+    let ink = white(1.0)
+    v.canvas_static("play", ui.Size { w: size, h: size }) { mut c =>
+        let bar = ui.canvas.StrokeStyle { width: 5.0 * k, ink, caps: ui.CAP_ROUND }
+        if playing {
+            c.line(ui.canvas.Pt.new(7.0 * k, 5.5 * k), ui.canvas.Pt.new(7.0 * k, 18.5 * k), bar)
+            c.line(ui.canvas.Pt.new(17.0 * k, 5.5 * k), ui.canvas.Pt.new(17.0 * k, 18.5 * k), bar)
+        } else {
+            let (a, b, d) = (ui.canvas.Pt.new(7.0 * k, 4.0 * k), ui.canvas.Pt.new(20.0 * k, 12.0 * k), ui.canvas.Pt.new(7.0 * k, 20.0 * k))
+            let edge = ui.canvas.StrokeStyle { width: 2.4 * k, ink, caps: ui.CAP_ROUND }
+            c.tri_solid(a, b, d, ink, 0)
+            c.line(a, b, edge)
+            c.line(b, d, edge)
+            c.line(d, a, edge)
+        }
+    }
+}
+
+fn spinner(mut v: ui.View<Msg>, size: f32) {
+    v.canvas("spinner", ui.Size { w: size, h: size }) { mut c, t =>
+        let from = t.cycle_ns(900_000_000) * 6.2831855
+        c.arc(ui.canvas.Pt.new(size / 2.0, size / 2.0), size / 2.0 - 2.5, from, from + 4.4, ui.canvas.StrokeStyle { width: 3.5, ink: white(1.0), caps: ui.CAP_ROUND })
+    }
+}

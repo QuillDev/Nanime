@@ -1,0 +1,115 @@
+/// The dialog and controls the admin pages share.
+namespace nanime
+
+const BELL: str = "M10.268 21a2 2 0 0 0 3.464 0M3.262 15.326A1 1 0 0 0 4 17h16a1 1 0 0 0 .74-1.673L20.24 14.80L19.75 14.24L19.29 13.59L18.87 12.84L18.52 11.93L18.24 10.85L18.06 9.55L18.00 8.00A6 6 0 0 0 6 8L5.94 9.55L5.76 10.85L5.48 11.93L5.13 12.84L4.71 13.59L4.25 14.24L3.76 14.80L3.26 15.33"
+const PLUS: str = "M5 12h14M12 5v14"
+const RIGHT: str = "m9 18 6-6-6-6"
+const DOWN: str = "m6 9 6 6 6-6"
+priv const PER_PAGE: u64 = 24
+priv const KNOB: f32 = 40.0
+
+/// How much room there is inside a dialog `wide` points across.
+fn App.inside(s: App, wide: f32) -> f32 { (if s.w < 640.0 { s.w } else { std.num.min(s.w - 32.0, wide) }) - 40.0 }
+
+/// A dialog in the middle of the page, or a sheet at the bottom of a phone.
+fn App.dialog(s: App, mut v: ui.View<Msg>, key: str, title: str, about: str, wide: f32, close: Msg, body: |mut ui.View<Msg>| -> (), foot: |mut ui.View<Msg>| -> ()) {
+    let phone = s.w < 640.0
+    let w = s.inside(wide)
+    v.stack(key, ui.Box { w: .Fill, h: .Fill, style: v.style(ui.Style { overlay: true, blocks_input: true, bg: .Some(black(0.3)) }) }) { mut v =>
+        v.key(.Escape, ui.Mods {}, close.clone())
+        v.rect("behind", ui.Box { w: .Fill, h: .Fill, style: v.style(ui.Style { bg: .Some(ui.Color.clear()), tab_stop: .Skip }) })
+        v.on_click(close.clone())
+        v.decorative()
+        v.col("place", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: if phone { .End } else { .Center }, pad: pads(0.0, s.safe.top, 0.0, s.safe.bottom) }) { mut v =>
+            let look = v.style(ui.Style { overlay: true, blocks_input: true, bg: .Some(black(1.0)), radius: if phone { 22.0 } else { 20.0 }, border_w: 1.0, border: .Some(white(0.08)), pad: ui.Insets.all(20.0) })
+            v.col("card", ui.Box { w: .Fixed(w + 40.0), gap: 14.0, style: look }) { mut v =>
+                v.key(.Escape, ui.Mods {}, close.clone())
+                v.row("head", ui.Box { w: .Fixed(w), gap: 12.0 }) { mut v =>
+                    v.col("words", ui.Box { w: .Fixed(w - 40.0), gap: 4.0 }) { mut v =>
+                        paragraph(mut v, "title", title, 15.0, 1, white(1.0), w - 40.0, 20.0, 0)
+                        if !about.is_empty() { paragraph(mut v, "about", about, 13.0, 0, rgb(MUTED_INK), w - 40.0, 18.0, 0) }
+                    }
+                    press(mut v, "close", "Close", .Fixed(28.0), 28.0, 0.0, .None, close) { mut v => glyph(mut v, CROSS, 16.0, white(1.0)) }
+                }
+                v.scroll("body", ui.Box { w: .Fixed(w), max_h: std.num.max(s.h - 210.0 - s.safe.top - s.safe.bottom, 100.0) }) { mut v => v.col("in", ui.Box { w: .Fixed(w), gap: 12.0 }) { mut v => body(mut v) } }
+                v.row("foot", ui.Box { w: .Fixed(w), justify: .End, align: .Center, gap: 8.0 }) { mut v => foot(mut v) }
+            }
+        }
+    }
+}
+
+/// A box to type in, with a hint while it is empty.
+fn typing(mut v: ui.View<Msg>, key: str, label: str, hint: str, f: ui.TextField, w: f32, secret: bool, locked: bool, enter: Msg, send: |move ui.FieldChange| -> Msg) {
+    let empty = f.value.is_empty()
+    let own = f.clone()
+    own.read_only = own.read_only || locked
+    let look = v.style(ui.Style { font: sized_font(13.0, 0), radius: 18.0, bg: .Some(rgb(0x09090b)), border_w: 0.5, border: .Some(white(0.08)), pad: ui.Insets.xy(14.0, 12.0), color: .Some(if empty { ui.Color.clear() } else { rgb(0xfafafa) }), caret_ink: .Some(rgb(0xfafafa)) })
+    v.stack(key, ui.Box.fixed(w, 42.0)) { mut v =>
+        v.text_field("text", label, own, .{ h: .Fixed(42.0), style: look, secret }) { move change => send(move change) }
+        v.on_key(.Enter, ui.Mods {}, enter.clone())
+        if empty { v.row("hint", ui.Box { w: .Hug, h: .Fill, align: .Center, pad: pads(14.0, 0.0, 0.0, 0.0) }) { mut v => v.decorative(); words(mut v, "words", hint, 13.0, 0, rgb(0x63636e)) } }
+    }
+}
+
+/// A box to search from, with a glass in front.
+fn looking(mut v: ui.View<Msg>, key: str, label: str, hint: str, f: ui.TextField, w: f32, enter: Msg, send: |move ui.FieldChange| -> Msg) {
+    let empty = f.value.is_empty()
+    let look = v.style(ui.Style { font: sized_font(13.0, 0), radius: 18.0, bg: .Some(rgb(0x09090b)), border_w: 0.5, border: .Some(white(0.08)), pad: pads(36.0, 9.0, 14.0, 9.0), color: .Some(if empty { ui.Color.clear() } else { rgb(0xfafafa) }), caret_ink: .Some(rgb(0xfafafa)) })
+    v.stack(key, ui.Box.fixed(w, 36.0)) { mut v =>
+        v.text_field("text", label, f, .{ h: .Fixed(36.0), style: look }) { move change => send(move change) }
+        v.on_key(.Enter, ui.Mods {}, enter.clone())
+        v.row("mark", ui.Box { w: .Hug, h: .Fill, align: .Center, gap: 8.0, pad: pads(13.0, 0.0, 0.0, 0.0) }) { mut v => v.decorative(); glyph(mut v, FIND, 15.0, quiet()); if empty { words(mut v, "hint", hint, 13.0, 0, rgb(0x63636e)) } }
+    }
+}
+
+/// A knob to drag all the way across, for what can't be taken back. The keyboard presses it.
+fn App.slider(s: App, mut v: ui.View<Msg>, label: str, w: f32, busy: bool, go: Msg) {
+    let far = w - KNOB - 8.0
+    let x = if busy { far } else { std.num.clamp(s.admin.slide, 0.0, far) }
+    v.stack("slide", ui.Box { w: .Fixed(w), h: .Fixed(KNOB + 8.0), style: v.style(ui.Style { bg: .Some(rgb(0x18181b)), radius: KNOB / 2.0 + 4.0 }) }) { mut v =>
+        v.row("words", ui.Box { w: .Fixed(w), h: .Fixed(KNOB + 8.0), align: .Center, justify: .Center, pad: pads(KNOB, 0.0, 0.0, 0.0), style: v.style(ui.Style { opacity: 1.0 - x / far }) }) { mut v => v.decorative(); words(mut v, "label", label, 13.0, 1, rgb(MUTED_INK)) }
+        v.row("track", ui.Box { w: .Hug, pad: pads(4.0 + x, 4.0, 0.0, 0.0) }) { mut v =>
+            v.stack("knob", ui.Box.fixed(KNOB, KNOB)) { mut v =>
+                v.row("face", ui.Box { w: .Fixed(KNOB), h: .Fixed(KNOB), align: .Center, justify: .Center, style: v.style(ui.Style { bg: .Some(rgb(PINK)), radius: KNOB / 2.0 }) }) { mut v => glyph(mut v, "M5 12h14M12 5l7 7-7 7", 20.0, black(1.0)) }
+                if !busy {
+                    hit(mut v, label, KNOB / 2.0, white(0.1), white(0.1), go)
+                    v.on_drag { e => match e.kind { .Start => .None, .Move => .Some(.Drag(e.dx)), .End => .Some(if e.dx >= far * 0.9 { go.clone() } else { Msg.Drag(0.0) }), .Cancel => .Some(.Drag(0.0)) } }
+                }
+            }
+        }
+    }
+}
+
+fn tab_choice(mut v: ui.View<Msg>, label: str, on: bool, msg: Msg) {
+    let w = v.measure_text(label, sized_font(14.0, 0)) + 2.0
+    area(mut v, label, label, ui.Box { w: .Hug, pad: pads(0.0, 8.0, 0.0, 0.0) }, 8.0, .None, msg) { mut v =>
+        v.col("tab", ui.Box { w: .Fixed(w), gap: 9.0 }) { mut v =>
+            words(mut v, "label", label, 14.0, 0, if on { white(1.0) } else { rgb(MUTED_INK) })
+            v.rect("line", ui.Box { w: .Fixed(w), h: .Fixed(2.0), style: v.style(ui.Style { bg: .Some(rgb(if on { PINK } else { LINE })) }) })
+        }
+    }
+}
+
+fn pink() -> Option<ui.Color> { .Some(rgb(PINK)) }
+fn label(mut v: ui.View<Msg>, key: str, text: str, w: f32) { paragraph(mut v, key, text, 15.0, 2, white(1.0), w, 20.0, 0) }
+fn small(mut v: ui.View<Msg>, key: str, text: str, w: f32) { paragraph(mut v, key, text, 12.0, 1, rgb(MUTED_INK), w, 16.0, 0) }
+
+/// Which of `n` rows this page of a list shows.
+fn Admin.rows(a: Admin, n: u64) -> (u64, u64) {
+    if n == 0 { return (0, 0) }
+    let page = std.num.min(a.page, (n - 1) / PER_PAGE)
+    (page * PER_PAGE, std.num.min(n, (page + 1) * PER_PAGE))
+}
+
+fn Admin.pager(a: Admin, mut v: ui.View<Msg>, n: u64, w: f32) {
+    if n <= PER_PAGE { return }
+    let pages = (n + PER_PAGE - 1) / PER_PAGE
+    let page = std.num.min(a.page, pages - 1)
+    v.row("pager", ui.Box { w: .Fixed(w), align: .Center, pad: pads(0.0, 12.0, 0.0, 0.0) }) { mut v =>
+        if page > 0 { tool(mut v, "before", "Previous", "m15 18-6-6 6-6", .None, quiet(), false, .TurnPage(page - 1)) }
+        v.spacer("a", .Fill, .Fixed(1.0))
+        words(mut v, "at", "${page + 1} / $pages", 12.0, 1, rgb(MUTED_INK))
+        v.spacer("b", .Fill, .Fixed(1.0))
+        if page + 1 < pages { tool(mut v, "after", "Next", RIGHT, .None, quiet(), false, .TurnPage(page + 1)) }
+    }
+}

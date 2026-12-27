@@ -1,0 +1,460 @@
+/// Watching together: joining a party, sharing the host's place and following it.
+namespace nanime
+
+@derive(std.Json) @std.Json(rename_all: "camelCase")
+struct Ticket { member_token: str, connection_id: str, incarnation: u64 }
+/// What this tab needs to stay in a party, kept in the form the Rune client uses.
+@derive(std.Json) @std.Json(rename_all: "camelCase")
+struct Membership { id: str, member_token: str, connection_id: str, incarnation: u64 }
+@derive(std.Json) @std.Json(rename_all: "camelCase")
+struct Member { id: str, name: str, is_host: bool, is_self: bool }
+
+struct Playback { rel: Option<str> = .None, position: f64 = 0.0, paused: bool = true, rate: f64 = 1.0 }
+
+@derive(std.Json)
+struct Opening { rel: Option<str>, position: f64, paused: bool, rate: f64, member: Ticket }
+@derive(std.Json) @std.Json(rename_all: "camelCase")
+struct Sharing { member_token: str, connection_id: str, incarnation: u64, generation: u64, rel: Option<str>, position: f64, paused: bool, rate: f64 }
+@derive(std.Json) @std.Json(rename_all: "camelCase")
+struct Order { member_token: str, connection_id: str, incarnation: u64, generation: u64, @std.Json(omit_empty) member_id: Option<str> = .None }
+@derive(std.Json)
+struct Opened { id: str }
+@derive(std.Json) @std.Json(rename_all: "camelCase")
+struct Room { id: str, generation: u64, is_host: bool, member_list: Vec<Member>, server_time: f64, updated_at: f64, rel: Option<str> = .None, position: f64, paused: bool, rate: f64 }
+
+/// Asks the host for this tab's saved party, an invite in the address, and a new ticket.
+@derive(std.Json)
+struct PartyRecall { op: str = "partyRecall", user: u64 }
+@derive(std.Json)
+struct PartyKept { saved: Option<Membership> = .None, invite: Option<str> = .None, ticket: Ticket }
+@derive(std.Json)
+struct PartyReply { party: PartyKept }
+/// Tickets are secrets, so the host makes them with its own random numbers.
+@derive(std.Json)
+struct PartyTicket { op: str = "partyTicket" }
+@derive(std.Json)
+struct TicketReply { ticket: Ticket }
+@derive(std.Json)
+struct PartyKeep { op: str = "partyKeep", user: u64, value: Option<str> }
+@derive(std.Json)
+struct CopyInvite { op: str = "copyInvite", url: str }
+@derive(std.Json)
+struct Copied { copiedInvite: bool }
+
+/// The room as last heard, and when.
+struct Heard { room: Room, at: f64, late: f64 }
+
+/// What a new ticket is for.
+enum Wish { Start, Join { id: str } }
+
+pub struct Party {
+    pub open: bool = false
+    confirm: bool = false
+    input: ui.TextField = ui.TextField {}
+    link: ui.TextField = ui.TextField {}
+    message: str = ""
+    busy: bool = false
+    copied: Option<bool> = .None
+    members: Vec<Member> = []
+    member: Option<Membership> = .None
+    wish: Option<Wish> = .None
+    generation: u64 = 0
+    leading: bool = false
+    joined_at: f64 = 0.0
+    /// Requests on their way, with when they left.
+    checking: Option<(u32, f64)> = .None
+    sharing: Option<(u32, f64)> = .None
+    checked_at: f64 = 0.0
+    heard: Option<Heard> = .None
+    arrived: bool = false
+    /// The episode the library was loaded again for.
+    sought: str = ""
+}
+
+priv const CHECK_MS: f64 = 500.0
+priv const STALE_MS: f64 = 3000.0
+priv const MISSING: str = "The host’s episode isn’t available in your library."
+priv const RECONNECTING: str = "Reconnecting to the party…"
+priv const UNSHARED: str = "Could not share playback. Retrying…"
+
+fn Party.active(p: Party) -> bool { p.member is .Some(_) }
+fn Party.following(p: Party) -> bool { p.active() && !p.leading }
+fn Membership.ticket(m: Membership) -> Ticket { Ticket { member_token: m.member_token.clone(), connection_id: m.connection_id.clone(), incarnation: m.incarnation } }
+fn Membership.path(m: Membership, action: str) -> str { "/api/watch-together/${m.id}/$action" }
+fn is_party_id(id: str) -> bool {
+    for b in std.bytes.of_str(id) { if !(b >= 'a' && b <= 'z' || b >= 'A' && b <= 'Z' || b >= '0' && b <= '9' || b == '-' || b == '_') { return false } }
+    id.len() == 32
+}
+
+/// The party a pasted link names, when it is a link to this server.
+fn invite_id(origin: str, invite: str) -> Option<str> {
+    let link = invite.trim()
+    let own = link.starts_with("$origin/") || link.starts_with("$origin?") || link.starts_with("?") || (link.starts_with("/") && !link.starts_with("//"))
+    let at = link.find("?") ?? link.len()
+    if !own || at == link.len() { return .None }
+    let query = link[at..link.find("#") ?? link.len()].clone()
+    let .Some(id) = param(query, "watch") else { return .None }
+    if is_party_id(id) { .Some(id) } else { .None }
+}
+
+/// Whether the party needs looking after several times a second.
+pub fn App.partying(s: App) -> bool { s.party.active() }
+
+fn App.recall_party(mut s: App) { if s.user is .Some(user) { put(PartyRecall { user: user.id }, mut s.out) } }
+
+fn App.party_kept(mut s: App, kept: PartyKept) {
+    if s.party.active() { if kept.invite is .Some(_) { s.party.open = true }; return }
+    if kept.invite is .Some(link) {
+        s.party.open = true
+        let id = invite_id(s.origin, link)
+        let same = if kept.saved is .Some(own) { id == .Some(own.id.clone()) } else { false }
+        if !same {
+            if id is .Some(one) { s.connect(one, kept.ticket) } else { s.party.message = "Paste a party invite link from this server." }
+            return
+        }
+    }
+    if kept.saved is .Some(own) { s.connect(own.id, own.ticket()) }
+}
+
+fn App.keep_party(mut s: App) {
+    let .Some(user) = s.user else { return }
+    let value: Option<str> = if s.party.member is .Some(m) { .Some(std.json.encode<Membership>(m)) } else { .None }
+    put(PartyKeep { user: user.id, value }, mut s.out)
+}
+
+fn App.connect(mut s: App, id: str, t: Ticket) {
+    s.party = Party { open: s.party.open, member: .Some(Membership { id: id.clone(), member_token: t.member_token.clone(), connection_id: t.connection_id.clone(), incarnation: t.incarnation }), joined_at: s.now }
+    s.party.link.set("${s.origin}/?watch=$id")
+    s.keep_party()
+    s.check_party()
+}
+
+fn App.ticket_in(mut s: App, t: Ticket) {
+    let wish = std.mem.replace(mut s.party.wish, .None)
+    if s.party.active() || s.user is .None || s.auth.pending { s.party.busy = false; return }
+    match wish {
+        .Some(.Join { id }) => s.connect(id, t)
+        .Some(.Start) => {
+            let now = s.playback()
+            s.ask("POST", "/api/watch-together", .Some(std.json.encode<Opening>(Opening { rel: now.rel, position: now.position, paused: now.paused, rate: now.rate, member: t.clone() })), .PartyMade { ticket: t.clone() })
+        }
+        .None => {}
+    }
+}
+
+fn App.start_party(mut s: App) {
+    if s.auth.pending || s.party.active() || s.party.busy { return }
+    s.party.message = ""
+    s.party.busy = true
+    s.party.wish = .Some(.Start)
+    put(PartyTicket {}, mut s.out)
+}
+
+fn App.join_party(mut s: App) {
+    if s.auth.pending || s.party.active() || s.party.busy { return }
+    let .Some(id) = invite_id(s.origin, s.party.input.value) else { s.party.message = "Paste a party invite link from this server."; return }
+    s.party.wish = .Some(.Join { id })
+    put(PartyTicket {}, mut s.out)
+}
+
+fn App.party_made(mut s: App, t: Ticket, status: u32, body: [u8]) {
+    s.party.busy = false
+    let got: Option<Opened> = if status == 200 { try std.json.decode_bytes<Opened>(body) } else { .None }
+    let .Some(one) = got else { s.party.message = "Could not start a party. Try again."; return }
+    if !is_party_id(one.id) { s.party.message = "Could not start a party. Try again."; return }
+    s.connect(one.id, t)
+    // The room started at this player's place, so nothing has to catch up first.
+    s.party.leading = true
+    s.party.generation = 1
+    if s.auth.pending { s.leave_party() }
+}
+
+fn App.clear_party(mut s: App) { s.party = Party {}; s.keep_party() }
+
+fn App.leave_party(mut s: App) {
+    if s.party.member.clone() is .Some(m) { s.ask("POST", m.path("leave"), .Some(std.json.encode<Ticket>(m.ticket())), .PartyLeft) }
+    s.clear_party()
+}
+
+/// Removes someone, or ends the party when `who` is `.None`.
+fn App.order(mut s: App, who: Option<str>) {
+    if !s.party.leading || s.party.busy { return }
+    let .Some(m) = s.party.member.clone() else { return }
+    s.party.busy = true
+    s.party.message = ""
+    let end = who is .None
+    let body = Order { member_token: m.member_token.clone(), connection_id: m.connection_id.clone(), incarnation: m.incarnation, generation: s.party.generation, member_id: who.clone() }
+    s.ask("POST", m.path(if end { "end" } else { "remove" }), .Some(std.json.encode<Order>(body)), .PartyOrdered { connection: m.connection_id.clone(), end })
+}
+
+fn App.ordered(mut s: App, connection: str, end: bool, status: u32) {
+    let .Some(m) = s.party.member else { return }
+    if m.connection_id != connection { return }
+    s.party.busy = false
+    if status == 200 { if end { s.clear_party() }; return }
+    s.party.message = if status == 403 { "Only the current host can do that." } else { "Could not update the party. Try again." }
+}
+
+fn App.check_party(mut s: App) {
+    let .Some(m) = s.party.member.clone() else { return }
+    s.ask("POST", m.path("presence"), .Some(std.json.encode<Ticket>(m.ticket())), .PartyState { ticket: s.next_id + 1 })
+    s.party.checking = .Some((s.next_id, s.now))
+    s.party.checked_at = s.now
+}
+
+fn App.party_state(mut s: App, ticket: u32, status: u32, body: [u8]) {
+    let .Some(sent) = s.party.checking else { return }
+    if sent.0 != ticket { return }
+    s.party.checking = .None
+    if status == 400 || status == 401 || status == 403 || status == 404 || status == 410 || status == 422 {
+        let ending = s.party.busy && s.party.confirm
+        if s.party.following() { s.stall() }
+        s.clear_party()
+        if !ending { s.party.open = true; s.party.message = "Party unavailable. It may have ended or your connection was replaced." }
+        return
+    }
+    let took = s.now - sent.1
+    let got: Option<Room> = if status == 200 && took < STALE_MS { try std.json.decode_bytes<Room>(body) } else { .None }
+    if got is .Some(room) && s.party.member is .Some(m) && m.id == room.id { s.hear(room, took / 2.0) } else { s.party.message = RECONNECTING.clone() }
+}
+
+fn App.hear(mut s: App, room: Room, late: f64) {
+    if room.generation < s.party.generation { return }
+    if s.party.heard is .Some(last) && room.generation == s.party.generation && room.server_time < last.room.server_time { return }
+    if !room.is_host || room.generation != s.party.generation { s.party.sharing = .None; s.party.leading = false; s.party.confirm = false }
+    if s.party.message == RECONNECTING || (!room.is_host && s.party.message == UNSHARED) { s.party.message = "" }
+    s.party.generation = room.generation
+    s.party.members = room.member_list.clone()
+    s.party.heard = .Some(Heard { room: room.clone(), at: s.now, late })
+}
+
+fn App.playback(s: App) -> Playback {
+    let .Some(p) = s.player else { return Playback {} }
+    Playback { rel: .Some(p.rel.clone()), position: p.position, paused: !p.opened || !p.playing || p.ended || p.buffering || p.seeking is .Some(_), rate: p.rate }
+}
+
+fn App.share(mut s: App) {
+    let .Some(m) = s.party.member.clone() else { return }
+    let now = s.playback()
+    let body = Sharing { member_token: m.member_token.clone(), connection_id: m.connection_id.clone(), incarnation: m.incarnation, generation: s.party.generation, rel: now.rel, position: now.position, paused: now.paused, rate: now.rate }
+    s.ask("PUT", m.path("party-playback"), .Some(std.json.encode<Sharing>(body)), .PartyShared { ticket: s.next_id + 1, generation: s.party.generation })
+    s.party.sharing = .Some((s.next_id, s.now))
+}
+
+fn App.shared(mut s: App, ticket: u32, generation: u64, status: u32) {
+    let .Some(sent) = s.party.sharing else { return }
+    if sent.0 != ticket { return }
+    s.party.sharing = .None
+    if generation != s.party.generation || !s.party.leading { return }
+    // Someone else is the host now.
+    if status == 409 { s.party.leading = false; s.party.confirm = false; s.party.heard = .None }
+    if status != 200 { s.party.message = UNSHARED.clone() } else if s.party.message == UNSHARED { s.party.message = "" }
+}
+
+/// Holds a follower's video still while there is nothing to follow.
+fn App.stall(mut s: App) {
+    let .Some(p) = s.player.clone() else { return }
+    p.follow_play = false
+    if p.playing { p.tell(.Play { id: p.id, on: false }, mut s.orders) }
+    s.player = .Some(move p)
+}
+
+fn App.start_following(mut s: App) { if s.player is .Some(p) && p.follow_play { p.tell(.Play { id: p.id, on: true }, mut s.orders) } }
+
+/// Moves the player towards `to`. True once it is there, which a new host waits for before sharing its own place.
+fn App.follow(mut s: App, to: Playback) -> bool {
+    let .Some(rel) = to.rel.clone() else { if s.player is .Some(_) { s.close_player() }; return true }
+    let here = if s.player is .Some(p) { p.rel == rel } else { false }
+    if !here {
+        let known = false
+        for e in s.lib.entries { if e.rel == rel { known = true } }
+        if !known && s.player is .Some(_) { s.close_player() }
+        s.play(rel)
+    }
+    let .Some(p) = s.player.clone() else { return false }
+    let now = s.now
+    p.follow_play = !to.paused
+    if !p.opened { p.position = to.position; p.rate = to.rate; s.player = .Some(move p); return false }
+    if !p.error.is_empty() { s.player = .Some(move p); return false }
+    if p.panel is .Some(.Speed) || p.panel is .Some(.Episodes) { p.dismiss(now) }
+    p.scrub = .None
+    if p.rate != to.rate { p.set_rate(to.rate, mut s.orders) }
+    if p.seeking is .None && std.f64.abs(p.position - to.position) > 1.25 { p.seek(to.position, now, mut s.orders) }
+    let held = p.playing && to.paused
+    if held { p.tell(.Play { id: p.id, on: false }, mut s.orders) } else if !p.playing && !to.paused && !p.ended && !p.buffering { p.tell(.Play { id: p.id, on: true }, mut s.orders) }
+    let there = !held && !p.buffering && p.seeking is .None && std.f64.abs(p.position - to.position) <= 1.25
+    s.player = .Some(move p)
+    there
+}
+
+fn App.synchronize(mut s: App) {
+    let fresh = if s.party.heard is .Some(last) { s.now - last.at < STALE_MS } else { false }
+    if !fresh {
+        if s.party.heard is .None && s.now - s.party.joined_at < STALE_MS { if !s.party.leading { s.stall() }; return }
+        s.party.leading = false
+        s.party.confirm = false
+        s.party.message = RECONNECTING.clone()
+        s.stall()
+        return
+    }
+    if s.party.leading { return }
+    let .Some(last) = s.party.heard.clone() else { return }
+    let room = last.room
+    let to = Playback { rel: room.rel.clone(), position: room.position, paused: room.paused, rate: room.rate }
+    if !to.paused { to.position += std.num.clamp((room.server_time - room.updated_at + s.now - last.at + last.late) / 1000.0, 0.0, 15.0) * to.rate }
+    if to.rel is .Some(_) && s.lib.pending { return }
+    let ready = s.follow(to)
+    if to.rel is .Some(rel) && s.player is .None {
+        // It may have been added since this library was loaded.
+        if s.party.sought != rel { s.party.sought = rel.clone(); s.load() } else { s.party.message = MISSING.clone() }
+        return
+    }
+    if s.party.message == MISSING { s.party.message = "" }
+    if !s.party.arrived && to.rel is .Some(_) { s.party.arrived = true; s.party.open = false; s.party.copied = .None }
+    if room.is_host && ready { s.party.leading = true }
+}
+
+fn App.tend_party(mut s: App) {
+    if !s.party.active() { return }
+    s.synchronize()
+    if s.now - s.party.checked_at < CHECK_MS { return }
+    if s.party.checking is .Some(sent) && s.now - sent.1 < STALE_MS { return }
+    s.check_party()
+    if !s.party.leading { return }
+    if s.party.sharing is .Some(sent) { if s.now - sent.1 >= STALE_MS { s.party.message = UNSHARED.clone() } } else { s.share() }
+}
+
+fn App.open_party(mut s: App) {
+    s.party.open = true
+    if !s.at.is_none() { s.landing = .Some((if s.player is .Some(_) { ui.key("player") } else if s.profile { ui.key("account") } else if s.admin.open { ui.key("admin") } else { ui.key("browse") }).child("together").child("side").child("sheet").child("head").child("close").child("hit")) }
+    if s.player.clone() is .Some(p) { p.panel = .None; s.player = .Some(move p) }
+}
+
+fn App.close_party(mut s: App) {
+    s.party.open = false
+    s.party.confirm = false
+    s.party.copied = .None
+    if s.player.clone() is .Some(p) { p.wake(s.now); s.player = .Some(move p) }
+}
+
+/// Plays what was picked. Someone following the host is shown the party instead.
+fn App.choose(mut s: App, rel: str) { if s.party.following() { s.open_party() } else { s.play(rel) } }
+
+const FRIENDS: str = "M5 8a4 4 0 1 0 8 0a4 4 0 1 0 -8 0M2 21a7 7 0 0 1 14 0M16 4a4 4 0 0 1 0 8M18 14a7 7 0 0 1 4 7"
+const COPY: str = "M10 8h10a2 2 0 0 1 2 2v10a2 2 0 0 1 -2 2h-10a2 2 0 0 1 -2 -2v-10a2 2 0 0 1 2 -2zM4 16a2 2 0 0 1 -2 -2v-10a2 2 0 0 1 2 -2h10a2 2 0 0 1 2 2"
+
+fn App.party_button(s: App, mut v: ui.View<Msg>, wide: bool) {
+    let ink = if s.party.active() { rgb(PINK) } else { white(1.0) }
+    let h: f32 = if wide { 44.0 } else { 40.0 }
+    press(mut v, "party", "Watch together", if wide { .Hug } else { .Fixed(h) }, h, if wide { 14.0 } else { 0.0 }, .None, .Party) { mut v =>
+        glyph(mut v, FRIENDS, 21.0, ink)
+        if wide { words(mut v, "label", "Watch together", 15.0, 1, ink) }
+    }
+}
+
+fn party_press(mut v: ui.View<Msg>, key: str, label: str, primary: bool, w: f32, icon: str, msg: Msg) {
+    let ink = if primary { black(1.0) } else { white(1.0) }
+    press(mut v, key, label, .Fixed(w), 44.0, 0.0, .Some(if primary { white(1.0) } else { white(0.15) }), msg) { mut v =>
+        if !icon.is_empty() { glyph(mut v, icon, 16.0, ink) }
+        words(mut v, "label", label, 15.0, 1, ink)
+    }
+}
+
+fn aside(mut v: ui.View<Msg>, key: str, text: str, w: f32, ink: ui.Color) { paragraph(mut v, key, text, 14.0, 1, ink, w, 18.0, 0) }
+
+fn link_look(mut v: ui.View<Msg>, empty: bool) -> ui.StyleId {
+    v.style(ui.Style { font: sized_font(13.0, 0), radius: 18.0, bg: .Some(rgb(0x09090b)), border_w: 0.5, border: .Some(white(0.08)), pad: ui.Insets.xy(14.0, 13.0), color: .Some(if empty { ui.Color.clear() } else { rgb(0xfafafa) }), caret_ink: .Some(rgb(0xfafafa)) })
+}
+
+fn App.party_start(s: App, mut v: ui.View<Msg>, w: f32) {
+    let empty = s.party.input.value.is_empty()
+    aside(mut v, "about", "Friends with an account here can join and watch along.", w, white(0.84))
+    party_press(mut v, "create", if s.party.busy { "Connecting…" } else { "Start a party" }, true, w, "", .StartParty)
+    v.col("label", ui.Box { pad: pads(0.0, 10.0, 0.0, 0.0) }) { mut v => words(mut v, "text", "Party invite link", 14.0, 1, white(1.0)) }
+    v.stack("field", ui.Box.fixed(w, 44.0)) { mut v =>
+        let look = link_look(mut v, empty)
+        v.text_field("invite", "Party invite link", s.party.input, .{ h: .Fixed(44.0), style: look }) { move change => Msg.InviteTyped(change) }
+        v.on_key(.Enter, ui.Mods {}, .JoinParty)
+        if empty { v.row("hint", ui.Box { w: .Hug, h: .Fill, align: .Center, pad: pads(14.0, 0.0, 0.0, 0.0) }) { mut v => v.decorative(); words(mut v, "text", "Paste an invite link", 13.0, 0, rgb(0x63636e)) } }
+    }
+    party_press(mut v, "join", "Join party", false, w, "", .JoinParty)
+}
+
+fn App.party_members(s: App, mut v: ui.View<Msg>, w: f32) {
+    v.col("members", ui.Box { w: .Fixed(w), gap: 6.0 }) { mut v =>
+        for m in s.party.members {
+            let about = if m.is_host && m.is_self { "host · you" } else if m.is_host { "host" } else if m.is_self { "you" } else { "" }
+            let first = if m.name.is_empty() { "?" } else { std.text.upper(m.name[0..m.name.next_grapheme(0)]) }
+            let name = lines(mut v, m.name, sized_font(15.0, 1), w - 180.0, 1)
+            v.row(m.id, ui.Box { w: .Fixed(w), h: .Fixed(44.0), align: .Center, gap: 11.0, style: resting(mut v) }) { mut v =>
+                if s.television && !s.party.leading { v.on_click(.Tick) }
+                v.row("face", ui.Box { w: .Fixed(28.0), h: .Fixed(28.0), align: .Center, justify: .Center, style: v.style(ui.Style { radius: 14.0, bg: .Some(white(0.18)) }) }) { mut v => words(mut v, "one", first, 13.0, 1, white(1.0)) }
+                words(mut v, "name", name[0], 15.0, 1, white(1.0))
+                words(mut v, "about", about, 13.0, 1, white(0.75))
+                if s.party.leading && !m.is_self {
+                    v.spacer("gap", .Fill, .Fixed(1.0))
+                    press(mut v, "remove", "Remove ${m.name}", .Fixed(44.0), 44.0, 0.0, .None, .RemoveMember { id: m.id.clone() }) { mut v => glyph(mut v, CROSS, 17.0, white(0.78)) }
+                }
+            }
+        }
+    }
+}
+
+fn App.party_actions(s: App, mut v: ui.View<Msg>, w: f32) {
+    let p = s.party
+    v.col("actions", ui.Box { w: .Fixed(w), gap: 12.0 }) { mut v =>
+        if p.leading && p.confirm {
+            aside(mut v, "handoff", "Leaving hands the party to whoever has been here longest.", w, white(0.84))
+            party_press(mut v, "go", "Leave", false, w, "", .LeaveParty)
+            party_press(mut v, "end", "End for everyone", false, w, "", .EndParty)
+            party_press(mut v, "stay", "Stay", false, w, "", .StayInParty)
+            return
+        }
+        if p.following() && s.player is .Some(_) { party_press(mut v, "enable", "Video not playing? Start it here", false, w, "", .StartFollowing) }
+        if p.copied == .Some(false) || s.player is .None {
+            let look = link_look(mut v, false)
+            v.text_field("link", "Invite link", p.link, .{ w: .Fixed(w), h: .Fixed(44.0), style: look }) { move change => Msg.LinkTouched(change) }
+        }
+        let half = (w - 10.0) / 2.0
+        v.row("line", ui.Box { gap: 10.0 }) { mut v =>
+            party_press(mut v, "copy", if p.copied == .Some(true) { "Link copied" } else { "Invite" }, true, half, COPY, .Invite)
+            party_press(mut v, "leave", "Leave", false, half, "", .AskLeave)
+        }
+    }
+}
+
+/// Over a video the page blurs what is behind. Elsewhere it is nearly solid, since the window can't blur itself.
+fn App.party_panel(s: App, mut v: ui.View<Msg>) {
+    let p = s.party
+    if !p.open { return }
+    let wide = sheet_width(s.w)
+    let left = if wide == s.w { s.safe.left } else { 0.0 }
+    let w = wide - 48.0 - left - s.safe.right
+    let state = if s.player is .None { if p.following() { "Waiting for the host to choose an episode…" } else { "Choose an episode to start watching." } } else if p.leading { "You control playback." } else { "Following the host." }
+    let tight = s.h - s.safe.top - s.safe.bottom < 420.0
+    v.stack("together", ui.Box { w: .Fill, h: .Fill, style: v.style(ui.Style { overlay: true, blocks_input: true }) }) { mut v =>
+        v.key(.Escape, ui.Mods {}, .CloseParty)
+        v.rect("behind", ui.Box { w: .Fill, h: .Fill, style: v.style(ui.Style { bg: .Some(ui.Color.clear()), tab_stop: .Skip }) })
+        v.on_click(.CloseParty)
+        v.decorative()
+        v.row("side", ui.Box { w: .Fill, h: .Fill, justify: .End }) { mut v =>
+            let look = v.style(ui.Style { overlay: true, blocks_input: true, bg: .Some(black(if s.player is .Some(_) && !s.phone { 0.5 } else { 0.92 })), pad: pads(14.0 + left, 12.0 + s.safe.top, 14.0 + s.safe.right, 12.0 + s.safe.bottom) })
+            v.col("sheet", ui.Box { w: .Fixed(wide), h: .Fill, style: look }) { mut v =>
+                v.key(.Escape, ui.Mods {}, .CloseParty)
+                v.row("head", ui.Box { align: .Center, pad: pads(10.0, 0.0, 0.0, 12.0) }) { mut v =>
+                    words(mut v, "title", "Watch together", 22.0, HEADING, white(1.0))
+                    v.spacer("gap", .Fill, .Fixed(1.0))
+                    press(mut v, "close", "Close", .Fixed(44.0), 44.0, 0.0, .None, .CloseParty) { mut v => glyph(mut v, CROSS, 22.0, white(1.0)) }
+                }
+                v.scroll("list", ui.Box { h: .Fill }) { mut v =>
+                    v.col("body", ui.Box { gap: 14.0, pad: ui.Insets.xy(10.0, 4.0) }) { mut v =>
+                        if p.active() { aside(mut v, "state", state, w, white(0.84)); s.party_members(mut v, w) } else { s.party_start(mut v, w) }
+                        if !p.message.is_empty() { aside(mut v, "message", p.message, w, rgb(AMBER)) }
+                        if p.active() && tight { s.party_actions(mut v, w) }
+                    }
+                }
+                if p.active() && !tight { v.col("foot", ui.Box { pad: ui.Insets.xy(10.0, 8.0) }) { mut v => s.party_actions(mut v, w) } }
+            }
+        }
+    }
+}
