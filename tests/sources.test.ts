@@ -1,8 +1,8 @@
 import { afterEach, expect, test } from "bun:test";
 import { readFile, readdir } from "node:fs/promises";
 import { join } from "node:path";
-import type { DownloadStatus } from "../shared/types.ts";
-import { getJson, startLibraryTestServer, statusOf, viewerCookie, type LibraryTestServer } from "./libraryFilesTestServer.ts";
+import type { DownloadStatus } from "./types.ts";
+import { getJson, startLibraryTestServer, statusOf, viewerCookie, type LibraryTestServer } from "./testServer.ts";
 import { probeStreams } from "./testMedia.ts";
 import { waitUntil } from "./testProcess.ts";
 import { MAGNET_HASH, SHOW_TITLE, publishFakeRepository, type FakeRepository } from "./testSourcePlugins.ts";

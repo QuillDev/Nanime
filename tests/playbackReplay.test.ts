@@ -1,8 +1,8 @@
 import { afterEach, expect, test } from "bun:test";
 import { readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
-import type { MediaEntry, PlaybackAuditEvent, PlaybackProgress } from "../shared/types.ts";
-import { getJson, operationStatus, reference, startLibraryTestServer, viewerCookie, type LibraryTestServer } from "./libraryFilesTestServer.ts";
+import type { MediaEntry, PlaybackAuditEvent, PlaybackProgress } from "./types.ts";
+import { getJson, operationStatus, reference, startLibraryTestServer, viewerCookie, type LibraryTestServer } from "./testServer.ts";
 
 let server: LibraryTestServer | null = null;
 afterEach(async () => { await server?.close(); server = null; });

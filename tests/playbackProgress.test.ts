@@ -1,6 +1,6 @@
 import { afterAll, beforeAll, expect, test } from "bun:test";
-import type { PlaybackProgress } from "../shared/types.ts";
-import { getJson, startLibraryTestServer, statusOf, viewerCookie, type LibraryTestServer } from "./libraryFilesTestServer.ts";
+import type { PlaybackProgress } from "./types.ts";
+import { getJson, startLibraryTestServer, statusOf, viewerCookie, type LibraryTestServer } from "./testServer.ts";
 
 const EPISODE = "Example Show/Season 1/Example Show - 01.mkv";
 let server: LibraryTestServer | null = null;

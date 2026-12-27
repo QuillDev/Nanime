@@ -1,7 +1,7 @@
 import { Database } from "bun:sqlite";
 import { expect, test } from "bun:test";
 import { join } from "node:path";
-import { startLibraryTestServer, writeLibraryFixture } from "./libraryFilesTestServer.ts";
+import { startLibraryTestServer, writeLibraryFixture } from "./testServer.ts";
 
 /** A database file as single-user Nanime wrote it, before accounts and job progress existed. */
 async function writeLegacyDatabase(media: string): Promise<void> {

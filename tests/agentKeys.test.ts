@@ -1,6 +1,6 @@
 import { afterEach, expect, test } from "bun:test";
-import type { AgentKey, AuthUser } from "../shared/types.ts";
-import { getJson, startLibraryTestServer, statusOf, viewerCookie, type LibraryTestServer } from "./libraryFilesTestServer.ts";
+import type { AgentKey, AuthUser } from "./types.ts";
+import { getJson, startLibraryTestServer, statusOf, viewerCookie, type LibraryTestServer } from "./testServer.ts";
 
 let server: LibraryTestServer | null = null;
 

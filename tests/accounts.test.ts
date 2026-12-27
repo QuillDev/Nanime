@@ -3,7 +3,7 @@ import { readdir, readFile } from "node:fs/promises";
 import { join } from "node:path";
 import {
   getJson, startLibraryTestServer, statusOf, VIEWER_PASSWORD, viewerCookie, type LibraryTestServer,
-} from "./libraryFilesTestServer.ts";
+} from "./testServer.ts";
 
 const EPISODE = "Example Show/Season 1/Example Show - 01.mkv";
 let server: LibraryTestServer | null = null;

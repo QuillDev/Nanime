@@ -1,8 +1,8 @@
 import { afterAll, beforeAll, expect, test } from "bun:test";
 import { copyFile, mkdir, readFile, rm, stat, utimes, writeFile } from "node:fs/promises";
 import { join } from "node:path";
-import type { ShowTrackPreferences } from "../shared/audioLanguage.ts";
-import { startLibraryTestServer, statusOf, viewerCookie, type LibraryTestServer } from "./libraryFilesTestServer.ts";
+import type { ShowTrackPreferences } from "./types.ts";
+import { startLibraryTestServer, statusOf, viewerCookie, type LibraryTestServer } from "./testServer.ts";
 import { firstVideoPacket, makeClip, probeStreams, run } from "./testMedia.ts";
 import { withTemporaryDirectory } from "./testProcess.ts";
 

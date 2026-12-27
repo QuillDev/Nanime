@@ -1,7 +1,7 @@
 import { afterEach, expect, test } from "bun:test";
 import { mkdir, readFile, readdir, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
-import { startLibraryTestServer, type LibraryTestServer } from "./libraryFilesTestServer.ts";
+import { startLibraryTestServer, type LibraryTestServer } from "./testServer.ts";
 
 const RELEASE = "[Group] Lantern Keepers (Season 02) [1080p]";
 const EPISODE = `${RELEASE}/[Group] Lantern Keepers - S02E01.mkv`;

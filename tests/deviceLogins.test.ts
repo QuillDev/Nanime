@@ -1,5 +1,5 @@
 import { afterEach, expect, test } from "bun:test";
-import { getJson, startLibraryTestServer, statusOf, type LibraryTestServer } from "./libraryFilesTestServer.ts";
+import { getJson, startLibraryTestServer, statusOf, type LibraryTestServer } from "./testServer.ts";
 
 let server: LibraryTestServer | null = null;
 

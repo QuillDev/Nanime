@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
   fileOperation, listedItems, operationStatus, reference, startLibraryTestServer, viewerCookie, type LibraryTestServer,
-} from "./libraryFilesTestServer.ts";
+} from "./testServer.ts";
 
 const EPISODE_ONE = "Example Show/Season 1/Example Show - 01.mkv";
 let server: LibraryTestServer | null = null;

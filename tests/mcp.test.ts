@@ -3,7 +3,7 @@ import { readdir } from "node:fs/promises";
 import { join } from "node:path";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
-import { getJson, startLibraryTestServer, type LibraryTestServer } from "./libraryFilesTestServer.ts";
+import { SERVER_BINARY, getJson, startLibraryTestServer, type LibraryTestServer } from "./testServer.ts";
 import { waitUntil } from "./testProcess.ts";
 import { SHOW_TITLE, publishFakeRepository } from "./testSourcePlugins.ts";
 import { startFakeSource, type FakeSource } from "./testSource.ts";
@@ -48,7 +48,7 @@ async function agentKey(target: LibraryTestServer): Promise<string> {
 /** The MCP server as an agent runs it: its own process over stdio, signed with an agent key. */
 async function connect(target: LibraryTestServer, key: string): Promise<Client> {
   const transport = new StdioClientTransport({
-    command: process.env["NANIME_SERVER_BINARY"] ?? "",
+    command: SERVER_BINARY,
     args: ["mcp"],
     env: { NANIME_URL: target.origin, NANIME_KEY: key },
     stderr: "pipe",

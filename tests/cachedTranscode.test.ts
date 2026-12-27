@@ -1,11 +1,12 @@
 import { afterAll, beforeAll, expect, test } from "bun:test";
 import { mkdir, readdir, readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
-import { CACHED_TIMESTAMP_OFFSET } from "./hlsTranscode.ts";
-import { startLibraryTestServer, viewerCookie, type LibraryTestServer } from "./libraryFilesTestServer.ts";
+import { startLibraryTestServer, viewerCookie, type LibraryTestServer } from "./testServer.ts";
 import { firstVideoPacket, makeClip, probeStreams, runText } from "./testMedia.ts";
 import { withTemporaryDirectory } from "./testProcess.ts";
 
+/** Every segment's timestamps start this far in. */
+const CACHED_TIMESTAMP_OFFSET = 10;
 // 10-bit HEVC with keyframes off the 2 s grid, like a real release a browser can't play.
 const EPISODE = "Cache Show/Cache Show - 01.mkv";
 const SEGMENTS = 10;
