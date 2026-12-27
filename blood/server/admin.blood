@@ -74,14 +74,19 @@ priv fn delete_media(r: Request, user: User, site: Site) -> Reply
     Reply.json(Deleted { deleted: rels.len() })
 }
 
-/// Everything under `/api/media/`, and `/api/storage`. The caller has checked for an admin.
+/// Everything under `/api/media/`, `/api/storage`, and changes to tracks. The caller has checked for an admin.
 pub fn admin_reply(r: Request, user: User, site: Site) -> Reply
-    needs { C, Uploads, Transfers, Memory, Gate, Scans, sql.Db, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup } fails { Refused, sql.Error, std.os.Errno }
+    needs { C, Uploads, Transfers, Memory, Gate, Scans, sql.Db, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Process, http.HostLookup } fails { Refused, sql.Error, std.os.Errno }
 {
     if under(r.path, "/api/media/uploads") { return uploads_reply(r, user, site)? }
     match (r.method, r.path) {
         (.Get, "/api/storage") => storage_reply(site)?,
         (.Post, "/api/media/delete") => delete_media(r, user, site)?,
+        (.Get, "/api/media/scans") => scans_reply(r, site)?,
+        (.Post, "/api/media/scans") => scans_reply(r, site)?,
+        (.Post, "/api/media/prune-tracks") => prune_tracks(r, site)?,
+        (.Delete, "/api/audio-tracks") => drop_audio(r, site)?,
+        (.Post, "/api/subtitles") => add_subtitle(r, site)?,
         _ => fail refused(405, "Method not allowed"),
     }
 }

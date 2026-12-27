@@ -1,0 +1,158 @@
+/// Pictures from inside a video: one for its card, and small ones for the seek bar.
+namespace nanime.server
+
+/// Waits for one of two places, so a page full of pictures can't starve playback. Give it back with `Memory.end`.
+pub fn take_place(kind: str) -> str needs { Memory, std.sys.Clock } {
+    while true { for n in 1..=2 { let key = "$kind:$n"; if Memory.begin(key) { return key } }; std.sys.Clock.sleep(std.time.millis(10)) }
+    ""
+}
+
+priv fn thumbnail_args(abs: str, target: str, keyframes: bool) -> Vec<str> {
+    let args: Vec<str> = ["-nostdin", "-hide_banner", "-loglevel", "error", "-y"]
+    if keyframes { args.push("-skip_frame"); args.push("nokey") }
+    let rest: Vec<str> = ["-ss", "10", "-i", abs.clone(), "-frames:v", "1", "-an", "-sn", "-vf", "scale=640:-2", "-c:v", "mjpeg", "-q:v", "4", "-f", "mjpeg", target.clone()]
+    args.append_move(move rest)
+    args
+}
+
+priv fn has_bytes(path: str) -> bool needs { std.sys.Fs } { (try std.sys.Fs.stat(path)) is .Ok(st) && st.len > 0 }
+
+priv fn make_thumbnail(abs: str, target: str) -> bool needs { Memory, std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    let place = take_place("thumbnail")
+    defer Memory.end(place)
+    let half = "$target.tmp"
+    defer { std.sys.Fs.remove(half) ?? () }
+    std.sys.Fs.make_dir_all(parent_path(target) ?? "/") ?? return false
+    // Keyframes are quickest. A short clip may have none after ten seconds.
+    for quick in [true, false] { if run_tool("ffmpeg", thumbnail_args(abs, half, quick), 60_000) && has_bytes(half) { return (try std.sys.Fs.rename(half, target)).is_ok() } }
+    false
+}
+
+/// Made once for each version of a file, then kept.
+pub fn thumbnail_reply(r: Request, abs: str, site: Site) -> Reply needs { Memory, std.sys.Fs, std.sys.Clock, std.sys.Process } fails { Refused } {
+    let none = refused(404, "Thumbnail unavailable")
+    let st = std.sys.Fs.stat(abs) ?? fail none
+    let mark = token_hash("2\0$abs\0${st.len}\0${st.modified.ns / 1_000_000}")[..32].clone()
+    let etag = "\"thumb-$mark\""
+    if r.header("if-none-match") == .Some(etag.clone()) { return Reply.empty(304).with("cache-control", "private, max-age=604800").with("etag", etag) }
+    let target = "${site.cache}/thumbnails/$mark.jpg"
+    if whole_file(target).is_none() {
+        while !Memory.begin(target) { std.sys.Clock.sleep(std.time.millis(10)) }
+        defer Memory.end(target)
+        if whole_file(target).is_none() && !make_thumbnail(abs, target) { fail none }
+    }
+    let made = whole_file(target) ?? fail none
+    made.with("cache-control", "private, max-age=604800").with("etag", etag)
+}
+
+priv const TILES: i64 = 25
+
+@derive(std.Eq, Copy)
+priv struct PreviewPlan { interval: i64, frames: i64, sheets: i64 }
+
+/// A picture every five seconds, further apart in long videos so there are at most 300.
+priv fn preview_plan(duration: f64) -> PreviewPlan {
+    let interval = std.num.max<i64>(5, std.f64.ceil(duration / 1500.0).to_i64() * 5)
+    let frames = std.num.max<i64>(1, std.f64.ceil(duration / interval.to_f64()).to_i64())
+    PreviewPlan { interval, frames, sheets: (frames + TILES - 1) / TILES }
+}
+
+test "episodes get a picture every five seconds, and long videos no more than 300" {
+    assert preview_plan(1440.0) == PreviewPlan { interval: 5, frames: 288, sheets: 12 }
+    assert preview_plan(10_800.0) == PreviewPlan { interval: 40, frames: 270, sheets: 11 }
+}
+
+@derive(std.Json)
+priv struct Manifest {
+    status: str, version: str, interval: i64, width: i64, height: i64, columns: i64, rows: i64
+    @std.Json(rename: "frameCount") frames: i64
+    @std.Json(rename: "sheetCount") sheets: i64
+    @std.Json(omit_empty) fingerprint: str
+}
+@derive(std.Json)
+priv struct PreviewState { status: str }
+
+priv const SCALE: str = "scale=240:136:force_original_aspect_ratio=decrease,pad=240:136:(ow-iw)/2:(oh-ih)/2:black,setsar=1"
+
+priv fn preview_mark(abs: str) -> Option<str> needs { std.sys.Fs } {
+    let st = std.sys.Fs.stat(abs) ?? return .None
+    if st.kind is .File { .Some(token_hash("1\0${st.len}\0${st.modified.ns / 1_000_000}\0240\0136")[..16].clone()) } else { .None }
+}
+
+/// The finished pictures, when they were made from the file as it is now.
+priv fn ready_previews(abs: str, site: Site) -> Option<Manifest> needs { std.sys.Fs } {
+    let mark = preview_mark(abs) ?? return .None
+    let text = (try std.sys.Fs.read("${preview_folder(site, abs)}/manifest.json")).ok() ?? return .None
+    let m = (try std.json.decode_bytes<Manifest>(text)).ok() ?? return .None
+    if m.status == "ready" && m.fingerprint == mark { .Some(Manifest { fingerprint: "", ..m.clone() }) } else { .None }
+}
+
+pub fn preview_reply(abs: str, site: Site) -> Reply needs { Chores, Memory, std.sys.Fs, std.sys.Clock } {
+    if ready_previews(abs, site) is .Some(m) { return Reply.json(m).with("cache-control", "private, no-cache") }
+    let key = "previews:$abs"
+    if Memory.blocked(key) > now_ms() { return Reply.json(PreviewState { status: "unavailable" }).with("cache-control", "no-store") }
+    if Memory.begin(key) { Chores.ask_previews(abs) }
+    Reply.json_as(202, PreviewState { status: "generating" }).with("cache-control", "no-store")
+}
+
+priv fn sheet_name(n: i64) -> str { let out = "sheet-"; std.text.push_u64_pad_start(mut out, n.to_u64(), 3, std.text.Char('0')); "$out.jpg" }
+
+priv fn make_previews(abs: str, site: Site) -> bool needs { Chores, Memory, std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    let mark = preview_mark(abs) ?? return false
+    let duration = duration_of(abs)
+    let plan = preview_plan(duration)
+    let folder = preview_folder(site, abs)
+    let half = "$folder.tmp"
+    std.sys.Fs.remove_tree(half) ?? ()
+    std.sys.Fs.make_dir_all(half) ?? return false
+    defer { std.sys.Fs.remove_tree(half) ?? () }
+    let length = TILES * plan.interval
+    for n in 0..plan.sheets {
+        if Chores.stopping() { return false }
+        let start = n * length
+        let take = std.num.min(length.to_f64(), std.num.max(plan.interval.to_f64(), duration - start.to_f64()))
+        let args: Vec<str> = ["-nostdin", "-hide_banner", "-loglevel", "error", "-threads", "1", "-ss", "$start", "-i", abs.clone(), "-t", std.text.fmt_f64_fixed(take, 3), "-an", "-sn", "-vf", "fps=1/${plan.interval},$SCALE,tile=5x5", "-frames:v", "1", "-q:v", "5", "-fps_mode", "vfr", "-y", "$half/${sheet_name(n)}"]
+        if !run_tool("ffmpeg", args, 0) { return false }
+    }
+    let m = Manifest { status: "ready", version: mark.clone(), interval: plan.interval, width: 240, height: 136, columns: 5, rows: 5, frames: plan.frames, sheets: plan.sheets, fingerprint: mark }
+    std.sys.Fs.write("$half/manifest.json", std.bytes.of_str(std.json.encode(m))) ?? return false
+    // Deleted or moved away meanwhile.
+    if preview_mark(abs).is_none() { return true }
+    std.sys.Fs.remove_tree(folder) ?? ()
+    (try std.sys.Fs.rename(half, folder)).is_ok()
+}
+
+/// The thread that makes seek previews, one video at a time.
+pub fn run_previews(site: Site) needs { Chores, Memory, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Stdio } {
+    while Chores.next_previews() is .Some(abs) {
+        let key = "previews:$abs"
+        if !Chores.stopping() && ready_previews(abs, site).is_none() && !make_previews(abs, site) {
+            Memory.block(key, now_ms() + 300_000)
+            std.sys.Stdio.eprintln("nanime: seek previews couldn't be made")
+        }
+        Memory.end(key)
+    }
+}
+
+pub fn sheet_reply(r: Request, abs: str, site: Site) -> Reply needs { std.sys.Fs } fails { Refused } {
+    let n = std.num.parse_i64(r.param("index") ?? "") ?? fail refused(400, "Bad request")
+    let none = refused(404, "Not found")
+    let m = ready_previews(abs, site) ?? fail none
+    if r.param("version") != .Some(m.version.clone()) || n < 0 || n >= m.sheets { fail none }
+    let sheet = whole_file("${preview_folder(site, abs)}/${sheet_name(n)}") ?? fail none
+    sheet.with("cache-control", "private, max-age=31536000, immutable")
+}
+
+/// One picture at once, for before the sheets are ready.
+pub fn frame_reply(r: Request, abs: str) -> Reply needs { Memory, std.sys.Fs, std.sys.Clock, std.sys.Process } fails { Refused } {
+    let asked = std.num.parse_f64(r.param("time") ?? "") ?? fail refused(400, "Bad request")
+    if !(asked >= 0.0 && asked < 1.0e9) { fail refused(400, "Bad request") }
+    let duration = duration_of(abs)
+    let every = preview_plan(duration).interval.to_f64()
+    let time = std.num.min(std.f64.floor(asked / every) * every, std.num.max(0.0, duration - 0.1))
+    let place = take_place("frame")
+    defer Memory.end(place)
+    let made = run_program("ffmpeg", ["-nostdin", "-hide_banner", "-loglevel", "error", "-ss", std.text.fmt_f64_fixed(time, 3), "-i", abs.clone(), "-frames:v", "1", "-an", "-sn", "-vf", SCALE.clone(), "-c:v", "mjpeg", "-q:v", "5", "-f", "image2pipe", "pipe:1"], 60_000)
+    if !made.ok || made.out.is_empty() { fail refused(404, "Thumbnail unavailable") }
+    Reply { status: 200, headers: [("content-type", "image/jpeg"), ("cache-control", "private, max-age=3600")], body: .Bytes(made.out.clone()) }
+}

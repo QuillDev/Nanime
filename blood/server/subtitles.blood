@@ -1,0 +1,233 @@
+/// Subtitles as a player reads them: plain words shifted to where a stream starts, or as written with their fonts.
+namespace nanime.server
+
+/// `01:02:03.456` or `02:03.456` in milliseconds.
+priv fn cue_ms(text: str) -> Option<i64> {
+    if text.len() != 9 && text.len() != 12 { return .None }
+    for i in 0..text.len() {
+        let from_end = text.len() - i
+        let c = text.byte(i)
+        let ok = if from_end == 4 { c == '.' } else if from_end == 7 || from_end == 10 { c == ':' } else { std.text.is_ascii_digit(c) }
+        if !ok { return .None }
+    }
+    .Some(std.f64.round(clock_seconds(text) * 1000.0).to_i64())
+}
+priv fn cue_text(ms: i64) -> str {
+    let n = std.num.max<i64>(ms, 0).to_u64()
+    let out = ""
+    std.text.push_u64_pad_start(mut out, n / 3_600_000, 2, std.text.Char('0'))
+    out.push(":")
+    std.text.push_u64_pad_start(mut out, n % 3_600_000 / 60_000, 2, std.text.Char('0'))
+    out.push(":")
+    std.text.push_u64_pad_start(mut out, n % 60_000 / 1000, 2, std.text.Char('0'))
+    out.push(".")
+    std.text.push_u64_pad_start(mut out, n % 1000, 3, std.text.Char('0'))
+    out
+}
+
+/// One cue moved earlier, or None when it is over by then. Anything that isn't a cue stays.
+priv fn shift_cue(block: str, by: i64) -> Option<str> {
+    let lines = block.split("\n")
+    let at = lines.find_index({ l => l.contains(" --> ") }) ?? return .Some(block.clone())
+    let line = lines[at].clone()
+    let arrow = line.find(" --> ") ?? return .Some(block.clone())
+    let rest = line[arrow + 5..].clone()
+    let end_at = std.text.skip_bytes(rest, 0, { c => std.text.is_ascii_digit(c) || c == ':' || c == '.' })
+    let start = cue_ms(line[..arrow].clone()) ?? return .Some(block.clone())
+    let end = cue_ms(rest[..end_at].clone()) ?? return .Some(block.clone())
+    if end <= by { return .None }
+    lines[at] = "${cue_text(start - by)} --> ${cue_text(end - by)}${rest[end_at..]}"
+    .Some(std.text.join(lines, "\n"))
+}
+
+pub fn shift_vtt(text: str, seconds: f64) -> str {
+    if !(seconds > 0.0) { return text.clone() }
+    let by = std.f64.round(std.num.min(seconds, 1.0e9) * 1000.0).to_i64()
+    let out: Vec<str> = []
+    for block in text.split("\n\n") { if shift_cue(block, by) is .Some(b) { out.push(b.clone()) } }
+    std.text.join(out, "\n\n")
+}
+
+test "shifted cues keep their ids, settings and words, and finished ones go" {
+    let text = "WEBVTT\n\ncue-1\n00:10.000 --> 00:20.000\nGone\n\ncue-42\n01:02.500 --> 01:05.250 position:25% align:start\nFirst\nSecond"
+    assert shift_vtt(text, 60.0) == "WEBVTT\n\ncue-42\n00:00:02.500 --> 00:00:05.250 position:25% align:start\nFirst\nSecond"
+    assert shift_vtt("WEBVTT\n\n00:05.000 --> 00:08.000\nx", 6.0) == "WEBVTT\n\n00:00:00.000 --> 00:00:02.000\nx"
+    assert shift_vtt("WEBVTT\n\nNOTE metadata\n\na --> b", 0.0) == "WEBVTT\n\nNOTE metadata\n\na --> b" && shift_vtt("a --> b", 5.0) == "a --> b"
+}
+
+/// Where a track is read from, and which stream of that it is.
+priv fn track_source(abs: str, index: i64) -> Option<(str, str)> needs { std.sys.Fs } {
+    if index >= 0 { return .Some((abs.clone(), "0:$index")) }
+    for s in sidecars(abs) { if s.track.index == index { return .Some((s.path.clone(), "0:0")) } }
+    .None
+}
+priv fn track_at(abs: str, index: i64) -> Option<SubtitleTrack> needs { Memory, std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    for t in subtitle_tracks(abs) { if t.index == index { return .Some(t.clone()) } }
+    .None
+}
+
+pub fn subtitle_reply(abs: str, index: i64, offset: f64) -> Reply needs { Memory, std.sys.Fs, std.sys.Clock, std.sys.Process } fails { Refused } {
+    let none = refused(404, "Subtitle track not found")
+    if track_at(abs, index).is_none() { fail none }
+    let (path, stream) = track_source(abs, index) ?? fail none
+    let text = ask_about(path, "vtt:$stream", "ffmpeg", ["-nostdin", "-hide_banner", "-loglevel", "error", "-i", path.clone(), "-map", stream.clone(), "-f", "webvtt", "pipe:1"]) ?? ""
+    if !text.starts_with("WEBVTT") { fail refused(500, "Subtitle conversion failed") }
+    Reply { status: 200, headers: [("content-type", "text/vtt; charset=utf-8"), ("cache-control", "private, max-age=604800")], body: .Bytes(std.bytes.of_str(shift_vtt(text, offset))) }
+}
+
+priv fn styled_text(abs: str, index: i64) -> Option<str> needs { Memory, std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    let track = track_at(abs, index) ?? return .None
+    if track.codec != "ass" && track.codec != "ssa" { return .None }
+    let (path, stream) = track_source(abs, index) ?? return .None
+    ask_about(path, "ass:$stream", "ffmpeg", ["-nostdin", "-hide_banner", "-loglevel", "error", "-i", path.clone(), "-map", stream.clone(), "-c", "copy", "-f", "ass", "pipe:1"])
+}
+
+priv fn font_key(name: str) -> str { let n = std.text.trim(name); std.text.lower(if n.starts_with("@") { n[1..].clone() } else { n }) }
+
+/// The fonts a subtitle's styles and overrides name, in lower case.
+priv fn used_fonts(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for line in text.split("\n") { if line.starts_with("Style:") { let fields = line.split(","); if fields.len() > 1 { out.push(font_key(fields[1])) } } }
+    let parts = text.split("\\fn")
+    for i in 1..parts.len() { let p = parts[i].clone(); out.push(font_key(p[..std.text.skip_bytes(p, 0, { c => c != '\\' && c != '}' })].clone())) }
+    out
+}
+
+priv fn be16(b: [u8], at: u64) -> u64 fails { NotFound } { if at + 2 > b.len() { fail NotFound {} }; std.bytes.load_u16_be(b, at).to_u64() }
+priv fn be32(b: [u8], at: u64) -> u64 fails { NotFound } { if at + 4 > b.len() { fail NotFound {} }; std.bytes.load_u32_be(b, at).to_u64() }
+
+/// The family, full, PostScript and typographic family names in one face.
+priv fn face_names(b: [u8], face: u64, mut out: Vec<str>) fails { NotFound } {
+    for i in 0..be16(b, face + 4)? {
+        let entry = face + 12 + i * 16
+        if be32(b, entry)? != 0x6e616d65 { continue } // "name"
+        let table = be32(b, entry + 8)?
+        let strings = table + be16(b, table + 4)?
+        for n in 0..be16(b, table + 2)? {
+            let record = table + 6 + n * 12
+            let id = be16(b, record + 6)?
+            if id != 1 && id != 4 && id != 6 && id != 16 { continue }
+            let from = strings + be16(b, record + 10)?
+            let to = from + be16(b, record + 8)?
+            if to > b.len() { fail NotFound {} }
+            // Only the old Macintosh platform stores single bytes. The others use big-endian UTF-16.
+            if be16(b, record)? == 1 { out.push(font_key(std.text.from_utf8_lossy(b[from..to]))); continue }
+            let units: Vec<u16> = []
+            for u in 0..(to - from) / 2 { units.push(std.bytes.load_u16_be(b, from + u * 2)) }
+            out.push(font_key((try std.sys.utf16_to_utf8(units)).ok() ?? ""))
+        }
+        return
+    }
+}
+
+/// Every name a font file answers to, or none when it isn't a font.
+pub fn font_names(b: [u8]) -> Vec<str> {
+    let out: Vec<str> = []
+    try {
+        if be32(b, 0)? == 0x74746366 { for i in 0..be32(b, 8)? { face_names(b, be32(b, 12 + i * 4)?, mut out)? } } else { face_names(b, 0, mut out)? }
+    } catch { NotFound {} => return [] }
+    out
+}
+
+test "fonts are matched by the names in their file, and nothing else is a font" {
+    let b = std.bytes.Bytes.new()
+    for n in [0x00010000u64, 0x00010000, 0, 0x6e616d65, 0, 28, 0, 0x00000001] { b.push_u32_be(n.to_u32()) }
+    // The table starts at byte 28: format, one record, strings 18 bytes in.
+    b.truncate(28)
+    for n in [0u64, 1, 18, 3, 1, 0x409, 1, 4, 0, 0x0041, 0x0062] { b.push_u16_be(n.to_u16()) }
+    assert font_names(b) == ["ab"]
+    assert font_names(std.bytes.of_str("not a font at all")).is_empty() && font_names([]).is_empty()
+    assert used_fonts("Style: Default,@Geist Mono,20\nDialogue: {\\fnNoto Sans\\b1}x") == ["geist mono", "noto sans"]
+}
+
+priv struct Attachment { index: i64, bytes: Vec<u8> }
+
+/// Reads the files packed with a video by number. Their own names come from the video, so they never become paths.
+priv fn attachments(abs: str, only: Option<i64>, site: Site) -> Vec<Attachment> needs { Memory, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process } fails { std.os.Errno } {
+    let folder = "${site.cache}/fonts/${uuid_from(std.sys.Random.bytes(16)?)}"
+    let args: Vec<str> = ["-nostdin", "-hide_banner", "-loglevel", "error"]
+    let wanted: Vec<i64> = []
+    for s in probe_streams(abs, "t", "stream=index") {
+        let index = number_in(s, "index") ?? continue
+        if only is .Some(o) && o != index { continue }
+        wanted.push(index)
+        args.push("-dump_attachment:$index")
+        args.push("$folder/$index")
+    }
+    if wanted.is_empty() { return [] }
+    std.sys.Fs.make_dir_all(folder) ?? return []
+    defer { std.sys.Fs.remove_tree(folder) ?? () }
+    args.push("-i")
+    args.push(abs.clone())
+    // With nothing to encode, ffmpeg ends with an error after writing them.
+    let _ = run_program("ffmpeg", args, 120_000)
+    let out: Vec<Attachment> = []
+    for index in wanted { if (try std.sys.Fs.read("$folder/$index")) is .Ok(bytes) { out.push(Attachment { index, bytes: bytes.clone() }) } }
+    out
+}
+
+/// `/subtitle/styled` and `/subtitle/fonts` take a subtitle's index. `/subtitle/font` takes one from that list.
+pub fn styled_reply(path: str, abs: str, index: i64, site: Site) -> Reply needs { Memory, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process } fails { Refused, std.os.Errno } {
+    if path == "/subtitle/font" {
+        for a in attachments(abs, .Some(index), site)? { if !font_names(a.bytes).is_empty() { return Reply { status: 200, headers: [("cache-control", "private, max-age=604800"), ("content-type", "font/sfnt")], body: .Bytes(a.bytes.clone()) } } }
+        fail refused(404, "Font not found")
+    }
+    let text = styled_text(abs, index) ?? fail refused(404, "Styled subtitles not found")
+    if path == "/subtitle/styled" { return Reply { status: 200, headers: [("cache-control", "private, no-cache"), ("content-type", "text/x-ssa; charset=utf-8")], body: .Bytes(std.bytes.of_str(text)) } }
+    let used = used_fonts(text)
+    let out: Vec<i64> = []
+    for a in attachments(abs, .None, site)? { if font_names(a.bytes).any({ n => used.contains(n) }) { out.push(a.index) } }
+    Reply.json(out)
+}
+
+/// What an uploaded subtitle is called beside its video.
+priv fn upload_name(video: str, subtitle: str) -> str {
+    let own = stem(video)
+    let given = stem(subtitle)
+    let end = extension(subtitle)
+    let low = std.text.lower(given)
+    if low == std.text.lower(own) { return "$own$end" }
+    if low.starts_with("${std.text.lower(own)}.") { "$given$end" } else { "$own.$given$end" }
+}
+
+test "an uploaded subtitle is named after its video" {
+    assert upload_name("Ep 1.mkv", "ep 1.SRT") == "Ep 1.srt" && upload_name("Ep 1.mkv", "Ep 1.en.ass") == "Ep 1.en.ass" && upload_name("Ep 1.mkv", "signs.ass") == "Ep 1.signs.ass"
+}
+
+@derive(std.Json)
+priv struct Uploaded { uploaded: bool }
+
+/// Forgets a scan, since its sizes no longer hold.
+pub fn forget_scan(rel: str) needs { sql.Db } fails { sql.Error } {
+    let _ = sql"DELETE FROM media_scan_tracks WHERE source_rel = $rel".exec()?
+    let _ = sql"DELETE FROM media_scans WHERE source_rel = $rel".exec()?
+}
+
+pub fn add_subtitle(r: Request, site: Site) -> Reply needs { Gate, sql.Db, std.sys.Fs, std.sys.Random, std.sys.Process } fails { Refused, sql.Error, std.os.Errno } {
+    let bad = refused(400, "Choose a valid SRT or ASS subtitle file")
+    let parts = form_parts(r) ?? fail bad
+    let rel = part_text(parts, "path") ?? fail bad
+    let offset = std.num.parse_f64(part_text(parts, "offsetSeconds") ?? "") ?? fail bad
+    let at = parts.find_index({ p => p.name == "subtitle" && p.file.is_some() }) ?? fail bad
+    let name: str = parts[at].file.clone() ?? ""
+    let end = extension(name)
+    let size = parts[at].body.len()
+    if rel == "" || !safe_part(name) || size == 0 || size > 5_242_880 || !(offset >= -3600.0 && offset <= 3600.0) || (end != ".srt" && end != ".ass") { fail bad }
+    let claim = admit_writer([rel.clone()], true)?
+    defer Gate.release(claim)
+    let video = resolve_existing(site.media_root, rel)?.abs
+    if !is_video(video) { fail refused(404, "Episode not found") }
+    let folder = parent_path(video) ?? "/"
+    let given = "$folder/.nanime-subtitle-${uuid_from(std.sys.Random.bytes(16)?)}$end"
+    let moved = "$folder/.nanime-subtitle-${uuid_from(std.sys.Random.bytes(16)?)}$end"
+    defer { std.sys.Fs.remove(given) ?? (); std.sys.Fs.remove(moved) ?? () }
+    std.sys.Fs.write(given, parts[at].body.clone()) ?? fail refused(500, "Could not prepare subtitle upload")
+    let read = run_program("ffmpeg", ["-nostdin", "-hide_banner", "-loglevel", "error", "-i", given.clone(), "-f", "webvtt", "pipe:1"], 60_000)
+    if !read.ok || !std.text.from_utf8_lossy(read.out).starts_with("WEBVTT") { fail refused(400, "Subtitle file could not be read") }
+    if offset != 0.0 && !run_tool("ffmpeg", ["-nostdin", "-hide_banner", "-loglevel", "error", "-itsoffset", std.text.fmt_f64_fixed(offset, 3), "-i", given.clone(), "-map", "0:0", "-c:s", if end == ".ass" { "ass" } else { "srt" }, moved.clone()], 60_000) { fail refused(400, "Subtitle timing could not be adjusted") }
+    try { std.sys.Fs.link_os(std.path.OsPath.from_str(if offset == 0.0 { given } else { moved }), std.path.OsPath.from_str("$folder/${upload_name(base_name(video), name)}"))? } catch {
+        std.sys.IoError { kind, .. } => if kind is .Exists { fail refused(409, "That subtitle already exists") } else { fail refused(500, "Could not save subtitle") }
+    }
+    forget_scan(rel)?
+    Reply.json(Uploaded { uploaded: true })
+}
