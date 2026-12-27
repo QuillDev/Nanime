@@ -142,6 +142,7 @@ priv fn run_background(site: Site) needs { C, std.tasks.Tasks, nako_sqlite.C, na
         crew.push_linear(fork { tidy(site) })
         crew.push_linear(fork { run_scans(site) })
         crew.push_linear(fork { run_previews(site) })
+        crew.push_linear(fork { run_offline(site) })
         for _ in 0..ENCODERS { crew.push_linear(fork { run_encoders(site) }) }
         for _ in 0..site.budget.workers { crew.push_linear(fork { run_transcodes(site) }) }
         for _ in 0..site.download_threads { crew.push_linear(fork { run_downloads(site) }) }

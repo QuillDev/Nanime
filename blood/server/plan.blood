@@ -16,7 +16,8 @@ pub fn js_number(x: f64) -> str {
     if out.ends_with(".0") { out[..out.len() - 2].clone() } else { out }
 }
 /// A file's change time in milliseconds, fraction included.
-pub fn js_mtime(st: std.sys.Stat) -> str { js_number((st.modified.ns / 1_000_000_000 * 1000).to_f64() + (st.modified.ns % 1_000_000_000).to_f64() / 1_000_000.0) }
+pub fn mtime_ms(st: std.sys.Stat) -> f64 { (st.modified.ns / 1_000_000_000 * 1000).to_f64() + (st.modified.ns % 1_000_000_000).to_f64() / 1_000_000.0 }
+pub fn js_mtime(st: std.sys.Stat) -> str { js_number(mtime_ms(st)) }
 
 test "numbers print as JavaScript prints them" {
     assert js_number(0.0) == "0" && js_number(6.0) == "6" && js_number(2.7) == "2.7" && js_number(1_798_350_217_046.0) == "1798350217046"

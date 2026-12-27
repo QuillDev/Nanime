@@ -83,17 +83,11 @@ priv fn preset_args(preset: str, threads: u64) -> Vec<str> {
     ["-c:v", "libx264", "-preset", "medium", "-tune", "animation", "-crf", "20", "-maxrate", "6M", "-bufsize", "12M", "-pix_fmt", "yuv420p", "-threads", "$threads", "-sc_threshold", "0", "-force_key_frames", "expr:gte(t,n_forced*$SEGMENT)", "-c:a", "copy", "-metadata", "$KEYFRAME_TAG=$SEGMENT"]
 }
 
-/// Encodes one video. False when it was cancelled. The database says so, so a restart can't lose it.
-priv fn encode(j: JobRow, source: str, output: str, site: Site) -> bool needs { Chores, Memory, sql.Db, std.sys.Fs, std.sys.Clock, std.sys.Process } fails { Refused, sql.Error } {
-    let length = duration_of(source)
-    let threads = "${site.budget.threads}"
-    let all = site.encoder.clone()
-    let rest: Vec<str> = ["ffmpeg", "-nostdin", "-hide_banner", "-loglevel", "error", "-progress", "pipe:1", "-nostats", "-y", "-threads", threads.clone(), "-filter_threads", threads, "-i", source.clone(), "-map", "0:v:0", "-map", "0:a?", "-map", "0:s?", "-map", "0:t?", "-map_metadata", "0", "-c:s", "copy", "-c:t", "copy"]
-    all.append_move(move rest)
-    all.append_cloned(preset_args(j.preset, site.budget.threads))
-    all.push(output.clone())
-    let c = std.sys.command(all[0])
-    c.args = all.slice(1, all.len())
+/// Runs an encoder for a row of `table`, noting its progress while the row's status is `busy`. False when that changed,
+/// so a cancelled job stops. The database says so, so a restart can't lose it.
+pub fn run_encoder(table: str, id: str, busy: str, command: Vec<str>, length: f64) -> bool needs { Chores, sql.Db, std.sys.Clock, std.sys.Process } fails { Refused, sql.Error } {
+    let c = std.sys.command(command[0])
+    c.args = command.slice(1, command.len())
     let child = std.sys.spawn_io(c, std.sys.SpawnOptions { stdin: .Null, stdout: .Capture, stderr: .MergeStdout, own_group: true, reset_sigpipe: true }) ?? fail refused(500, "Transcode process could not start")
     let state = Copying { length, done: 0.0, bytes: 0, said: "" }
     let text = std.bytes.Bytes.new()
@@ -105,12 +99,28 @@ priv fn encode(j: JobRow, source: str, output: str, site: Site) -> bool needs { 
         if now_ms() - saved < 500 { continue }
         saved = now_ms()
         let part = if length > 0.0 { std.num.min(0.999, state.done / length) } else { 0.0 }
-        let still = try sql"UPDATE transcode_jobs SET progress = $part, speed = ${state.speed}, updated_at = $saved WHERE id = ${j.id} AND status = 'processing'".exec()
+        let still = try sql"UPDATE ${sql.ident(table)} SET progress = $part, speed = ${state.speed}, updated_at = $saved WHERE id = $id AND status = $busy".exec()
         if Chores.stopping() || still is .Ok(0) { std.sys.IoChild.abort(move child); return false }
     }
     let ended = (try std.sys.IoChild.wait(move child)).ok()
-    let made = duration_of(output)
-    if !(ended is .Some(.Code { code }) && code == 0) || !has_bytes(output) || length <= 0.0 || std.f64.abs(length - made) > 2.0 { fail refused(500, if state.said == "" { "Output validation failed" } else { state.said.clone() }) }
+    if !(ended is .Some(.Code { code }) && code == 0) { fail refused(500, if state.said == "" { "Output validation failed" } else { state.said.clone() }) }
+    true
+}
+
+/// Whether a finished copy is whole: as long as its video, give or take two seconds.
+pub fn is_whole_copy(path: str, length: f64) -> bool needs { Memory, std.sys.Fs, std.sys.Clock, std.sys.Process } { has_bytes(path) && std.f64.abs(length - duration_of(path)) <= 2.0 }
+
+/// Encodes one video. False when it was cancelled.
+priv fn encode(j: JobRow, source: str, output: str, site: Site) -> bool needs { Chores, Memory, sql.Db, std.sys.Fs, std.sys.Clock, std.sys.Process } fails { Refused, sql.Error } {
+    let length = duration_of(source)
+    let threads = "${site.budget.threads}"
+    let all = site.encoder.clone()
+    let rest: Vec<str> = ["ffmpeg", "-nostdin", "-hide_banner", "-loglevel", "error", "-progress", "pipe:1", "-nostats", "-y", "-threads", threads.clone(), "-filter_threads", threads, "-i", source.clone(), "-map", "0:v:0", "-map", "0:a?", "-map", "0:s?", "-map", "0:t?", "-map_metadata", "0", "-c:s", "copy", "-c:t", "copy"]
+    all.append_move(move rest)
+    all.append_cloned(preset_args(j.preset, site.budget.threads))
+    all.push(output.clone())
+    if !run_encoder("transcode_jobs", j.id, "processing", all, length)? { return false }
+    if length <= 0.0 || !is_whole_copy(output, length) { fail refused(500, "Output validation failed") }
     true
 }
 
