@@ -1,6 +1,6 @@
 import { afterAll, beforeAll, expect, test } from "bun:test";
-import type { PlaybackAuditEvent, PlaybackProgress } from "../shared/types.ts";
-import { getJson, startLibraryTestServer, statusOf, type LibraryTestServer } from "./libraryFilesTestServer.ts";
+import type { PlaybackAuditEvent, PlaybackProgress } from "./types.ts";
+import { getJson, startLibraryTestServer, statusOf, type LibraryTestServer } from "./testServer.ts";
 
 const EPISODE = "Example Show/Season 1/Example Show - 01.mkv";
 const LEGACY = "Other Show/Episode 1.mp4";

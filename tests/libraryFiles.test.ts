@@ -3,7 +3,7 @@ import { lstat, readFile } from "node:fs/promises";
 import { join } from "node:path";
 import {
   fileOperation, getJson, idAt, listedItems, operationStatus, reference, startLibraryTestServer, statusOf, type LibraryTestServer,
-} from "./libraryFilesTestServer.ts";
+} from "./testServer.ts";
 
 const EPISODE_ONE = "Example Show/Season 1/Example Show - 01.mkv";
 const SIDECAR_ONE = "Example Show/Season 1/Example Show - 01.en.ass";

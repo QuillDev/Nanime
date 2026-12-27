@@ -1,11 +1,12 @@
 import { afterAll, beforeAll, expect, test } from "bun:test";
-import { mkdir, writeFile } from "node:fs/promises";
+import { mkdir, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
-import { PASSTHROUGH_TIMESTAMP_OFFSET } from "./hlsTranscode.ts";
-import { getJson, startLibraryTestServer, viewerCookie, type LibraryTestServer } from "./libraryFilesTestServer.ts";
+import { getJson, startLibraryTestServer, viewerCookie, type LibraryTestServer } from "./testServer.ts";
 import { firstVideoPacket, makeClip, probeStreams, type FirstPacket, type ProbedStream } from "./testMedia.ts";
-import { runBun, withTemporaryDirectory } from "./testProcess.ts";
+import { shimTools, temporaryDirectory, withTemporaryDirectory } from "./testProcess.ts";
 
+/** Every segment's timestamps start this far in. */
+const PASSTHROUGH_TIMESTAMP_OFFSET = 10;
 // Irregular, like real releases: nothing lands on a fixed grid.
 const HEVC_KEYFRAMES = [0, 2.7, 5.9, 8.3, 11.6, 14.2, 17.5];
 const HEVC = "Codec Show/hevc-10bit.mkv";
@@ -13,8 +14,13 @@ const AV1 = "Codec Show/av1-10bit.mkv";
 const STORED = "Codec Show/hevc-to-store.mkv";
 let server: LibraryTestServer | null = null;
 let viewer = "";
+let tools = "";
+let probeLog = "";
 
 beforeAll(async () => {
+  tools = await temporaryDirectory("nanime-codec-tools-");
+  probeLog = join(tools, "probes.log");
+  const env = { PATH: await shimTools(tools, { ffprobe: `echo "$@" >> ${JSON.stringify(probeLog)}\nexec ${JSON.stringify(Bun.which("ffprobe"))} "$@"` }) };
   server = await startLibraryTestServer(async (media) => {
     await mkdir(join(media, "Codec Show"));
     const tenBitHevc = ["-c:v", "libx265", "-preset", "ultrafast", "-pix_fmt", "yuv420p10le"];
@@ -30,12 +36,13 @@ beforeAll(async () => {
       }),
       makeClip(join(media, STORED), { seconds: 9, audio: ["jpn", "eng"], video: [...tenBitHevc, "-x265-params", "log-level=error"] }),
     ]);
-  });
+  }, { env });
   viewer = await viewerCookie(server);
 }, 90_000);
 
 afterAll(async () => {
   await server?.close();
+  await rm(tools, { recursive: true, force: true });
 });
 
 function target(): LibraryTestServer {
@@ -139,13 +146,16 @@ test("an AV1 client gets av01 video with browser-safe audio, starting on a keyfr
 
 test("probed keyframes survive a restart without reading the episode again", async () => {
   await playlist({ path: HEVC, hevc: "1" });
-  // A fresh process with no ffprobe on PATH can only answer from the stored probe.
-  const abs = join(target().media, HEVC);
-  const script = `const { sourceKeyframes } = await import("./server/hlsPassthrough.ts"); console.log(JSON.stringify(await sourceKeyframes(${JSON.stringify(abs)})));`;
-  const restarted = await runBun(["--eval", script], { ...process.env, PATH: "/nonexistent" });
-
-  expect({ code: restarted.code, error: restarted.error }).toEqual({ code: 0, error: "" });
-  expect(JSON.parse(restarted.output)).toHaveLength(HEVC_KEYFRAMES.length);
+  const reads = async (): Promise<number> => {
+    const log = await Bun.file(probeLog).text();
+    return log.split("\n").filter((line) => line.includes("packet=pts_time,flags") && line.includes("hevc-10bit.mkv")).length;
+  };
+  const before = await reads();
+  expect(before).toBeGreaterThan(0);
+  await target().restart();
+  const { urls } = await playlist({ path: HEVC, hevc: "1" });
+  expect(urls).toHaveLength(HEVC_KEYFRAMES.length + 1);
+  expect(await reads()).toBe(before);
 }, 30_000);
 
 interface TranscodeJob { readonly sourcePath: string; readonly status: string }

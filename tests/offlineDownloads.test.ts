@@ -1,7 +1,7 @@
 import { afterAll, beforeAll, expect, test } from "bun:test";
 import { mkdir, writeFile } from "node:fs/promises";
 import { join } from "node:path";
-import { getJson, startLibraryTestServer, statusOf, viewerCookie, type LibraryTestServer } from "./libraryFilesTestServer.ts";
+import { getJson, startLibraryTestServer, statusOf, viewerCookie, type LibraryTestServer } from "./testServer.ts";
 import { makeClip, probeStreams, type ProbedStream } from "./testMedia.ts";
 import { withTemporaryDirectory } from "./testProcess.ts";
 

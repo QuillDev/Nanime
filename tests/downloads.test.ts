@@ -1,8 +1,8 @@
 import { afterEach, expect, test } from "bun:test";
 import { readdir, readFile } from "node:fs/promises";
 import { join } from "node:path";
-import type { DownloadItem, DownloadStatus } from "../shared/types.ts";
-import { getJson, startLibraryTestServer, statusOf, viewerCookie, type LibraryTestServer } from "./libraryFilesTestServer.ts";
+import type { DownloadItem, DownloadStatus } from "./types.ts";
+import { getJson, startLibraryTestServer, statusOf, viewerCookie, type LibraryTestServer } from "./testServer.ts";
 import { makeClip, probeStreams, run } from "./testMedia.ts";
 import { temporaryDirectory, waitUntil } from "./testProcess.ts";
 import { SOURCE_HEADER, startFakeSource, type FakeSource } from "./testSource.ts";

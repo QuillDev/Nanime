@@ -1,6 +1,6 @@
 import { afterEach, expect, test } from "bun:test";
 import { join } from "node:path";
-import { startLibraryTestServer, type FakeLogin, type LibraryTestServer } from "./libraryFilesTestServer.ts";
+import { startLibraryTestServer, type FakeLogin, type LibraryTestServer } from "./testServer.ts";
 
 let server: LibraryTestServer | null = null;
 

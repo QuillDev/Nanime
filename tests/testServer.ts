@@ -5,6 +5,8 @@ import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 
+/** `bun run build:server` puts it here. */
+export const SERVER_BINARY = process.env["NANIME_SERVER_BINARY"] ?? join(import.meta.dir, "../build/nanime-server");
 const SETUP_TOKEN = "library-files-test-setup-token-000001";
 export const ADMIN_PASSWORD = "library-files-test-admin-password";
 export const VIEWER_PASSWORD = "library-files-viewer-password";
@@ -30,6 +32,8 @@ export interface FakeQbittorrent {
   torrents: () => readonly FakeTorrent[];
   setTorrents: (torrents: readonly FakeTorrent[]) => void;
   setReachable: (reachable: boolean) => void;
+  /** While false, listings leave torrents out, like a magnet qBittorrent is still registering. */
+  setListed: (listed: boolean) => void;
   stop: () => void;
 }
 
@@ -48,8 +52,8 @@ export interface LibraryTestServer {
   readonly request: (path: string, init?: TestRequestInit) => Promise<Response>;
   readonly database: () => Database;
   readonly log: () => string;
-  /** Stops the server process (gracefully, or with SIGKILL as a crash) and starts it again on the same state. */
-  readonly restart: (how?: "graceful" | "crash") => Promise<void>;
+  /** Stops the server process (gracefully, or with SIGKILL as a crash) and starts it again on the same state, after `between`. */
+  readonly restart: (how?: "graceful" | "crash", between?: () => Promise<void>) => Promise<void>;
   readonly close: () => Promise<void>;
 }
 
@@ -97,6 +101,7 @@ async function hashesOf(request: Request): Promise<ReadonlySet<string>> {
 export function startFakeQbittorrent(login?: FakeLogin, version: 4 | 5 = 5): FakeQbittorrent {
   let torrents: readonly FakeTorrent[] = [];
   let reachable = true;
+  let listed = true;
   const removeTorrents = async (request: Request): Promise<Response> => {
     const hashes = await hashesOf(request);
     torrents = torrents.filter((torrent) => !hashes.has(torrent.hash));
@@ -141,7 +146,7 @@ export function startFakeQbittorrent(login?: FakeLogin, version: 4 | 5 = 5): Fak
       if (pathname !== "/api/v2/torrents/info") {
         return new Response("Not found", { status: 404 });
       }
-      return Response.json(torrents.map((torrent) => ({
+      return Response.json((listed ? torrents : []).map((torrent) => ({
         hash: torrent.hash,
         name: torrent.name,
         content_path: torrent.content,
@@ -164,6 +169,9 @@ export function startFakeQbittorrent(login?: FakeLogin, version: 4 | 5 = 5): Fak
     },
     setReachable: (next) => {
       reachable = next;
+    },
+    setListed: (next) => {
+      listed = next;
     },
     stop: () => {
       void server.stop(true);
@@ -218,8 +226,7 @@ interface ServerProcess {
 }
 
 async function spawnServer(origin: string, env: Record<string, string | undefined>): Promise<ServerProcess> {
-  const binary = process.env["NANIME_SERVER_BINARY"];
-  const child = Bun.spawn(binary === undefined ? [process.execPath, "run", "server/app.ts"] : [binary], {
+  const child = Bun.spawn([SERVER_BINARY], {
     cwd: join(import.meta.dir, ".."), env, stdout: "pipe", stderr: "pipe",
   });
   const stdout = collect(child.stdout);
@@ -301,8 +308,9 @@ export async function startLibraryTestServer(
     request,
     database: () => new Database(databasePath),
     log: () => running.log(),
-    restart: async (how = "graceful") => {
+    restart: async (how = "graceful", between = () => Promise.resolve()) => {
       await stopServer(running, how === "crash" ? "SIGKILL" : "SIGTERM");
+      await between();
       running = await spawnServer(origin, env);
     },
     close: async () => {

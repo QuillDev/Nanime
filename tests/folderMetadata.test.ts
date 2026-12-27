@@ -1,9 +1,7 @@
 import { afterEach, expect, test } from "bun:test";
 import { mkdir, readFile, rename, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
-import { fixtureMapping, getJson, startLibraryTestServer, statusOf, viewerCookie, type LibraryTestServer } from "./libraryFilesTestServer.ts";
-import { withFakeUpstream } from "./testFetch.ts";
-import { fetchTvmaze } from "./tvmaze.ts";
+import { fixtureMapping, getJson, startLibraryTestServer, statusOf, viewerCookie, type LibraryTestServer } from "./testServer.ts";
 
 const RELEASE = "[Group] Fixture Title (Season 02) [1080p]";
 let server: LibraryTestServer | null = null;
@@ -232,22 +230,17 @@ test("a TVmaze match with unclassified artwork keeps its backdrop and both seaso
     "Night Line/nanime.json": JSON.stringify({ version: 1, show: { provider: "tvmaze", id: 41 } }),
   }));
   const backdrop = "https://static.tvmaze.com/background.jpg";
-  const show = {
-    id: 41, name: "Night Line", url: "https://www.tvmaze.com/shows/41/night-line",
-    image: null, summary: null, premiered: null, genres: [], type: "Scripted", status: "Ended",
-    averageRuntime: null, rating: { average: null },
-    _embedded: {
-      episodes: [
-        { season: 1, number: 1, name: "Departure", image: null },
-        { season: 2, number: 1, name: "Arrival", image: null },
-      ],
-      images: [
-        { type: null, main: true, resolutions: { original: { url: "https://static.tvmaze.com/legacy.jpg" } } },
-        { type: "background", main: false, resolutions: { original: { url: backdrop } } },
-      ],
-    },
+  // As Nanime saves a TVmaze show.
+  const payload = {
+    provider: "tvmaze", id: 41, anilistId: null, idMal: null, title: { english: "Night Line", romaji: "Night Line", native: null },
+    description: null, coverImage: { extraLarge: null, large: null, color: null }, bannerImage: backdrop, episodes: 2, duration: null,
+    season: null, seasonYear: null, startDate: null, format: "Scripted", status: "Ended", genres: [], averageScore: null,
+    siteUrl: "https://www.tvmaze.com/shows/41/night-line",
+    streamingEpisodes: [
+      { season: 1, title: "Episode 1 - Departure", thumbnail: null, site: "TVmaze" },
+      { season: 2, title: "Episode 1 - Arrival", thumbnail: null, site: "TVmaze" },
+    ],
   };
-  const payload = await withFakeUpstream(() => Response.json(show), () => fetchTvmaze(41));
   const database = server.database();
   try {
     database.query("INSERT INTO metadata_cache (ref, payload, updated_at) VALUES (?, ?, 1)").run("show|tvmaze:41", JSON.stringify(payload));
