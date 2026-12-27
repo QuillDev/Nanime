@@ -1,9 +1,12 @@
 namespace nanime.server
 
-/// How many requests are answered at once.
-priv const WORKERS: u64 = 16
+/// How many requests are answered at once. Several may be waiting for a segment.
+priv const WORKERS: u64 = 48
 /// How many chores run at once, so a slow one never holds up the rest.
 priv const HELPERS: u64 = 3
+
+/// Two streams' worth of encoders for each place there is, and a few that are stopping.
+priv const ENCODERS: u64 = 12
 
 priv struct Missing { name: str }
 
@@ -17,7 +20,9 @@ pub fn main() -> u8 {
         defer std.sync.Channel.release(move line)
         let previews: std.sync.Channel<str> = std.sync.Channel.unbounded()
         defer std.sync.Channel.release(move previews)
-        provide { Chores.Queue(line, previews) } { try { run()?; 0 } catch {
+        let runs: std.sync.Channel<str> = std.sync.Channel.unbounded()
+        defer std.sync.Channel.release(move runs)
+        provide { Chores.Queue(line, previews), Hls.Memory(runs) } { try { run()?; 0 } catch {
             Missing { name } => { std.sys.Stdio.eprintln("nanime: set $name"); 2 }
             std.sys.IoError { path, kind } => { std.sys.Stdio.eprintln("nanime stopped: $kind $path"); 1 }
             SetupTokenMissing {} => { std.sys.Stdio.eprintln("nanime: NANIME_ADMIN_SETUP_TOKEN is required for initial setup"); 2 }
@@ -30,6 +35,16 @@ pub fn main() -> u8 {
     }
 }
 
+/// Whether a program is installed.
+priv fn is_installed(name: str) -> bool needs { std.sys.Env, std.sys.Fs } { setting("PATH", "").split(":").any({ d => d != "" && (std.sys.Fs.exists("$d/$name") ?? false) }) }
+
+/// The processors this process may use.
+priv fn allowed_cpus() -> Vec<u64> needs { std.sys.Fs } {
+    let text = std.text.from_utf8_lossy(std.sys.Fs.read("/proc/self/status") ?? [])
+    for line in text.split("\n") { if line.starts_with("Cpus_allowed_list:") { return cpu_list(line[18..].clone()) } }
+    []
+}
+
 priv fn read_site() -> Site needs { std.sys.Env, std.sys.Process, std.sys.Random, std.sys.Fs } fails { Missing, std.sys.IoError, std.os.Errno, std.crypto.Argon2Error } {
     let secure = setting("NANIME_SECURE_COOKIES", "true") != "false"
     let given = setting("NANIME_PUBLIC_ORIGIN", "")
@@ -39,7 +54,18 @@ priv fn read_site() -> Site needs { std.sys.Env, std.sys.Process, std.sys.Random
     if (qbit.user == "") != (qbit.password == "") { fail Missing { name: "both QBITTORRENT_USERNAME and QBITTORRENT_PASSWORD, or neither" } }
     let here = std.sys.Fs.resolve(".")?
     let media = std.path.normalize(std.path.join(here, setting("MEDIA_DIR", "media")))
+    let cpus = allowed_cpus()
+    let budget = worker_budget(std.num.max<u64>(1, cpus.len()), positive("NANIME_TRANSCODE_WORKERS", 0))
+    let nice: Vec<str> = if is_installed("nice") { ["nice"] } else { [] }
+    // Stored copies all run on the same few processors, at low priority.
+    let encoder: Vec<str> = if nice.is_empty() { [] } else { ["nice", "-n", "10"] }
+    if !cpus.is_empty() && is_installed("taskset") {
+        let last = cpus.slice(cpus.len() - std.num.min(cpus.len(), budget.cpus), cpus.len())
+        encoder.append_cloned(["taskset", "-c", std.text.join(["$n" for n in last], ",")])
+    }
     Site {
+        hwaccel: setting("HWACCEL", ""), vaapi_device: setting("VAAPI_DEVICE", "/dev/dri/renderD128"), probe_timeout_ms: positive("NANIME_PROBE_TIMEOUT_MS", 15_000), probe_failure_ms: positive("NANIME_PROBE_FAILURE_TTL_MS", 30_000)
+        streams: "${setting("TMPDIR", "/tmp")}/nanime-hls-${uuid_from(std.sys.Random.bytes(16)?)}", budget, nice, encoder
         database: setting("NANIME_DATABASE", "$here/.nanime.sqlite"), media, media_root: std.sys.Fs.resolve(media) ?? media.clone(), dist: setting("NANIME_DIST", "$here/dist"),
         origin, secure_cookies: secure, trust_proxy: setting("NANIME_TRUST_PROXY", "") == "true", release_dir: setting("NANIME_ANDROID_RELEASE_DIR", ""),
         dummy_hash: hash_password(random_token(32)?, std.sys.Random.bytes(32)?)?, program: std.sys.Process.self_path()?, qbit,
@@ -55,6 +81,8 @@ priv fn prepare(site: Site, token: str) needs { Transfers, Gate, C, nako_sqlite.
         migrate(token, now)?
         import_progress(now)?
         recover_operations(site.media_root)?
+        stop_stray_encoders(site)
+        let _ = sql"UPDATE transcode_jobs SET status = 'queued', progress = 0, speed = 0, started_at = NULL WHERE status = 'processing'".exec()?
         let _ = sql"UPDATE media_scans SET status = 'queued' WHERE status = 'scanning'".exec()?
         hold_additions()?
         hold_downloads()?
@@ -62,7 +90,7 @@ priv fn prepare(site: Site, token: str) needs { Transfers, Gate, C, nako_sqlite.
     }
 }
 
-priv fn run() needs { C, nako_sqlite.C, nako_tls.C, Tries, Gate, Scans, Web, Memory, Chores, Uploads, Transfers, http.HostLookup, std.sys.Host, std.tasks.Tasks } fails { Missing, std.sys.IoError, std.Malformed, sql.Error, SetupTokenMissing, SetupTokenShort, std.os.Errno, std.crypto.Argon2Error } {
+priv fn run() needs { C, nako_sqlite.C, nako_tls.C, Tries, Gate, Scans, Web, Memory, Chores, Uploads, Transfers, Hls, http.HostLookup, std.sys.Host, std.tasks.Tasks } fails { Missing, std.sys.IoError, std.Malformed, sql.Error, SetupTokenMissing, SetupTokenShort, std.os.Errno, std.crypto.Argon2Error } {
     let port = std.num.parse_u64(setting("PORT", "8096")) ?? fail Missing { name: "PORT to a number" }
     if port > 65_535 { fail Missing { name: "PORT to a port number" } }
     // Before any thread starts, so every thread leaves these signals to the watcher.
@@ -74,6 +102,8 @@ priv fn run() needs { C, nako_sqlite.C, nako_tls.C, Tries, Gate, Scans, Web, Mem
     defer std.sys.Waker.release(move waker)
     let site = read_site()?
     prepare(site, setting("NANIME_ADMIN_SETUP_TOKEN", ""))?
+    std.sys.Fs.make_dir_all(site.streams)?
+    defer { std.sys.Fs.remove_tree(site.streams) ?? () }
     let jobs: std.sync.Channel<Job> = std.sync.Channel.unbounded()
     defer std.sync.Channel.release(move jobs)
     let done: std.sync.Channel<Done> = std.sync.Channel.unbounded()
@@ -81,20 +111,16 @@ priv fn run() needs { C, nako_sqlite.C, nako_tls.C, Tries, Gate, Scans, Web, Mem
     scope {
         let crew: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear()
         defer Vec.drain_with(move crew, { move w => w.join_ok() })
-        defer { jobs.close(); Chores.stop() }
+        defer { jobs.close(); Chores.stop(); Hls.close() }
         for _ in 0..WORKERS { crew.push_linear(fork { work(jobs, done, waker, site) }) }
-        for _ in 0..HELPERS { crew.push_linear(fork { help(site) }) }
-        crew.push_linear(fork { tidy(site) })
-        crew.push_linear(fork { run_scans(site) })
-        crew.push_linear(fork { run_previews(site) })
-        for _ in 0..site.download_threads { crew.push_linear(fork { run_downloads(site) }) }
+        crew.push_linear(fork { run_background(site) })
         serve(setting("HOST", "127.0.0.1"), port.to_u16(), mut poll, signals, jobs, done)?
     }
 }
 
 /// Each worker has a database connection of its own, so one's transaction never blocks another's reads.
 priv fn work(jobs: std.sync.Channel<Job>, done: std.sync.Channel<Done>, waker: std.sys.Waker, site: Site)
-    needs { C, nako_sqlite.C, nako_tls.C, Tries, Gate, Scans, Web, Memory, Chores, Uploads, Transfers, http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.TlsRoots, std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio }
+    needs { C, std.tasks.Tasks, nako_sqlite.C, nako_tls.C, Tries, Gate, Scans, Web, Memory, Chores, Uploads, Transfers, Hls, http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.TlsRoots, std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio }
 {
     try {
         provide { nako_sqlite.Open(site.database) } {
@@ -107,13 +133,29 @@ priv fn work(jobs: std.sync.Channel<Job>, done: std.sync.Channel<Done>, waker: s
     } catch { _ => std.sys.Stdio.eprintln("nanime: a worker couldn't open the database") }
 }
 
+/// Everything that runs beside the workers, until the server stops.
+priv fn run_background(site: Site) needs { C, std.tasks.Tasks, nako_sqlite.C, nako_tls.C, Gate, Scans, Web, Memory, Chores, Uploads, Transfers, Hls, http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.TlsRoots, std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+    scope {
+        let crew: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear()
+        defer Vec.drain_with(move crew, { move w => w.join_ok() })
+        for _ in 0..HELPERS { crew.push_linear(fork { help(site) }) }
+        crew.push_linear(fork { tidy(site) })
+        crew.push_linear(fork { run_scans(site) })
+        crew.push_linear(fork { run_previews(site) })
+        for _ in 0..ENCODERS { crew.push_linear(fork { run_encoders(site) }) }
+        for _ in 0..site.budget.workers { crew.push_linear(fork { run_transcodes(site) }) }
+        for _ in 0..site.download_threads { crew.push_linear(fork { run_downloads(site) }) }
+    }
+}
+
 /// Does what routes leave for after their reply.
-priv fn help(site: Site) needs { nako_sqlite.C, Scans, Web, Memory, Chores, std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+priv fn help(site: Site) needs { nako_sqlite.C, Scans, Web, Memory, Chores, std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
     try {
         provide { nako_sqlite.Open(site.database) } {
             while Chores.next() is .Some(chore) {
                 match chore {
                     .RefreshMetadata => run_refresh(site),
+                    .Keyframes(abs) => { let _ = source_keyframes(abs, site) }
                     .Rescan => { let found: Option<Scan> = try scan(site); if found.is_none() { std.sys.Stdio.eprintln("nanime: a background library scan failed") } },
                 }
             }
@@ -122,14 +164,14 @@ priv fn help(site: Site) needs { nako_sqlite.C, Scans, Web, Memory, Chores, std.
 }
 
 /// Clears away what was left unfinished, and looks for added torrents qBittorrent hasn't listed yet.
-priv fn tidy(site: Site) needs { nako_sqlite.C, Uploads, Transfers, Gate, Memory, Chores, http.HostLookup, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Clock, std.sys.Stdio } {
+priv fn tidy(site: Site) needs { Hls, nako_sqlite.C, Uploads, Transfers, Gate, Memory, Chores, http.HostLookup, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Clock, std.sys.Stdio } {
     try {
         provide { nako_sqlite.Open(site.database) } {
             let looked: i64 = 0
             let swept: i64 = 0
             while !Chores.stopping() {
                 let now = now_ms()
-                if now - swept >= 15_000 { drop_old_uploads(); swept = now }
+                if now - swept >= 15_000 { drop_old_uploads(); for id in Hls.sweep(now) { end_session(id) }; swept = now }
                 if now - looked >= site.reconcile_ms.to_i64() { if has_pending_additions() { let _: Option<Owned> = try torrent_ownership(site) }; looked = now }
                 std.sys.Clock.sleep(std.time.millis(250))
             }

@@ -1,0 +1,269 @@
+/// Stored copies of videos: one that plays anywhere, or a smaller one.
+namespace nanime.server
+
+/// How much of this machine stored copies may use.
+@derive(std.Eq, Copy)
+pub struct Budget { pub cpus: u64, pub workers: u64, pub threads: u64 }
+
+/// A quarter of the machine, however many workers are asked for.
+pub fn worker_budget(processors: u64, asked: u64) -> Budget {
+    let cpus = std.num.max<u64>(1, processors / 4)
+    let workers = if asked > 0 { std.num.min(std.num.min(asked, cpus), 4) } else { std.num.min<u64>(4, std.num.max<u64>(1, cpus / 2)) }
+    Budget { cpus, workers, threads: std.num.max<u64>(1, cpus / workers) }
+}
+/// The kernel's `0-3,8` as numbers.
+pub fn cpu_list(text: str) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for part in std.text.trim(text).split(",") {
+        let ends = part.split("-")
+        let first = std.num.parse_u64(ends[0]) ?? continue
+        let last = if ends.len() == 2 { std.num.parse_u64(ends[1]) ?? continue } else { first }
+        for n in first..last + 1 { out.push(n) }
+    }
+    out
+}
+
+test "stored copies share a quarter of the machine" {
+    assert worker_budget(16, 0) == Budget { cpus: 4, workers: 2, threads: 2 } && worker_budget(32, 0) == Budget { cpus: 8, workers: 4, threads: 2 } && worker_budget(4, 0) == Budget { cpus: 1, workers: 1, threads: 1 }
+    assert worker_budget(16, 9) == Budget { cpus: 4, workers: 4, threads: 1 } && worker_budget(8, 3) == Budget { cpus: 2, workers: 2, threads: 1 }
+    assert cpu_list("0-3,8,10-11\n") == [0, 1, 2, 3, 8, 10, 11] && cpu_list("").is_empty()
+}
+
+@derive(sql.Row)
+priv struct JobRow { id: str, source_rel: str, preset: str, output_rel: str, status: str, input_size: i64, output_size: Option<i64>, progress: f64, speed: f64, started_at: Option<i64>, error: Option<str>, original_deleted: bool, created_at: i64, updated_at: i64 }
+priv const JOB: str = "id, source_rel, preset, output_rel, status, input_size, output_size, progress, speed, started_at, error, original_deleted, created_at, updated_at"
+
+@derive(std.Json)
+priv struct JobView {
+    id: str, @std.Json(rename: "sourcePath") source: str, preset: str, status: str
+    @std.Json(rename: "inputSize") input: i64
+    @std.Json(rename: "outputSize") output: Option<i64>
+    progress: f64, speed: f64
+    @std.Json(rename: "startedAt") started_at: Option<i64>
+    error: Option<str>
+    @std.Json(rename: "originalDeleted") original_deleted: bool
+    @std.Json(rename: "createdAt") created_at: i64
+    @std.Json(rename: "updatedAt") updated_at: i64
+}
+priv fn JobRow.view(j: JobRow) -> JobView { JobView { id: j.id.clone(), source: j.source_rel.clone(), preset: j.preset.clone(), status: j.status.clone(), input: j.input_size, output: j.output_size, progress: j.progress, speed: j.speed, started_at: j.started_at, error: j.error.clone(), original_deleted: j.original_deleted, created_at: j.created_at, updated_at: j.updated_at } }
+
+@derive(std.Json)
+pub struct JobState { status: str, progress: f64, @std.Json(rename: "remainingSeconds") remaining: Option<i64> }
+
+priv fn all_jobs() -> Vec<JobRow> needs { sql.Db } fails { sql.Error } { sql"SELECT ${sql.frag(JOB)} FROM transcode_jobs ORDER BY created_at DESC".query_as<JobRow>()? }
+priv fn job_by_id(id: str) -> Option<JobRow> needs { sql.Db } fails { sql.Error } { sql"SELECT ${sql.frag(JOB)} FROM transcode_jobs WHERE id = $id".query_opt<JobRow>()? }
+priv fn latest_job(rel: str) -> Option<JobRow> needs { sql.Db } fails { sql.Error } { sql"SELECT ${sql.frag(JOB)} FROM transcode_jobs WHERE source_rel = $rel ORDER BY created_at DESC LIMIT 1".query_opt<JobRow>()? }
+
+pub fn job_state(rel: str) -> Option<JobState> needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let j = latest_job(rel)? ?? return .None
+    let left: Option<i64> = if j.status == "processing" && j.progress >= 0.01 && j.started_at is .Some(at) { .Some(std.f64.round((now_ms() - at).to_f64() / 1000.0 / j.progress * (1.0 - j.progress)).to_i64()) } else { .None }
+    .Some(JobState { status: j.status.clone(), progress: j.progress, remaining: left })
+}
+
+/// Where a job writes. Only names this server gives are used.
+priv fn output_path(j: JobRow, site: Site) -> Option<str> {
+    let start = ".nanime-transcodes/"
+    let name = j.output_rel.clone()
+    if !name.starts_with(start) || name[start.len()..].contains("/") || name.len() != start.len() + 65 || !name.ends_with("-${j.id}.mkv") { return .None }
+    .Some("${site.media_root}/$name")
+}
+
+/// The finished copy that plays anywhere, while its original is still there.
+pub fn stored_copy(rel: str, site: Site) -> Option<str> needs { sql.Db, std.sys.Fs } fails { sql.Error } {
+    let j = latest_job(rel)? ?? return .None
+    if j.status != "complete" || j.preset != "compatibility" || j.original_deleted { return .None }
+    let path = output_path(j, site) ?? return .None
+    if is_file(path) { .Some(path) } else { .None }
+}
+
+/// The first is H.264 any browser takes, with a keyframe on every cut so it streams without encoding again, and a limit
+/// on its busiest scenes. The second is AV1.
+priv fn preset_args(preset: str, threads: u64) -> Vec<str> {
+    if preset == "space-saver" { return ["-c:v", "libsvtav1", "-preset", "5", "-crf", "30", "-pix_fmt", "yuv420p10le", "-c:a", "libopus", "-b:a", "128k", "-threads", "$threads"] }
+    ["-c:v", "libx264", "-preset", "medium", "-tune", "animation", "-crf", "20", "-maxrate", "6M", "-bufsize", "12M", "-pix_fmt", "yuv420p", "-threads", "$threads", "-sc_threshold", "0", "-force_key_frames", "expr:gte(t,n_forced*$SEGMENT)", "-c:a", "copy", "-metadata", "$KEYFRAME_TAG=$SEGMENT"]
+}
+
+/// Encodes one video. False when it was cancelled. The database says so, so a restart can't lose it.
+priv fn encode(j: JobRow, source: str, output: str, site: Site) -> bool needs { Chores, Memory, sql.Db, std.sys.Fs, std.sys.Clock, std.sys.Process } fails { Refused, sql.Error } {
+    let length = duration_of(source)
+    let threads = "${site.budget.threads}"
+    let all = site.encoder.clone()
+    let rest: Vec<str> = ["ffmpeg", "-nostdin", "-hide_banner", "-loglevel", "error", "-progress", "pipe:1", "-nostats", "-y", "-threads", threads.clone(), "-filter_threads", threads, "-i", source.clone(), "-map", "0:v:0", "-map", "0:a?", "-map", "0:s?", "-map", "0:t?", "-map_metadata", "0", "-c:s", "copy", "-c:t", "copy"]
+    all.append_move(move rest)
+    all.append_cloned(preset_args(j.preset, site.budget.threads))
+    all.push(output.clone())
+    let c = std.sys.command(all[0])
+    c.args = all.slice(1, all.len())
+    let child = std.sys.spawn_io(c, std.sys.SpawnOptions { stdin: .Null, stdout: .Capture, stderr: .MergeStdout, own_group: true, reset_sigpipe: true }) ?? fail refused(500, "Transcode process could not start")
+    let state = Copying { length, done: 0.0, bytes: 0, said: "" }
+    let text = std.bytes.Bytes.new()
+    let saved = now_ms()
+    while true {
+        let n: Option<u64> = try { .Some(child.read_stdout_within(mut text, 250_000_000)?) } catch { std.sys.IoError { kind, .. } => if kind is .TimedOut { .None } else { .Some(0) } }
+        if n == .Some(0) { break }
+        while std.bytes.find_byte_opt(text.view_of(), '\n') is .Some(at) { state.hear(std.text.trim(std.text.from_utf8_lossy(text.view_of()[..at]))); text.consume(at + 1) }
+        if now_ms() - saved < 500 { continue }
+        saved = now_ms()
+        let part = if length > 0.0 { std.num.min(0.999, state.done / length) } else { 0.0 }
+        let still = try sql"UPDATE transcode_jobs SET progress = $part, speed = ${state.speed}, updated_at = $saved WHERE id = ${j.id} AND status = 'processing'".exec()
+        if Chores.stopping() || still is .Ok(0) { std.sys.IoChild.abort(move child); return false }
+    }
+    let ended = (try std.sys.IoChild.wait(move child)).ok()
+    let made = duration_of(output)
+    if !(ended is .Some(.Code { code }) && code == 0) || !has_bytes(output) || length <= 0.0 || std.f64.abs(length - made) > 2.0 { fail refused(500, if state.said == "" { "Output validation failed" } else { state.said.clone() }) }
+    true
+}
+
+priv fn job_key(id: str) -> str { "transcode:$id" }
+
+/// Takes the oldest waiting job, if its video is free, and sees it through.
+priv fn next_job(site: Site) -> bool needs { Chores, Gate, Memory, sql.Db, std.sys.Fs, std.sys.Clock, std.sys.Process } fails { sql.Error } {
+    for j in sql"SELECT ${sql.frag(JOB)} FROM transcode_jobs WHERE status = 'queued' ORDER BY created_at".query_as<JobRow>()? {
+        // Whoever holds this key may change the job: one worker, or one request.
+        if !Memory.begin(job_key(j.id)) { continue }
+        defer Memory.end(job_key(j.id))
+        let claim = match (try claim_paths([j.source_rel.clone()], true)) { .Ok(id) => id, .Err(e) => {
+            if e.status != 423 { let _ = sql"UPDATE transcode_jobs SET status = 'failed', error = ${e.why}, updated_at = ${now_ms()} WHERE id = ${j.id}".exec()? }
+            continue
+        } }
+        defer Gate.release(claim)
+        let now = now_ms()
+        if sql"UPDATE transcode_jobs SET status = 'processing', progress = 0, speed = 0, started_at = $now, error = NULL WHERE id = ${j.id} AND status = 'queued'".exec()? == 0 { continue }
+        let output = output_path(j, site) ?? ""
+        let why: Option<str> = try {
+            let found = resolve_existing(site.media_root, j.source_rel)?
+            if output == "" || (j.preset != "compatibility" && j.preset != "space-saver") { fail refused(500, "Transcode job contains an invalid media path or preset") }
+            std.sys.Fs.make_dir_all("${site.media_root}/.nanime-transcodes") ?? fail refused(500, "Transcode storage is unavailable")
+            if encode(j, found.abs, output, site)? { .None } else { .Some("") }
+        } catch { Refused { why, .. } => .Some(why), _ => .Some("The database couldn't be read") }
+        let size: i64 = match (try std.sys.Fs.stat(output)) { .Ok(st) => st.len.to_i64(), .Err(_) => 0 }
+        // Cancelled in the last moment counts as cancelled.
+        let kept = why.is_none() && sql"UPDATE transcode_jobs SET status = 'complete', progress = 1, speed = 0, output_size = $size, error = NULL, updated_at = ${now_ms()} WHERE id = ${j.id} AND status = 'processing'".exec()? > 0
+        if !kept && output != "" { std.sys.Fs.remove(output) ?? () }
+        if why is .Some(w) && w != "" { let _ = sql"UPDATE transcode_jobs SET status = 'failed', output_size = NULL, error = ${w[..w.floor_char_boundary(std.num.min(w.len(), 500))].clone()}, updated_at = ${now_ms()} WHERE id = ${j.id} AND status = 'processing'".exec()? }
+        return true
+    }
+    false
+}
+
+/// One of the threads that make stored copies.
+pub fn run_transcodes(site: Site) needs { nako_sqlite.C, Chores, Gate, Memory, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Stdio } {
+    try {
+        provide { nako_sqlite.Open(site.database) } { while !Chores.stopping() { if !(next_job(site) ?? false) { std.sys.Clock.sleep(std.time.millis(250)) } } }
+    } catch { _ => std.sys.Stdio.eprintln("nanime: a transcode thread couldn't open the database") }
+}
+
+/// Stops encoders a crash left writing into the transcode folder. Their jobs start over.
+pub fn stop_stray_encoders(site: Site) needs { C, std.sys.Fs } {
+    let start = "${site.media_root}/.nanime-transcodes/"
+    for e in std.sys.Fs.list("/proc") ?? [] {
+        let pid = std.num.parse_i64(e.name) ?? continue
+        let text = std.sys.Fs.read("/proc/$pid/cmdline") ?? continue
+        let args = std.text.from_utf8_lossy(text).split("\0")
+        if base_name(args[0]) == "ffmpeg" && args.any({ a => a.starts_with(start) }) { let _ = C.kill(pid.to_i32(), 9) }
+    }
+}
+
+@derive(std.Json)
+priv struct JobBody { path: str, preset: str }
+@derive(std.Json)
+priv struct JobsBody { paths: Vec<str>, preset: str }
+
+/// Queues the videos that have no job yet.
+priv fn add_jobs(paths: Vec<str>, preset: str, taken: Vec<str>, site: Site) -> Vec<JobView> needs { Gate, sql.Db, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Refused, sql.Error, std.os.Errno } {
+    let claim = claim_paths(paths, true)?
+    defer Gate.release(claim)
+    let sizes: Vec<i64> = []
+    for p in paths {
+        let found = resolve_existing(site.media_root, p) ?? fail refused(404, if paths.len() == 1 { "Video not found" } else { "One or more videos no longer exist" })
+        if !(found.stat.kind is .File) || !is_video(p) { fail refused(404, if paths.len() == 1 { "Video not found" } else { "One or more videos no longer exist" }) }
+        sizes.push(found.stat.len.to_i64())
+    }
+    let out: Vec<JobView> = []
+    for i in 0..paths.len() {
+        if taken.contains(paths[i]) { continue }
+        let id = uuid_from(std.sys.Random.bytes(16)?)
+        let output = ".nanime-transcodes/${token_hash(paths[i])[..24]}-$id.mkv"
+        let now = now_ms()
+        let _ = sql"INSERT INTO transcode_jobs (id, source_rel, preset, output_rel, status, input_size, created_at, updated_at) VALUES ($id, ${paths[i]}, $preset, $output, 'queued', ${sizes[i]}, $now, $now)".exec()?
+        if job_by_id(id)? is .Some(j) { out.push(j.view()) }
+    }
+    out
+}
+
+/// Puts the optimized copy where the original was.
+priv fn promote(j: JobRow, site: Site) -> Reply
+    needs { Gate, Scans, Chores, sql.Db, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup } fails { Refused, sql.Error }
+{
+    let claim = admit_writer([j.source_rel.clone()], true)?
+    defer Gate.release(claim)
+    let source = resolve_existing(site.media_root, j.source_rel)?.abs
+    let output = output_path(j, site) ?? fail refused(404, "Media not found")
+    if !is_file(output) { fail refused(404, "Media not found") }
+    let rel = child_path(parent_path(j.source_rel), "${stem(base_name(j.source_rel))}.${j.preset}.mkv")
+    let target = "${site.media_root}/$rel"
+    if (try std.sys.Fs.stat(target)).is_ok() { fail refused(409, "Optimized destination already exists") }
+    if !detach_torrents(site.qbit, [source.clone()]) { fail refused(502, "Could not safely detach the torrent") }
+    Scans.begin_change()
+    defer Scans.end_change()
+    std.sys.Fs.rename(output, target) ?? fail refused(500, "The optimized copy couldn't be moved")
+    if (try std.sys.Fs.remove(source)).is_err() { std.sys.Fs.rename(target, output) ?? (); fail refused(500, "The original couldn't be deleted") }
+    let _ = sql"UPDATE transcode_jobs SET output_rel = $rel, original_deleted = 1, status = 'complete', updated_at = ${now_ms()} WHERE id = ${j.id}".exec()?
+    Chores.ask(.Rescan)
+    job_reply(j.id, 200)?
+}
+
+priv fn job_reply(id: str, status: u16) -> Reply needs { sql.Db } fails { Refused, sql.Error } { Reply.json_as(status, (job_by_id(id)? ?? fail refused(404, "Transcode job not found")).view()) }
+
+priv fn change_job(r: Request, site: Site) -> Reply
+    needs { Gate, Scans, Chores, Memory, sql.Db, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup } fails { Refused, sql.Error }
+{
+    let parts = r.path[16..].clone().split("/")
+    let j = job_by_id(parts[0])? ?? fail refused(404, "Transcode job not found")
+    let action: str = if parts.len() == 1 { "" } else { parts[1].clone() }
+    if action == "cancel" && r.method is .Post {
+        let n = sql"UPDATE transcode_jobs SET status = 'cancelled', output_size = NULL, error = NULL, updated_at = ${now_ms()} WHERE id = ${j.id} AND status IN ('queued', 'processing')".exec()?
+        if n == 0 { fail refused(409, "Only queued or processing jobs can be cancelled") }
+        // Its worker sees that and cleans up.
+        return job_reply(j.id, 200)?
+    }
+    if !(r.method is .Delete) || (action != "" && action != "original") { fail refused(405, "Method not allowed") }
+    if action == "original" && (j.status != "complete" || j.original_deleted) { fail refused(409, "Original cannot be deleted") }
+    if action == "" && j.original_deleted { fail refused(409, "The optimized copy is now the library copy") }
+    if !Memory.begin(job_key(j.id)) { fail refused(409, "An active worker cannot be removed until it finishes cleanup") }
+    defer Memory.end(job_key(j.id))
+    if action == "original" { return promote(j, site)? }
+    if output_path(j, site) is .Some(path) { std.sys.Fs.remove(path) ?? () }
+    let _ = sql"DELETE FROM transcode_jobs WHERE id = ${j.id}".exec()?
+    Reply.empty(204)
+}
+
+priv fn is_preset(p: str) -> bool { p == "compatibility" || p == "space-saver" }
+
+/// Everything under `/api/transcodes`. The caller has checked for an admin.
+pub fn transcodes_reply(r: Request, site: Site) -> Reply
+    needs { Gate, Scans, Chores, Memory, sql.Db, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup } fails { Refused, sql.Error, std.os.Errno }
+{
+    match (r.method, r.path) {
+        (.Get, "/api/transcodes") => Reply.json([j.view() for j in all_jobs()?]),
+        (.Post, "/api/transcodes") => {
+            let bad = refused(400, "Choose a video and preset")
+            let b = std.json.decode_bytes<JobBody>(r.body) ?? fail bad
+            if !is_preset(b.preset) { fail bad }
+            if all_jobs()?.any({ j => j.source_rel == b.path && j.status != "failed" }) { fail refused(409, "This video already has a transcode job") }
+            Reply.json_as(201, add_jobs([b.path.clone()], b.preset, [], site)?[0].clone())
+        }
+        (.Post, "/api/transcodes/bulk") => {
+            let bad = refused(400, "Choose up to 500 videos and a preset")
+            let b = std.json.decode_bytes<JobsBody>(r.body) ?? fail bad
+            if !is_preset(b.preset) || b.paths.is_empty() || b.paths.len() > 500 { fail bad }
+            let paths: Vec<str> = []
+            for p in b.paths { if !paths.contains(p) { paths.push(p.clone()) } }
+            let taken: Vec<str> = [j.source_rel.clone() for j in all_jobs()? if j.status != "failed" && j.status != "cancelled"]
+            let added = add_jobs(paths, b.preset, taken, site)?
+            if added.is_empty() { fail refused(409, "Every video in this season already has a transcode job") }
+            Reply.json_as(201, added)
+        }
+        _ => if r.path == "/api/transcodes" || r.path == "/api/transcodes/bulk" { fail refused(405, "Method not allowed") } else { change_job(r, site)? },
+    }
+}

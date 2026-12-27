@@ -100,7 +100,7 @@ test "the 26th request in a minute waits for the first to age out" {
 }
 
 /// Work done after the reply.
-pub enum Chore { RefreshMetadata, Rescan }
+pub enum Chore { RefreshMetadata, Rescan, Keyframes(str) }
 
 pub shareable service Chores {
     fn ask(chore: Chore)

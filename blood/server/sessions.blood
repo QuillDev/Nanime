@@ -1,0 +1,264 @@
+/// Who is streaming what. The rules are plain functions over `HlsState`, and `Hls` shares one between threads.
+namespace nanime.server
+
+pub struct HlsSession {
+    pub id: str, pub key: str, pub user: i64, pub folder: str
+    /// Episode time where the playlist's own clock starts.
+    pub start: f64
+    /// "copy", "encode", "passthrough" or "cached".
+    pub mode: str
+    pub input: str, pub audio: Option<AudioTrack>, pub duration: f64, pub codec: str, pub cache: str, pub keyframes: Vec<f64>
+    /// Opened by a player that sends no lease.
+    pub legacy: bool
+    pub leases: Vec<str> = [], pub error: str = "", pub last: i64 = 0, pub claims: i64 = 0
+}
+/// Its playlist spans the whole episode, and its segments are made when asked for.
+pub fn HlsSession.on_demand(s: HlsSession) -> bool { s.mode == "passthrough" || s.mode == "cached" }
+
+@derive(Copy, std.Eq)
+pub enum RunState { Waiting, Live, Ended }
+
+/// One ffmpeg process working for a session. `first` is the segment it starts at and `end` where it stops.
+pub struct HlsRun {
+    pub id: str, pub session: str, pub folder: str, pub args: Vec<str>, pub first: i64, pub end: i64, pub cache: str
+    pub wanted: i64, pub base: Option<i64> = .None, pub stop: bool = false, pub state: RunState = .Waiting, pub ok: bool = false
+}
+pub fn HlsRun.running(r: HlsRun) -> bool { !r.stop && r.state != RunState.Ended }
+
+pub struct Lease { pub user: i64, pub player: str, pub id: str, pub session: str, pub last: i64 }
+pub struct HlsState {
+    pub sessions: Map<str, HlsSession>, pub keys: Map<str, str>, pub runs: Map<str, HlsRun>, pub leases: Map<str, Lease>
+    /// Which lease each player holds.
+    pub owners: Map<str, str>, pub released: Map<str, i64>
+    /// The user of each session that is being opened, and of each that is being closed.
+    pub opening: Vec<i64>, pub closing: Vec<i64>
+}
+pub enum Opening { Yes, Wait, Close(str), No }
+pub struct Freed { pub ok: bool, pub close: Option<str> }
+
+pub fn HlsState.new() -> HlsState { HlsState { sessions: Map.new(), keys: Map.new(), runs: Map.new(), leases: Map.new(), owners: Map.new(), released: Map.new(), opening: [], closing: [] } }
+
+priv const MOST_STREAMS: u64 = 4
+priv const MOST_PER_USER: u64 = 2
+priv const IDLE_AFTER: i64 = 60_000
+priv const WARM_FOR: i64 = 900_000
+
+pub fn owned_key(user: i64, id: str) -> str { "$user\0$id" }
+
+/// Whether it may still be using a processor.
+priv fn HlsState.is_active(s: HlsState, x: HlsSession) -> bool {
+    if x.error != "" { return false }
+    if x.on_demand() { return true }
+    s.runs.values().any({ r => r.session == x.id && r.state != RunState.Ended })
+}
+
+priv fn drop_one(mut list: Vec<i64>, user: i64) { if list.find_index({ u => u == user }) is .Some(i) { let _ = list.swap_remove(i) ?? 0 } }
+
+/// Makes room for one more stream, or says what has to happen first.
+pub fn HlsState.reserve(mut s: HlsState, user: i64, managed: bool, now: i64) -> Opening {
+    let active: Vec<HlsSession> = []
+    for x in s.sessions.values() { if s.is_active(x) { active.push(x.clone()) } }
+    active.sort_by { a, b => std.Ord.cmp(a.last, b.last) }
+    if !managed { for x in active { if x.legacy && x.user == user { return .Close(x.id.clone()) } } }
+    let mine = active.filter({ x => x.user == user }).len() + s.opening.filter({ u => u == user }).len() + s.closing.filter({ u => u == user }).len()
+    if active.len() + s.opening.len() + s.closing.len() < MOST_STREAMS && mine < MOST_PER_USER { s.opening.push(user); return .Yes }
+    if !s.closing.is_empty() { return .Wait }
+    for x in active { if x.on_demand() && x.claims == 0 && x.last <= now - IDLE_AFTER && (mine < MOST_PER_USER || x.user == user) { return .Close(x.id.clone()) } }
+    .No
+}
+
+/// Gives a player's place to `lease`. None when that lease has already ended, else the lease it replaces, or "".
+pub fn HlsState.own(mut s: HlsState, user: i64, player: str, lease: str) -> Option<str> {
+    if s.released.contains(owned_key(user, lease)) { return .None }
+    let owner = owned_key(user, player)
+    let before = s.owners.lookup(owner) ?? ""
+    s.owners.insert(owner, lease.clone())
+    .Some(if before == lease { "" } else { before })
+}
+
+pub fn HlsState.bind(mut s: HlsState, session: str, user: i64, player: str, lease: str, now: i64) -> bool {
+    let key = owned_key(user, lease)
+    if s.released.contains(key) || s.owners.lookup(owned_key(user, player)) != .Some(lease.clone()) { return false }
+    let found = s.sessions.modify(session, { mut x => if !x.leases.contains(key) { x.leases.push(key.clone()) }; x.last = now })
+    if found { s.leases.insert(key, Lease { user, player: player.clone(), id: lease.clone(), session: session.clone(), last: now }) }
+    found
+}
+
+/// Ends a lease. The session closes with its last one.
+pub fn HlsState.release(mut s: HlsState, user: i64, player: str, lease: str, now: i64) -> Freed {
+    let no = Freed { ok: false, close: .None }
+    let key = owned_key(user, lease)
+    let owner = owned_key(user, player)
+    let held = s.leases.lookup(key)
+    if held is .Some(l) && l.player != player { return no }
+    if held.is_none() { for o in s.owners.keys() { if o != owner && s.owners.lookup(o) == .Some(lease.clone()) { return no } } }
+    s.released.insert(key.clone(), now)
+    if s.owners.lookup(owner) == .Some(lease.clone()) { let _ = s.owners.remove(owner) }
+    let .Some(l) = held else { return no }
+    let _ = s.leases.remove(key)
+    let _ = s.sessions.modify(l.session, { mut x => x.leases.retain({ k => k != key }) })
+    let close = s.sessions.lookup(l.session) is .Some(x) && x.leases.is_empty() && x.claims == 0 && !x.legacy
+    Freed { ok: true, close: if close { .Some(l.session.clone()) } else { .None } }
+}
+
+/// Notes that a player is still there. False when this session isn't open to it.
+pub fn HlsState.touch(mut s: HlsState, session: str, user: i64, lease: str, now: i64) -> bool {
+    let .Some(x) = s.sessions.lookup(session) else { return false }
+    if x.user != user { return false }
+    if lease == "" { if !x.legacy { return false } } else {
+        let key = owned_key(user, lease)
+        if !(s.leases.lookup(key) is .Some(l) && l.session == session) { return false }
+        let _ = s.leases.modify(key, { mut l => l.last = now })
+    }
+    let _ = s.sessions.modify(session, { mut m => m.last = now })
+    true
+}
+
+/// Takes a session out. Nobody can find it afterwards, and its place stays taken until `closed`.
+pub fn HlsState.take(mut s: HlsState, id: str) -> Option<HlsSession> {
+    let x = s.sessions.remove(id) ?? return .None
+    if s.keys.lookup(x.key) == .Some(id.clone()) { let _ = s.keys.remove(x.key) }
+    for key in x.leases {
+        let l = s.leases.remove(key) ?? continue
+        let owner = owned_key(l.user, l.player)
+        if s.owners.lookup(owner) == .Some(l.id.clone()) { let _ = s.owners.remove(owner) }
+    }
+    s.closing.push(x.user)
+    for id in s.runs.keys() { let _ = s.runs.modify(id, { mut r => if r.session == x.id { r.stop = true; if r.state == RunState.Waiting { r.state = RunState.Ended } } }) }
+    .Some(x)
+}
+
+/// Ends leases nobody has used, and names the sessions to close. Ones that cost nothing wait out a long pause.
+pub fn HlsState.sweep(mut s: HlsState, now: i64) -> Vec<str> {
+    let limit: Map<str, i64> = Map.new()
+    for x in s.sessions.values() { limit.insert(x.id.clone(), now - if x.on_demand() || !s.is_active(x) { WARM_FOR } else { IDLE_AFTER }) }
+    for l in s.leases.values() { if l.last <= (limit.lookup(l.session) ?? now) { let _ = s.release(l.user, l.player, l.id, now) } }
+    for k in s.released.keys() { if (s.released.lookup(k) ?? 0) <= now - IDLE_AFTER { let _ = s.released.remove(k) } }
+    [x.id.clone() for x in s.sessions.values() if x.leases.is_empty() && x.claims == 0 && x.last <= (limit.lookup(x.id) ?? now)]
+}
+
+priv fn test_session(id: str, user: i64, mode: str, legacy: bool, last: i64) -> HlsSession {
+    HlsSession { id: id.clone(), key: id.clone(), user, folder: "", start: 0.0, mode: mode.clone(), input: "", audio: .None, duration: 9.0, codec: "", cache: "", keyframes: [], legacy, last }
+}
+priv fn test_state(sessions: Vec<HlsSession>) -> HlsState {
+    let s = HlsState.new()
+    for x in sessions {
+        s.keys.insert(x.key.clone(), x.id.clone())
+        s.runs.insert(x.id.clone(), HlsRun { id: x.id.clone(), session: x.id.clone(), folder: "", args: [], first: 0, end: 1, cache: "", wanted: 0, state: .Live })
+        s.sessions.insert(x.id.clone(), x.clone())
+    }
+    s
+}
+
+test "each viewer gets two streams and everyone together four" {
+    let s = test_state([test_session("a", 1, "encode", false, 0)])
+    assert s.reserve(1, true, 0) is .Yes && s.reserve(1, true, 0) is .No
+    assert s.reserve(2, true, 0) is .Yes && s.reserve(3, true, 0) is .Yes && s.reserve(4, true, 0) is .No
+    let _ = s.runs.modify("a", { mut r => r.state = RunState.Ended })
+    assert s.reserve(4, true, 0) is .Yes
+}
+
+test "a full house waits for closing streams, then closes the viewer's oldest idle one" {
+    let s = test_state([test_session("new", 1, "cached", false, 50_000), test_session("old", 1, "cached", false, 30_000), test_session("other", 2, "cached", false, 1000)])
+    s.closing.push(2)
+    assert s.reserve(1, true, 200_000) is .Wait
+    s.closing.clear()
+    assert s.reserve(1, true, 200_000) is .Close(id) && id == "old"
+    assert s.reserve(1, true, 60_000) is .No
+}
+
+test "a player without leases replaces its own last stream" {
+    let s = test_state([test_session("managed", 7, "encode", false, 1), test_session("theirs", 8, "encode", true, 2), test_session("newer", 7, "encode", true, 4), test_session("oldest", 7, "encode", true, 3)])
+    assert s.reserve(7, false, 9) is .Close(id) && id == "oldest"
+}
+
+test "a newer lease ends the older one, and a stream closes with its last lease" {
+    let s = test_state([test_session("a", 1, "encode", false, 0)])
+    assert s.own(1, "p", "one") == .Some("") && s.bind("a", 1, "p", "one", 5)
+    assert s.own(1, "q", "two") == .Some("") && s.bind("a", 1, "q", "two", 5)
+    assert s.own(1, "p", "three") == .Some("one")
+    let first = s.release(1, "p", "one", 6)
+    assert first.ok && first.close.is_none() && !s.touch("a", 1, "one", 7) && s.touch("a", 1, "two", 7) && !s.touch("a", 2, "two", 7)
+    assert s.own(1, "p", "one").is_none() && !s.release(1, "p", "two", 8).ok
+    assert s.release(1, "q", "two", 8).close == .Some("a")
+}
+
+test "a live encoder goes after a minute, and one that costs nothing after fifteen" {
+    let s = test_state([test_session("live", 1, "encode", true, 0), test_session("warm", 2, "cached", true, 0)])
+    assert s.sweep(59_999).is_empty() && s.sweep(60_000) == ["live"] && s.sweep(900_000).len() == 2
+}
+
+pub shareable service Hls {
+    fn reserve(user: i64, managed: bool, now: i64) -> Opening
+    fn opened(user: i64)
+    fn put(s: HlsSession)
+    fn find(id: str) -> Option<HlsSession>
+    fn by_key(key: str) -> Option<HlsSession>
+    fn hold(id: str, by: i64) -> bool
+    fn own(user: i64, player: str, lease: str) -> Option<str>
+    fn owns(user: i64, player: str, lease: str) -> bool
+    fn disown(user: i64, player: str, lease: str)
+    fn bind(session: str, user: i64, player: str, lease: str, now: i64) -> bool
+    fn release(user: i64, player: str, lease: str, now: i64) -> Freed
+    fn touch(session: str, user: i64, lease: str, now: i64) -> bool
+    fn take(id: str) -> Option<HlsSession>
+    fn closed(s: HlsSession)
+    fn sweep(now: i64) -> Vec<str>
+    fn ids() -> Vec<str>
+    fn add_run(r: HlsRun)
+    fn run(id: str) -> Option<HlsRun>
+    fn runs_of(session: str) -> Vec<HlsRun>
+    fn runs_into(cache: str) -> Vec<HlsRun>
+    fn want(id: str, index: i64)
+    fn set_base(id: str, base: i64)
+    fn stop_run(id: str)
+    /// Waits for a run to start. None once the server is stopping.
+    fn next_run() -> Option<str>
+    fn begin_run(id: str) -> bool
+    /// `why` is set when it failed on its own, which ends its session's stream.
+    fn end_run(id: str, ok: bool, why: str)
+    fn close()
+}
+
+pub layer Hls.Memory(line: std.sync.Channel<str>): Hls {
+    let state: std.sync.Mutex<HlsState> = std.sync.Mutex.new(HlsState.new())
+
+    fn reserve(user: i64, managed: bool, now: i64) -> Opening { state.with { mut s => s.reserve(user, managed, now) } }
+    fn opened(user: i64) { state.with { mut s => drop_one(mut s.opening, user) } }
+    fn put(s: HlsSession) { state.with { mut t => t.keys.insert(s.key.clone(), s.id.clone()); t.sessions.insert(s.id.clone(), s.clone()) } }
+    fn find(id: str) -> Option<HlsSession> { state.with { mut s => s.sessions.lookup(id) } }
+    fn by_key(key: str) -> Option<HlsSession> { state.with { mut s => match s.keys.lookup(key) { .Some(id) => s.sessions.lookup(id), .None => Option<HlsSession>.None } } }
+    fn hold(id: str, by: i64) -> bool { state.with { mut s => s.sessions.modify(id, { mut x => x.claims += by }) } }
+    fn own(user: i64, player: str, lease: str) -> Option<str> { state.with { mut s => s.own(user, player, lease) } }
+    fn owns(user: i64, player: str, lease: str) -> bool { state.with { mut s => s.owners.lookup(owned_key(user, player)) == Option<str>.Some(lease.clone()) } }
+    fn disown(user: i64, player: str, lease: str) { state.with { mut s => if s.owners.lookup(owned_key(user, player)) == Option<str>.Some(lease.clone()) { let _ = s.owners.remove(owned_key(user, player)) } } }
+    fn bind(session: str, user: i64, player: str, lease: str, now: i64) -> bool { state.with { mut s => s.bind(session, user, player, lease, now) } }
+    fn release(user: i64, player: str, lease: str, now: i64) -> Freed { state.with { mut s => s.release(user, player, lease, now) } }
+    fn touch(session: str, user: i64, lease: str, now: i64) -> bool { state.with { mut s => s.touch(session, user, lease, now) } }
+    fn take(id: str) -> Option<HlsSession> { state.with { mut s => s.take(id) } }
+    fn closed(s: HlsSession) { state.with { mut t => drop_one(mut t.closing, s.user); for id in t.runs.keys() { if t.runs.lookup(id) is .Some(r) && r.session == s.id { let _ = t.runs.remove(id) } } } }
+    fn sweep(now: i64) -> Vec<str> { state.with { mut s => s.sweep(now) } }
+    fn ids() -> Vec<str> { state.with { mut s => s.sessions.keys() } }
+    fn add_run(r: HlsRun) { state.with { mut s => s.runs.insert(r.id.clone(), r.clone()) }; let _ = line.send(r.id.clone()) }
+    fn run(id: str) -> Option<HlsRun> { state.with { mut s => s.runs.lookup(id) } }
+    fn runs_of(session: str) -> Vec<HlsRun> { state.with { mut s => s.runs.values().filter({ r => r.session == session }) } }
+    fn runs_into(cache: str) -> Vec<HlsRun> { state.with { mut s => s.runs.values().filter({ r => r.cache == cache }) } }
+    fn want(id: str, index: i64) { state.with { mut s => let _ = s.runs.modify(id, { mut r => r.wanted = std.num.max(r.wanted, index) }) } }
+    fn set_base(id: str, base: i64) { state.with { mut s => let _ = s.runs.modify(id, { mut r => r.base = .Some(base) }) } }
+    fn stop_run(id: str) { state.with { mut s => let _ = s.runs.modify(id, { mut r => r.stop = true; if r.state == RunState.Waiting { r.state = RunState.Ended } }) } }
+    fn next_run() -> Option<str> { (try line.recv()).ok() }
+    fn begin_run(id: str) -> bool {
+        state.with { mut s =>
+            let go = false
+            let _ = s.runs.modify(id, { mut r => if r.state == RunState.Waiting && !r.stop { r.state = RunState.Live; go = true } })
+            go
+        }
+    }
+    fn end_run(id: str, ok: bool, why: str) {
+        state.with { mut s =>
+            let _ = s.runs.modify(id, { mut r => r.state = RunState.Ended; r.ok = ok })
+            if why != "" && s.runs.lookup(id) is .Some(r) && !r.stop { let _ = s.sessions.modify(r.session, { mut x => x.error = why.clone() }) }
+        }
+    }
+    fn close() { line.close() }
+}
