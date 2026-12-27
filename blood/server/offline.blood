@@ -1,0 +1,120 @@
+/// Copies of episodes that devices keep: the file itself when it plays anywhere, else an MP4 made once.
+namespace nanime.server
+
+@derive(sql.Row)
+priv struct CopyRow { id: str, source_rel: str, source_size: i64, source_modified_at: f64, audio_index: i64, direct: bool, output_name: Option<str>, status: str, progress: f64, speed: f64, duration: f64, size_bytes: Option<i64>, mime_type: str, error: Option<str>, created_at: i64, updated_at: i64 }
+priv const COPY: str = "id, source_rel, source_size, source_modified_at, audio_index, direct, output_name, status, progress, speed, duration, size_bytes, mime_type, error, created_at, updated_at"
+
+@derive(std.Json)
+priv struct CopyView {
+    id: str, path: str, status: str, progress: f64, speed: f64
+    @std.Json(rename: "sourceSizeBytes") source_size: i64
+    @std.Json(rename: "sizeBytes") size: Option<i64>
+    duration: f64
+    @std.Json(rename: "mimeType") kind: str
+    @std.Json(rename: "mediaUrl") url: Option<str>
+    error: Option<str>
+    @std.Json(rename: "createdAt") created_at: i64
+    @std.Json(rename: "updatedAt") updated_at: i64
+}
+@derive(std.Json)
+priv struct CopyBody { path: str, @std.Json(rename: "audioIndex", default: true) audio: Option<i64> }
+
+priv fn copy_by_id(id: str) -> Option<CopyRow> needs { sql.Db } fails { sql.Error } { sql"SELECT ${sql.frag(COPY)} FROM offline_media_artifacts WHERE id = $id".query_opt<CopyRow>()? }
+
+priv fn CopyRow.reply(c: CopyRow, status: u16) -> Reply {
+    let url: Option<str> = if c.status == "ready" { .Some("/offline-media/${c.id}/media") } else { .None }
+    Reply.json_as(status, CopyView { id: c.id.clone(), path: c.source_rel.clone(), status: c.status.clone(), progress: c.progress, speed: c.speed, source_size: c.source_size, size: c.size_bytes, duration: c.duration, kind: c.mime_type.clone(), url, error: c.error.clone(), created_at: c.created_at, updated_at: c.updated_at }).with("cache-control", "no-store")
+}
+
+priv fn copy_path(c: CopyRow, site: Site) -> Option<str> { if c.output_name == .Some("${c.id}.mp4") { .Some("${site.media_root}/.nanime-offline/${c.id}.mp4") } else { .None } }
+
+/// The video a copy was made from, if it hasn't changed since.
+priv fn copied_video(c: CopyRow, site: Site) -> Option<str> needs { std.sys.Fs } {
+    let abs = safe_path(site, c.source_rel) ?? return .None
+    let st = std.sys.Fs.stat(abs) ?? return .None
+    if st.len.to_i64() == c.source_size && mtime_ms(st) == c.source_modified_at { .Some(abs) } else { .None }
+}
+
+priv fn prepare_copy(r: Request, user: User, site: Site) -> Reply needs { Gate, Memory, sql.Db, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process } fails { Refused, sql.Error, std.os.Errno } {
+    let bad = refused(400, "Choose valid media and audio")
+    let b = std.json.decode_bytes<CopyBody>(r.body) ?? fail bad
+    if b.path == "" || (b.audio ?? 0) < 0 { fail bad }
+    let claim = claim_paths([b.path.clone()], true)?
+    defer Gate.release(claim)
+    let found = resolve_existing(site.media_root, b.path)?
+    if !(found.stat.kind is .File) || !is_video(b.path) { fail refused(404, "Video format is not supported for offline playback") }
+    let tracks = audio_tracks(found.abs)
+    let usual = choose_audio(tracks, .None, .None, .None)?
+    let picked = choose_audio(tracks, b.audio, audio_choice_for(user.id, b.path)?, user.audio)?
+    let index: i64 = match picked { .Some(t) => t.index, .None => -1 }
+    // The file itself always plays its usual track.
+    let direct = plays_directly(b.path) && index == (match usual { .Some(t) => t.index, .None => -1 })
+    let duration = duration_of(found.abs)
+    let now = std.sys.Fs.stat(found.abs) ?? fail refused(409, "Source media changed during setup. Try again.")
+    if now.inode != found.stat.inode || now.len != found.stat.len || now.modified != found.stat.modified { fail refused(409, "Source media changed during setup. Try again.") }
+    let size = now.len.to_i64()
+    let id = uuid_from(std.sys.Random.bytes(16)?)
+    let at = now_ms()
+    let output: Option<str> = if direct { .None } else { .Some("$id.mp4") }
+    let ready: Option<i64> = if direct { .Some(size) } else { .None }
+    let _ = sql"INSERT INTO offline_media_artifacts (id, source_rel, source_size, source_modified_at, audio_index, direct, output_name, status, progress, duration, size_bytes, mime_type, created_at, updated_at) VALUES ($id, ${b.path}, $size, ${mtime_ms(now)}, $index, $direct, $output, ${if direct { "ready" } else { "queued" }}, ${if direct { 1.0f64 } else { 0.0f64 }}, $duration, $ready, ${if direct { video_type(b.path) } else { "video/mp4" }}, $at, $at) ON CONFLICT DO NOTHING".exec()?
+    let find = sql"SELECT ${sql.frag(COPY)} FROM offline_media_artifacts WHERE source_rel = ${b.path} AND source_size = $size AND source_modified_at = ${mtime_ms(now)} AND audio_index = $index"
+    let c = find.query_opt<CopyRow>()? ?? fail refused(500, "Server error")
+    let lost = c.status == "ready" && !c.direct && !(copy_path(c, site) is .Some(p) && is_file(p))
+    if c.status == "failed" || lost {
+        let _ = sql"UPDATE offline_media_artifacts SET status = 'queued', progress = 0, speed = 0, size_bytes = NULL, error = NULL, updated_at = $at WHERE id = ${c.id}".exec()?
+        c = copy_by_id(c.id)? ?? fail refused(500, "Server error")
+    }
+    c.reply(if c.status == "ready" { 200 } else { 202 })
+}
+
+priv fn make_copy(c: CopyRow, site: Site) needs { Chores, Memory, sql.Db, std.sys.Fs, std.sys.Clock, std.sys.Process } fails { Refused, sql.Error } {
+    let source = copied_video(c, site) ?? fail refused(409, "Source media changed before preparation completed")
+    let output = copy_path(c, site) ?? fail refused(500, "Offline media preparation failed")
+    std.sys.Fs.make_dir_all("${site.media_root}/.nanime-offline") ?? fail refused(500, "Offline storage is unavailable")
+    let half = "$output.part.mp4"
+    defer { std.sys.Fs.remove(half) ?? () }
+    let all: Vec<str> = ["ffmpeg", "-nostdin", "-hide_banner", "-loglevel", "error", "-progress", "pipe:1", "-nostats", "-y", "-i", source, "-map", "0:v:0"]
+    if c.audio_index >= 0 { all.append_cloned(["-map", "0:${c.audio_index}", "-c:a", "aac", "-ac", "2", "-b:a", "160k"]) }
+    all.append_cloned(["-c:v", "libx264", "-preset", "veryfast", "-crf", "23", "-pix_fmt", "yuv420p", "-sn", "-dn", "-movflags", "+faststart", half.clone()])
+    if !run_encoder("offline_media_artifacts", c.id, "preparing", all, c.duration)? { return }
+    if !has_bytes(half) || (c.duration > 0.0 && !is_whole_copy(half, c.duration)) { fail refused(500, "Offline media validation failed") }
+    std.sys.Fs.rename(half, output) ?? fail refused(500, "Offline media preparation failed")
+    let size: i64 = match (try std.sys.Fs.stat(output)) { .Ok(st) => st.len.to_i64(), .Err(_) => 0 }
+    let _ = sql"UPDATE offline_media_artifacts SET status = 'ready', progress = 1, speed = 0, size_bytes = $size, duration = ${duration_of(output)}, updated_at = ${now_ms()} WHERE id = ${c.id}".exec()?
+}
+
+/// The thread that makes offline copies, one at a time.
+pub fn run_offline(site: Site) needs { nako_sqlite.C, Chores, Memory, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Stdio } {
+    try {
+        provide { nako_sqlite.Open(site.database) } {
+            while !Chores.stopping() {
+                let next = sql"SELECT ${sql.frag(COPY)} FROM offline_media_artifacts WHERE status = 'queued' ORDER BY created_at LIMIT 1".query_opt<CopyRow>()?
+                let .Some(c) = next else { std.sys.Clock.sleep(std.time.millis(250)); continue }
+                let _ = sql"UPDATE offline_media_artifacts SET status = 'preparing', progress = 0, speed = 0, error = NULL, updated_at = ${now_ms()} WHERE id = ${c.id}".exec()?
+                let why: Option<str> = try { make_copy(c, site)?; .None } catch { Refused { why, .. } => .Some(why), _ => .Some("Offline media preparation failed") }
+                if why is .Some(w) { let _ = sql"UPDATE offline_media_artifacts SET status = 'failed', progress = 0, speed = 0, error = ${w[..w.floor_char_boundary(std.num.min(w.len(), 500))].clone()}, updated_at = ${now_ms()} WHERE id = ${c.id}".exec()? }
+            }
+        }
+    } catch { _ => std.sys.Stdio.eprintln("nanime: the offline thread lost the database") }
+}
+
+/// `/api/offline-media` makes and describes copies. `/offline-media/<id>/media` sends one.
+pub fn offline_reply(r: Request, user: User, site: Site) -> Reply needs { Gate, Memory, sql.Db, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process } fails { Refused, sql.Error, std.os.Errno } {
+    let missing = refused(404, "Not found")
+    let not_allowed = refused(405, "Method not allowed")
+    if r.path == "/api/offline-media" { if r.method is .Post { return prepare_copy(r, user, site)? }; fail not_allowed }
+    if r.path.starts_with("/api/offline-media/") {
+        if !(r.method is .Get) { fail not_allowed }
+        return (copy_by_id(r.path[19..].clone())? ?? fail missing).reply(200)
+    }
+    if !r.path.ends_with("/media") || r.path.len() != 57 { fail missing }
+    if !(r.method is .Get | .Head) { fail not_allowed }
+    let c = copy_by_id(r.path[15..51].clone())? ?? fail missing
+    if c.status != "ready" { fail missing }
+    let source = copied_video(c, site) ?? fail refused(409, "Source media changed")
+    let path = if c.direct { source } else { copy_path(c, site) ?? fail refused(404, "Offline media unavailable") }
+    if !is_file(path) { fail refused(404, "Offline media unavailable") }
+    ranged_reply(r, path, c.mime_type, "\"offline-${c.id}\"", "private, max-age=31536000, immutable")?
+}

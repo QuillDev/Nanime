@@ -38,6 +38,7 @@ priv fn route(r: Request, site: Site) -> Reply needs { C, sql.Db, std.sys.Fs, st
         if !user.is_admin { fail refused(403, "Forbidden") }
         return admin_reply(r, user, site)?
     }
+    if under(r.path, "/api/offline-media") || r.path.starts_with("/offline-media/") { return offline_reply(r, user, site)? }
     if r.path == "/api/playback-readiness" && r.method is .Post { return readiness_reply(r, site)? }
     if r.path == "/api/hls/release" && r.method is .Post { return release_reply(r, user)? }
     if under(r.path, "/api/transcodes") {
