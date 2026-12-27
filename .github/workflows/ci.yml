@@ -30,20 +30,17 @@ jobs:
         run: bun audit
       - name: Run quality gate
         run: bun run check
-      - name: Install media tools and the WebAssembly linker
-        run: sudo apt-get update && sudo apt-get install --yes ffmpeg lld
-      - name: Run unit tests
-        run: bun test
-        env:
-          NANIME_ADMIN_SETUP_TOKEN: nanime-ci-test-token-with-thirty-two-characters
-          NANIME_DATABASE: /tmp/nanime-ci-tests.sqlite
+      - name: Install media tools, the WebAssembly linker and OpenSSL
+        run: sudo apt-get update && sudo apt-get install --yes clang ffmpeg lld libssl-dev
       - name: Install Blood
         run: .github/install-blood.sh
-      - name: Check and test the shared app
+      - name: Build production bundle and server
+        run: bun run build
+      - name: Check and test Blood
         working-directory: blood
         run: |
-          blood pkg fetch
           blood check --all-errors
           blood test nanime
-      - name: Build production bundle
-        run: bun run build
+          blood test server
+      - name: Run route tests
+        run: bun test tests

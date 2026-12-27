@@ -75,7 +75,7 @@
   },
   "overrides": [
     {
-      "files": ["server/**/*.ts", "vite.config.ts"],
+      "files": ["tests/**/*.ts", "vite.config.ts"],
       "env": { "browser": false, "node": true },
       "rules": {
         "import/no-nodejs-modules": "off",

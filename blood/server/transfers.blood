@@ -95,7 +95,7 @@ pub fn queue_files(jobs: Vec<FileJob>, site: Site) needs { Transfers, Gate, sql.
     let saved = try sql.tx_write({ tx => provide { sql.InTx(tx.id()) } {
         for j in jobs { let _ = sql"INSERT INTO download_jobs (id, show_folder, file_name, url, headers, format, state, added_at, source_id, episode_url) VALUES (${j.id}, ${j.show_folder}, ${j.file_name}, ${j.url}, ${j.headers}, ${j.format}, 'queued', ${j.added_at}, ${j.source_id}, ${j.episode_url})".exec()? }
     } })
-    if saved is .Err(e) { for j in jobs { give_up_claim(j.id) }; fail e.clone() }
+    if saved is .Err(e) { for j in jobs { give_up_claim(j.id) }; fail e }
 }
 
 /// Stops a running download and waits briefly, so what it reports next is final.

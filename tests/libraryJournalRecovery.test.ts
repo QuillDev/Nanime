@@ -52,7 +52,8 @@ async function startupRecovery(name: string, steps?: readonly object[], progress
 /** Whether the server refuses to touch `path` because it waits for recovery. */
 async function awaitsRecovery(name: string, path: string): Promise<boolean> {
   const response = await servers.get(name)?.request("/api/media/delete", { method: "POST", json: { paths: [path] } });
-  return response?.status === 423 && (await response.text()).includes("needs recovery");
+  const text = await response?.text() ?? "";
+  return response?.status === 423 && text.includes("needs recovery");
 }
 
 async function library(name: string, files: Readonly<Record<string, string>>): Promise<string> {

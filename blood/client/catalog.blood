@@ -1,4 +1,4 @@
-/// Groups files into shows, seasons and episodes. Folder names must read the same way as shared/folderIdentity.ts.
+/// Groups files into shows, seasons and episodes. Folder names must read the same way as blood/server/shows.blood.
 namespace nanime
 
 @derive(std.Json) @std.Json(rename_all: "camelCase")

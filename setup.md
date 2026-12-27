@@ -5,8 +5,9 @@ with Git available.
 
 ## Requirements
 
-- [Bun](https://bun.sh/) 1.4.0
-- [Blood](https://github.com/anomalyco/blood/releases/tag/v0.0.24) 0.0.24 in `~/.blood/toolchains/v0.0.24` (or set `BLOOD` to its executable), Clang and `wasm-ld`
+- Linux on x86-64 (AVX2)
+- [Bun](https://bun.sh/) 1.4.0, to build
+- [Blood](https://github.com/anomalyco/blood/releases/tag/v0.0.24) 0.0.24 in `~/.blood/toolchains/v0.0.24` (or set `BLOOD` to its executable), Clang, `wasm-ld` and OpenSSL 3 development files (`libssl-dev`)
 - `ffmpeg` and `ffprobe` on `PATH`
 - A directory containing your media
 
@@ -41,7 +42,7 @@ Open `.env` and set these values:
 Generate the setup token with:
 
 ```sh
-bun -e 'import { randomBytes } from "node:crypto"; console.log(randomBytes(32).toString("hex"))'
+openssl rand -hex 32
 ```
 
 The database directory must exist and be writable by the account running
@@ -83,7 +84,8 @@ bun run build
 bun run start
 ```
 
-Bun loads `.env` automatically. Nanime serves the built web app and API from
+`bun run start` loads `.env` and runs `build/nanime-server` from the repository.
+To run the server without Bun, set those variables yourself. Nanime serves the built web app and API from
 the configured host and port.
 
 Use a process manager to keep `bun run start` running and restart it after

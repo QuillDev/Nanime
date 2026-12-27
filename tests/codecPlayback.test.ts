@@ -144,12 +144,14 @@ test("an AV1 client gets av01 video with browser-safe audio, starting on a keyfr
   expect(probed.first.keyframe).toBe(true);
 }, 30_000);
 
+/** How often the server has read the HEVC episode's keyframes. */
+async function reads(): Promise<number> {
+  const log = await Bun.file(probeLog).text();
+  return log.split("\n").filter((line) => line.includes("packet=pts_time,flags") && line.includes("hevc-10bit.mkv")).length;
+}
+
 test("probed keyframes survive a restart without reading the episode again", async () => {
   await playlist({ path: HEVC, hevc: "1" });
-  const reads = async (): Promise<number> => {
-    const log = await Bun.file(probeLog).text();
-    return log.split("\n").filter((line) => line.includes("packet=pts_time,flags") && line.includes("hevc-10bit.mkv")).length;
-  };
   const before = await reads();
   expect(before).toBeGreaterThan(0);
   await target().restart();
