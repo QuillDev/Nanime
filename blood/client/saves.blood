@@ -1,4 +1,4 @@
-/// Saving where an episode is. Unsent saves stay in the browser, in the same form the Rune client keeps them.
+/// Saving where an episode is. Unsent saves stay in the browser until confirmed.
 namespace nanime
 
 /// One save as the server takes it.

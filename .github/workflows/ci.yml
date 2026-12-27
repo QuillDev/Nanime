@@ -18,6 +18,8 @@ jobs:
     steps:
       - name: Check out source
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          submodules: recursive
       - name: Install Bun
         uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
         with:
@@ -28,35 +30,20 @@ jobs:
         run: bun audit
       - name: Run quality gate
         run: bun run check
-      - name: Install tools for real media regression tests
-        run: sudo apt-get update && sudo apt-get install --yes ffmpeg
+      - name: Install media tools and the WebAssembly linker
+        run: sudo apt-get update && sudo apt-get install --yes ffmpeg lld
       - name: Run unit tests
         run: bun test
         env:
           NANIME_ADMIN_SETUP_TOKEN: nanime-ci-test-token-with-thirty-two-characters
           NANIME_DATABASE: /tmp/nanime-ci-tests.sqlite
-      - name: Install Rust wasm target
-        working-directory: clients
-        run: rustup target add wasm32-unknown-unknown
-      - name: Cache Cargo and wasm-bindgen
-        uses: actions/cache@v4
-        with:
-          path: |
-            ~/.cargo/bin/wasm-bindgen
-            ~/.cargo/registry/index
-            ~/.cargo/registry/cache
-            ~/.cargo/git/db
-            clients/target
-          key: ${{ runner.os }}-rune-${{ hashFiles('clients/Cargo.lock') }}-wb-0.2.130
-          restore-keys: |
-            ${{ runner.os }}-rune-
-      - name: Install wasm-bindgen-cli 0.2.130
+      - name: Install Blood
+        run: .github/install-blood.sh
+      - name: Check and test the shared app
+        working-directory: blood
         run: |
-          if ! command -v wasm-bindgen >/dev/null 2>&1 || [[ "$(wasm-bindgen --version)" != "wasm-bindgen 0.2.130" ]]; then
-            cargo install wasm-bindgen-cli --version 0.2.130 --locked --force
-          fi
-      - name: Check Rust formatting
-        working-directory: clients
-        run: cargo fmt --check
+          blood pkg fetch
+          blood check --all-errors
+          blood test nanime
       - name: Build production bundle
         run: bun run build

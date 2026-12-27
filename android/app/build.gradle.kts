@@ -9,24 +9,7 @@ val releaseVersionCode = providers.environmentVariable("NANIME_ANDROID_VERSION_C
 // The release tag (android-v1.2.3) names the version; local builds are 0.0.0.
 val releaseVersionName = providers.environmentVariable("NANIME_ANDROID_VERSION_NAME").orElse("0.0.0").get()
 val keystorePath = providers.environmentVariable("NANIME_ANDROID_KEYSTORE").orNull
-val requestedAbi = providers.gradleProperty("abi").orNull
-
-// Resolve Rune's locked Android Kotlin host from Cargo metadata when -PruneSources is not passed.
-val runeSources = providers.gradleProperty("runeSources").orElse(
-    providers.exec {
-        workingDir = rootProject.projectDir.resolve("../clients")
-        commandLine("cargo", "metadata", "--locked", "--format-version", "1")
-    }.standardOutput.asText.map { metadata ->
-        val root = groovy.json.JsonSlurper().parseText(metadata) as Map<*, *>
-        val packages = root["packages"] as List<*>
-        val manifest = packages
-            .filterIsInstance<Map<*, *>>()
-            .firstOrNull { it["name"] == "rune" }
-            ?.get("manifest_path") as? String
-            ?: error("Could not locate the locked rune crate in clients/Cargo.lock. Pass -PruneSources=<path>.")
-        file(manifest).parentFile.resolve("android/src/main/java").absolutePath
-    },
-).get()
+val debugAbi = providers.gradleProperty("nanimeAbi").getOrElse("arm64-v8a")
 
 android {
     namespace = "dev.nanime.android"
@@ -34,13 +17,10 @@ android {
 
     defaultConfig {
         applicationId = "dev.nanime.android"
-        minSdk = 29
+        minSdk = 30
         targetSdk = 37
         versionCode = releaseVersionCode
         versionName = releaseVersionName
-        if (!requestedAbi.isNullOrBlank()) {
-            ndk { abiFilters += requestedAbi }
-        }
     }
 
     buildFeatures {
@@ -60,28 +40,27 @@ android {
 
     buildTypes {
         release {
+            ndk { abiFilters += setOf("arm64-v8a", "armeabi-v7a") }
             isMinifyEnabled = true
             isShrinkResources = true
             proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")
             signingConfig = signingConfigs.findByName("release")
         }
         debug {
+            ndk { abiFilters += debugAbi }
             applicationIdSuffix = ".debug"
         }
     }
 
     sourceSets {
         named("main") {
-            kotlin.directories.add(runeSources)
-            assets.directories.add("../../clients/assets/startup")
+            java.directories.add("../../blood/nako-native/android-view/src")
+            java.directories.add("../../blood/nako-native/platform/android/stream/src")
+            jniLibs.directories.add("../../blood/android/build/lib")
+            assets.directories.add("../../blood/assets/startup")
+            assets.directories.add("../../blood/android/fonts")
         }
-        named("debug") {
-            jniLibs.directories.add("build/native/debug")
-            assets.directories.add("build/sample")
-        }
-        named("release") {
-            jniLibs.directories.add("build/native/release")
-        }
+        named("debug") { assets.directories.add("build/sample") }
     }
 
     compileOptions {
@@ -95,14 +74,31 @@ kotlin {
 }
 
 dependencies {
+    implementation(libs.androidx.activity)
     implementation(libs.androidx.core.ktx)
     implementation(libs.androidx.media3.exoplayer)
     implementation(libs.androidx.media3.exoplayer.hls)
     implementation(libs.androidx.media3.datasource.okhttp)
     implementation(libs.okhttp)
+    implementation(libs.ass.kt)
     implementation(libs.kotlinx.coroutines.android)
     implementation(libs.kotlinx.serialization.json)
 
     testImplementation(libs.junit)
     testImplementation(libs.okhttp.mockwebserver)
 }
+
+// A missing ABI would otherwise produce a valid APK that can't start on some TVs.
+val checkReleaseLibraries = tasks.register("checkReleaseLibraries") {
+    val lib = project.file("../../blood/android/build/lib")
+    doLast {
+        for (abi in listOf("arm64-v8a", "armeabi-v7a")) {
+            for (name in listOf("libnako_host.so", "libnako_native.so")) {
+                check(lib.resolve("$abi/$name").length() > 0) {
+                    "Missing $abi/$name. Run android/build.sh --release --native-only first."
+                }
+            }
+        }
+    }
+}
+tasks.matching { it.name == "preReleaseBuild" }.configureEach { dependsOn(checkReleaseLibraries) }

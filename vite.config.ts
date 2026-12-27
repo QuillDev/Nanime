@@ -1,30 +1,28 @@
 import { defineConfig } from "vite";
 import { fileURLToPath, URL } from "node:url";
 
-// Build the Rune web client into root `dist/` with root-safe asset URLs so
-// nested routes (/shows/..., /admin, /profile, /link, /login) load cleanly.
-export default defineConfig({
-  root: fileURLToPath(new URL("clients/web", import.meta.url)),
+const here = (path: string): string => fileURLToPath(new URL(path, import.meta.url));
+const modules = { "nako-window": "/native.js", "nako-stream": "/stream.js" };
+
+export default defineConfig(({ command }) => ({
+  root: here("blood/web/page"),
   base: "/",
-  publicDir: fileURLToPath(new URL("public", import.meta.url)),
+  publicDir: here("blood/web/generated"),
   resolve: {
     alias: [
       { find: /^hls\.js$/u, replacement: "hls.js/light" },
+      ...(command === "serve" ? Object.entries(modules).map(([find, path]) => ({ find, replacement: here(`blood/web/generated${path}`) })) : []),
     ],
   },
+  worker: { format: "es" },
   server: {
     proxy: {
-      "/api": "http://127.0.0.1:8096",
-      "/stream": "http://127.0.0.1:8096",
-      "/offline-media": "http://127.0.0.1:8096",
-      "/thumbnail": "http://127.0.0.1:8096",
-      "/trickplay": "http://127.0.0.1:8096",
-      "/subtitle": "http://127.0.0.1:8096",
-      "/hls": "http://127.0.0.1:8096",
+      "^/(?:api|stream|offline-media|thumbnail|trickplay|subtitle|hls)(?:/|\\?|$)": "http://127.0.0.1:18096",
     },
   },
   build: {
-    outDir: fileURLToPath(new URL("dist", import.meta.url)),
+    outDir: here("dist"),
     emptyOutDir: true,
+    rolldownOptions: { external: Object.keys(modules), output: { paths: modules } },
   },
-});
+}));

@@ -1,5 +1,5 @@
 import { createWindow } from "nako-window";
-import { startup } from "../../../clients/web/startup.ts";
+import { startup } from "./startup.ts";
 import { openApp, type App, type Exports, type Reply } from "./app.ts";
 import { arrival } from "./arrival.ts";
 import { crop } from "./art.ts";

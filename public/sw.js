@@ -1,5 +1,5 @@
 // Migrating service worker: retires the legacy React app-shell cache without
-// touching IndexedDB offline data, then unregisters so installed PWAs load Rune.
+// touching IndexedDB offline data, then unregisters so installed PWAs load the current client.
 const LEGACY_CACHE_PREFIX = "nanime-app-";
 
 globalThis.addEventListener("install", (event) => {

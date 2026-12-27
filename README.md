@@ -90,20 +90,21 @@ files as well.
 
 ## Android app
 
-`android/` builds the shared Rust/Rune UI (`clients/src/`) natively over Media3
-ExoPlayer for both Android phones and Android TV in a single APK (`arm64-v8a`
-and `armeabi-v7a`). Enter your server address on the sign-in screen once; the
-app remembers your server and session across restarts.
+The web and Android apps share the Blood UI in `blood/client/`. `android/` runs
+it over Media3 ExoPlayer on phones and Android TV. Enter your server address on
+the sign-in screen once; the app remembers it and your session across restarts.
 
-APKs are only built for releases. Publish a GitHub release tagged
-`android-v<version>` (e.g. `gh release create android-v0.4.0 --generate-notes`)
-and CI builds the native Rune libraries and attaches the signed `nanime.apk` to
-it. PRs that touch `android/` or `clients/` verify Rust cross-compilation, unit
-tests, and lint. When the server publishes that APK (see
-[DEPLOYMENT.md](DEPLOYMENT.md)), installed apps download and install it
-themselves after the user allows Nanime to install updates once. Build locally
-with `cd android && ./build.sh` (JDK 21, the Android SDK/NDK, and the Rust
-Android targets required).
+After the [web setup](setup.md), local Android builds need Linux x86-64, JDK 21,
+Android SDK 37 and NDK 29. `android/build.sh` builds an arm64 debug APK. Add
+`--sample` for the synthetic clip or `--armv7` for 32-bit ARM. `--release` builds
+one APK for both architectures (Android 11+). Stock Blood 0.0.24 lacks the TV
+target, so the build applies `patches/blood-0.0.24-armv7.patch` to a temporary
+copy of that release. It leaves the installed compiler unchanged.
+
+PRs build an unsigned APK and run unit tests and lint. Publishing a GitHub
+release tagged `android-v<version>` builds and attaches the signed `nanime.apk`.
+Once the server [publishes it](DEPLOYMENT.md), installed apps can update after
+the user allows Nanime to install updates once.
 
 The same APK runs on Android TV, where it shows up in the launcher row and is
 driven by the remote: arrows move between items, OK opens them, and Back closes

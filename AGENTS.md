@@ -1,7 +1,7 @@
 # Nanime agent guide
 
 Nanime is a self-hosted, local-first anime library and streaming app for desktop,
-mobile browsers, and Android. Bun/Elysia serves a Rune (Rust/WebAssembly) web
+mobile browsers, and Android. Bun/Elysia serves a Blood WebAssembly web
 client, local media, and SQLite state. Optional integrations include AniList and
 qBittorrent. AniList and TVmaze supply metadata.
 
@@ -19,15 +19,15 @@ qBittorrent. AniList and TVmaze supply metadata.
   Production code must not depend on a machine-specific executable location.
 - Treat `dist/` as generated output and never edit or commit it. Edit static PWA
   assets and the migrating service worker in `public/`; `bun run build` compiles
-  the Rune WebAssembly client and Vite bundle into `dist/`.
+  the Blood WebAssembly client and Vite bundle into `dist/`.
 - Keep the server loopback-bound by default. Public deployments require a TLS
   reverse proxy, an exact `NANIME_PUBLIC_ORIGIN`, secure cookies, and explicitly
   trusted proxy handling.
 
 ## Architecture and state
 
-- The web and native clients share Rust/Rune UI in `clients/src/`, with browser
-  media/HLS/upload glue in `clients/web/`. Keep shared server/client contracts in
+- The web and native clients share Blood UI in `blood/client/`, with browser
+  media/HLS/upload glue in `blood/web/page/`. Keep shared server/client contracts in
   `shared/`.
 - SQLite is the canonical server-side state. Put schema creation and compatible
   migrations in `server/database.ts`; existing installations must survive a
@@ -79,46 +79,36 @@ qBittorrent. AniList and TVmaze supply metadata.
 
 ## Android app
 
-`android/` hosts the shared Rust/Rune UI (`clients/src/`) over a native Media3
+`android/` hosts the shared Blood UI (`blood/client/`) over a native Media3
 ExoPlayer surface for both Android phones and Android TV in one APK
 (`dev.nanime.android`). Keep platform code in `android/` limited to native glue:
 video playback, persistent server/session storage, startup
 sign, TV remote key mapping, `nanime://link` deep links, and self-updates.
 
 On Android TV the native session adds `NanimeTV/<version>` alongside
-`NanimeAndroid/<version>` to the user agent, and `MainActivity` maps
-`KEYCODE_DPAD_CENTER` to `KEYCODE_ENTER` while `RuneActivity` forwards Back to
-Rune as `Key::Escape`. TV sign-in uses the device flow
-(`server/deviceLogins.ts`, `clients/src/auth.rs`, `clients/src/profile/tv.rs`):
+`NanimeAndroid/<version>` to the user agent. `MainActivity` sends Back and
+media keys to the app. TV sign-in uses the device flow (`server/deviceLogins.ts`):
 the TV polls a secret device code while a signed-in phone approves the short
 user code at `/link?code=…` or via `nanime://link?code=…`; agent keys can't
 approve. Build native Android libraries and APKs with `android/build.sh` (both
 `arm64-v8a` and `armeabi-v7a` for release APKs).
 
-## Blood clients
+## Blood builds
 
-`blood/` and `android-blood/` are a second version of the web and Android clients,
-written in Blood on `blood/nako-native`. The Rune clients are still the ones that
-ship. Shared app code is in `blood/client/`, the browser page in `blood/web/`, and
-the Android entry point in `blood/android/`. Use Blood 0.0.24 and run
-`git submodule update --init --recursive` first. Build with `blood/web/build.sh`
-(into `blood/web/dist`) and `android-blood/build.sh` (arm64 by default). For 32-bit
-ARM on Android 11 or newer, pass `--armv7` and set `BLOOD` to a patched compiler
-with the `android-armv7` target. Stock 0.0.24 lacks that target. In `blood/`, run
-`blood check --all-errors` and `blood test nanime`. CI checks the page's TypeScript
-but not the Blood code.
+Use Blood 0.0.24 and `git submodule update --init --recursive`. The browser
+entry point is in `blood/web/`, the Android one in `blood/android/`. Build with
+`bun run build` (into `dist/`) or `android/build.sh` (arm64 by default). For
+32-bit ARM, `--armv7` builds an isolated compiler with the missing target.
+For both architectures, use `--release`. See [README.md](README.md#android-app).
 
 ## Client and design
 
 - Surfaces are solid black with the `#ec4899` accent; amber (`#fbbf24`) marks
-  warnings. Use shared `QuillDev/nako-rune-ui` controls (`Modal`, `dropdown`,
-  `TextInput`, `slide_to_confirm`). Headings use Bricolage Grotesque, everything
-  else Geist.
-- Review UI states with headless Rune renders, not a live server: from `clients/`,
-  run `nako-cargo run --locked -- --scene <name> --size 1280x800 --snap /tmp/<name>.png`
-  (use `--size 390x844` for phones). Substitute `cargo` if [nako-cargo](clients/README.md#layout-previews)
-  is unavailable. All fixture data and art under
-  `clients/assets/preview/` must remain strictly fictional.
+  warnings. Use shared controls from `blood/nako-native/ui`. Headings use
+  Bricolage Grotesque, everything else Geist.
+- Review UI states with a local build and a fictional library at 1280x800 and
+  390x844, not a live server. Art under `blood/assets/preview/` must remain
+  strictly fictional. `blood/web/build.sh --sample` adds the synthetic clip.
 
 ## Client capabilities
 
@@ -152,7 +142,8 @@ hover and pointer capability.
   cohesive helpers instead of suppressing the rule or translating branches into
   harder-to-read expressions.
 - Oxlint and the anti-slop plugin are required gates for server, shared, and web
-  bridge TypeScript; `cargo fmt --check` and `cargo check --locked` gate Rust.
+  bridge TypeScript. In `blood/`, run `blood pkg fetch`, `blood check --all-errors`
+  and `blood test nanime`.
   Fix root causes; do not weaken rules, add blanket suppressions, or generate
   abstraction layers that obscure straightforward domain behavior.
 - Keep browser-only code out of server modules and Node/Bun-only code out of the
@@ -176,7 +167,7 @@ service, pinned runtime, verification steps, backups, restart, health checks, an
 rollback. The current systemd runtime override is temporary and disappears on
 reboot; verify the running executable rather than assuming the shell's Bun is used.
 
-Run `bun run check` and `cd clients && cargo fmt --check` before every commit.
+Run `bun run check` and the Blood checks before every commit.
 TypeScript and Oxlint must have no findings. Run relevant targeted `bun test`
 suites for behavior changes and `bun run build` before release. Tests must be
 deterministic, use isolated temporary state, and never depend on an operator's
@@ -185,7 +176,7 @@ library, database, network services, or credentials.
 Common commands: `bun install`, `bun run dev`, `bun run start`, `bun run check`,
 `bun test`, and `bun run build`.
 
-No frontend tests: nothing under `clients/` or `public/` gets a test,
+No frontend tests: nothing under `blood/web/page/` or `public/` gets a test,
 and no browser or UI-driven suites. Cover behavior with `bun test` in
 `server/` and `shared/`, through real routes and real state where possible.
 Test-only helpers live in `server/test*.ts` (`testProcess.ts`, `testFetch.ts`,

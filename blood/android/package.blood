@@ -1,4 +1,4 @@
-/// Nanime inside an Android activity. The other side is in `../../android-blood`.
+/// Nanime inside an Android activity. The other side is in `../../android`.
 Package {
     name: "nanime.android"
     deps: [
