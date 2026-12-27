@@ -20,4 +20,4 @@ if ((sample)); then
   cp ../clients/assets/sample.mp4 ../android-blood/app/build/sample/
 fi
 bash "nako-native/$builder" nanime.android "android/build/lib/$abi"
-../android/gradlew -p ../android-blood --no-daemon -PnanimeAbi="$abi" assembleDebug
+../android/gradlew -p ../android-blood -PnanimeAbi="$abi" assembleDebug

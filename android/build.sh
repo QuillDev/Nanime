@@ -183,7 +183,7 @@ if [[ "$mode" == "debug" && $bundle_sample -eq 1 ]]; then
     cp "$CLIENTS_DIR/assets/sample.mp4" "$ANDROID_DIR/app/build/sample/sample.mp4"
 fi
 
-gradle_args=(--no-daemon "-PruneSources=$RUNE_SOURCES")
+gradle_args=("-PruneSources=$RUNE_SOURCES")
 if [[ ${#abis[@]} -eq 1 ]]; then
     gradle_args+=("-Pabi=${abis[0]}")
 fi
