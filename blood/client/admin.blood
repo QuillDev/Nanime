@@ -288,17 +288,10 @@ fn Storage.small_view(t: Storage, mut v: ui.View<Msg>) {
 const REFRESH: str = "M3 12a9 9 0 0 1 9-9 9.75 9.75 0 0 1 6.74 2.74L21 8M21 3v5h-5M21 12a9 9 0 0 1-9 9 9.75 9.75 0 0 1-6.74-2.74L3 16M8 16H3v5"
 
 /// A round button with a picture, which can be off.
-fn tool(mut v: ui.View<Msg>, key: str, label: str, icon: str, fill: Option<ui.Color>, ink: ui.Color, off: bool, msg: Msg) {
-    if !off {
-        press(mut v, key, label, .Hug, 40.0, 16.0, fill, msg) { mut v => if !icon.is_empty() { glyph(mut v, icon, 16.0, ink) }; words(mut v, "label", label, 13.0, 1, ink) }
-        return
-    }
-    v.row(key, ui.Box { w: .Hug, h: .Fixed(40.0), align: .Center, gap: 9.0, style: v.style(ui.Style { radius: 20.0, bg: fill, pad: ui.Insets.xy(16.0, 0.0), opacity: 0.45 }) }) { mut v =>
-        v.describe(ui.DISABLED, label)
-        if !icon.is_empty() { glyph(mut v, icon, 16.0, ink) }
-        words(mut v, "label", label, 13.0, 1, ink)
-    }
+fn tool(mut v: ui.View<Msg>, key: str, label: str, mark: str, fill: Option<ui.Color>, ink: ui.Color, off: bool, msg: Msg) {
+    nako.ui.action(mut v, key, label, 40.0, round(40.0, 16.0, fill, ink, 13.0), !off, msg.clone(), icon(mark, 16.0, ink), 9.0)
 }
+
 fn tool_width(mut v: ui.View<Msg>, label: str, icon: bool) -> f32 { v.measure_text(label, sized_font(13.0, 1)) + (if icon { 58.0 } else { 33.0 }) }
 
 fn waiting<T>(mut v: ui.View<Msg>, r: Read<T>, w: f32) { match r { .Loading => note(mut v, "loading", "Loading…", w, MUTED_INK), .Failed(why) => note(mut v, "failed", why, w, AMBER), .Ready(_) => {} } }

@@ -179,25 +179,15 @@ fn App.tracker_in(mut s: App, want: Want, status: u32, body: [u8]) {
 }
 
 fn App.number_box(s: App, mut v: ui.View<Msg>, key: str, label: str, f: ui.TextField, w: f32, score: bool) {
-    let own = f.clone()
-    own.read_only = s.tracker.saving
-    let look = v.style(ui.Style { font: sized_font(13.0, 0), radius: 17.0, bg: .Some(rgb(0x09090b)), border_w: 0.5, border: .Some(white(0.08)), pad: ui.Insets.xy(14.0, 8.0), color: .Some(if f.value.is_empty() { ui.Color.clear() } else { rgb(0xfafafa) }), caret_ink: .Some(rgb(0xfafafa)) })
     words(mut v, "$key label", label, 13.0, 1, rgb(MUTED_INK))
-    v.text_field(key, label, own, .{ w: .Fixed(w), h: .Fixed(34.0), style: look }) { move change => Msg.ListTyped { score, change } }
-    v.on_key(.Enter, ui.Mods {}, .SaveList)
+    typing(mut v, key, label, "", f, w, false, s.tracker.saving, .SaveList, { move change => Msg.ListTyped { score, change } }, 34.0)
 }
 
 fn App.status_box(s: App, mut v: ui.View<Msg>) {
     let name = s.tracker.status.clone()
     for (code, title) in STATES { if code == s.tracker.status { name = title.clone() } }
     let button = v.scope_id().child("status").child("hit")
-    v.stack("status", ui.Box { w: .Hug, h: .Fixed(30.0) }) { mut v =>
-        v.row("face", ui.Box { w: .Hug, h: .Fixed(30.0), align: .Center, gap: 6.0, style: v.style(ui.Style { bg: .Some(rgb(0x111114)), radius: 15.0, border_w: 1.0, border: .Some(rgb(0x27272a)), pad: ui.Insets.xy(12.0, 0.0) }) }) { mut v =>
-            words(mut v, "name", name, 13.0, 0, white(1.0))
-            glyph(mut v, "m6 9 6 6 6-6", 14.0, quiet())
-        }
-        hit(mut v, "AniList status: $name", 15.0, white(0.06), white(0.1), .StatusMenu { button })
-    }
+    menu_button(mut v, "status", "AniList status: $name", name, true, .StatusMenu { button })
 }
 
 fn App.list_first(s: App, mut v: ui.View<Msg>) {
@@ -254,7 +244,7 @@ fn App.score_prompt(s: App, mut v: ui.View<Msg>) {
         v.row("head", ui.Box { align: .Center }) { mut v =>
             words(mut v, "title", "Series complete", 15.0, 1, white(1.0))
             v.spacer("gap", .Fill, .Fixed(1.0))
-            press(mut v, "close", "Close", .Fixed(28.0), 28.0, 0.0, .None, .CloseScore) { mut v => glyph(mut v, CROSS, 16.0, white(1.0)) }
+            close_button(mut v, 28.0, 16.0, .CloseScore)
         }
         paragraph(mut v, "ask", "You finished ${p.title}. What score would you give it?", 14.0, 0, quiet(), w, 18.0, 0)
         v.spacer("space", .Fixed(1.0), .Fixed(4.0))
@@ -263,11 +253,8 @@ fn App.score_prompt(s: App, mut v: ui.View<Msg>) {
                 for i in 0..5u64 {
                     let n = r * 5 + i + 1
                     let on = p.score == .Some(n)
-                    v.stack("n$n", ui.Box.fixed(one, 48.0)) { mut v =>
-                        v.row("face", ui.Box { w: .Fixed(one), h: .Fixed(48.0), align: .Center, justify: .Center, style: v.style(ui.Style { bg: .Some(if on { rgb(PINK) } else { black(1.0) }), radius: 10.0, border_w: 1.0, border: .Some(rgb(if on { PINK } else { LINE })) }) }) { mut v => words(mut v, "one", "$n", 16.0, 2, if on { black(1.0) } else { white(1.0) }) }
-                        hit(mut v, "$n out of 10", 10.0, white(0.12), white(0.2), .PickScore(n))
-                        v.describe(ui.SELECTABLE | (if on { ui.SELECTED } else { 0 }), "")
-                    }
+                    let look = ui.Style { bg: .Some(if on { rgb(PINK) } else { black(1.0) }), hover_bg: .Some(if on { rgb(PINK) } else { white(0.12) }), pressed_bg: .Some(if on { rgb(PINK) } else { white(0.2) }), radius: 10.0, border_w: 1.0, border: .Some(rgb(if on { PINK } else { LINE })), focus_ink: pink() }
+                    nako.ui.press(mut v, "n$n", "$n out of 10", ui.Box { w: .Fixed(one), h: .Fixed(48.0), align: .Center, justify: .Center }, look, true, Msg.PickScore(n), { mut v => words(mut v, "one", "$n", 16.0, 2, if on { black(1.0) } else { white(1.0) }) }, nako.ui.chosen(on))
                 }
             }
         }

@@ -299,7 +299,7 @@ fn App.file_dialog(s: App, mut v: ui.View<Msg>, act: FileAct) {
         .Move => ("Move items", "Move", f.target is .None)
         .Trash => ("Move to trash?", "Trash", false)
     }
-    s.dialog(mut v, "file", title, "", 420.0, .CloseFile, { mut v =>
+    s.dialog(mut v, "file", title, "", 420.0, .CloseFile, true, { mut v =>
         match act {
             .Create | .Rename => { note(mut v, "place", place, w, MUTED_INK); typing(mut v, "name", "Name", "Name", f.name, w, false, f.busy, .SubmitFile) { move change => Msg.FileName(change) } }
             .Move => { label(mut v, "to", "Destination", w); s.picker_button(mut v, "target", "Destination", .MoveTo, f.busy); path_list(mut v, f.paths, w) }

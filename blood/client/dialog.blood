@@ -12,46 +12,33 @@ priv const KNOB: f32 = 40.0
 fn App.inside(s: App, wide: f32) -> f32 { (if s.w < 640.0 { s.w } else { std.num.min(s.w - 32.0, wide) }) - 40.0 }
 
 /// A dialog in the middle of the page, or a sheet at the bottom of a phone.
-fn App.dialog(s: App, mut v: ui.View<Msg>, key: str, title: str, about: str, wide: f32, close: Msg, body: |mut ui.View<Msg>| -> (), foot: |mut ui.View<Msg>| -> ()) {
+@inline
+fn App.dialog(s: App, mut v: ui.View<Msg>, key: str, title: str, about: str, wide: f32, close: Msg, has_foot: bool, body: |mut ui.View<Msg>| -> (), foot: |mut ui.View<Msg>| -> ()) {
     let phone = s.w < 640.0
-    let w = s.inside(wide)
-    let look = ui.Style { blocks_input: true, bg: .Some(black(1.0)), radius: if phone { 22.0 } else { 20.0 }, border_w: 1.0, border: .Some(white(0.08)), pad: ui.Insets.all(20.0) }
-    let frame = nako.ui.DialogFrame { w: w + 40.0, gap: 14.0, room: pads(0.0, s.safe.top, 0.0, s.safe.bottom), is_low: phone, dim: .Some(black(0.3)), look }
+    let look = ui.Style { blocks_input: true, bg: .Some(black(1.0)), radius: if phone { 22.0 } else { 20.0 }, border_w: 1.0, border: .Some(white(0.08)) }
+    let frame = nako.ui.DialogFrame { w: s.inside(wide) + 40.0, room: pads(0.0, s.safe.top + 16.0, 0.0, s.safe.bottom + if phone { 0.0 } else { 16.0 }), is_low: phone, dim: .Some(black(0.3)), look }
+    let parts = nako.ui.DialogLook { title: ui.Style { font: sized_font(15.0, 1), color: .Some(white(1.0)) }, note: ui.Style { font: sized_font(13.0, 0), color: .Some(rgb(MUTED_INK)) }, button: round(28.0, 0.0, .None, white(1.0), 13.0), close: icon(CROSS, 16.0, white(1.0)), button_size: 28.0 }
     nako.ui.dialog(mut v, key, frame, close.clone()) { mut v =>
-        v.row("head", ui.Box { w: .Fixed(w), gap: 12.0 }) { mut v =>
-            v.col("words", ui.Box { w: .Fixed(w - 40.0), gap: 4.0 }) { mut v =>
-                paragraph(mut v, "title", title, 15.0, 1, white(1.0), w - 40.0, 20.0, 0)
-                if !about.is_empty() { paragraph(mut v, "about", about, 13.0, 0, rgb(MUTED_INK), w - 40.0, 18.0, 0) }
-            }
-            press(mut v, "close", "Close", .Fixed(28.0), 28.0, 0.0, .None, close) { mut v => glyph(mut v, CROSS, 16.0, white(1.0)) }
-        }
-        v.scroll("body", ui.Box { w: .Fixed(w), max_h: std.num.max(s.h - 210.0 - s.safe.top - s.safe.bottom, 100.0) }) { mut v => v.col("in", ui.Box { w: .Fixed(w), gap: 12.0 }) { mut v => body(mut v) } }
-        v.row("foot", ui.Box { w: .Fixed(w), justify: .End, align: .Center, gap: 8.0 }) { mut v => foot(mut v) }
+        nako.ui.dialog_parts(mut v, frame, nako.ui.DialogHead<Msg> { title: title.clone(), note: about.clone(), close: .Some(close.clone()) }, parts, has_foot, { mut v => body(mut v) }) { mut v => foot(mut v) }
     }
 }
 
+/// How every box to type in looks, `h` points high.
+fn box_look(h: f32) -> nako.ui.EntryLook {
+    let look = ui.Style { font: sized_font(13.0, 0), radius: std.num.min(h / 2.0, 18.0), bg: .Some(rgb(0x09090b)), border_w: 0.5, border: .Some(white(0.08)), pressed_border: .Some(white(0.18)), pad: ui.Insets.xy(14.0, (h - 18.0) / 2.0), color: .Some(rgb(0xfafafa)) }
+    nako.ui.EntryLook { h, look, hint: .Some(rgb(0x63636e)) }
+}
+
 /// A box to type in, with a hint while it is empty.
-fn typing(mut v: ui.View<Msg>, key: str, label: str, hint: str, f: ui.TextField, w: f32, secret: bool, locked: bool, enter: Msg, send: |move ui.FieldChange| -> Msg) {
-    let empty = f.value.is_empty()
-    let own = f.clone()
-    own.read_only = own.read_only || locked
-    let look = v.style(ui.Style { font: sized_font(13.0, 0), radius: 18.0, bg: .Some(rgb(0x09090b)), border_w: 0.5, border: .Some(white(0.08)), pad: ui.Insets.xy(14.0, 12.0), color: .Some(if empty { ui.Color.clear() } else { rgb(0xfafafa) }), caret_ink: .Some(rgb(0xfafafa)) })
-    v.stack(key, ui.Box.fixed(w, 42.0)) { mut v =>
-        v.text_field("text", label, own, .{ h: .Fixed(42.0), style: look, secret }) { move change => send(move change) }
-        v.on_key(.Enter, ui.Mods {}, enter.clone())
-        if empty { v.row("hint", ui.Box { w: .Hug, h: .Fill, align: .Center, pad: pads(14.0, 0.0, 0.0, 0.0) }) { mut v => v.decorative(); words(mut v, "words", hint, 13.0, 0, rgb(0x63636e)) } }
-    }
+fn typing(mut v: ui.View<Msg>, key: str, label: str, hint: str, f: ui.TextField, w: f32, secret: bool, locked: bool, enter: Msg, send: |move ui.FieldChange| -> Msg, h: f32 = 42.0) {
+    nako.ui.entry(mut v, key, label, hint, f, box_look(h), { move change => send(move change) }, .Fixed(w), nako.ui.Icon {}, secret, locked)
+    v.on_key(.Enter, ui.Mods {}, enter.clone())
 }
 
 /// A box to search from, with a glass in front.
 fn looking(mut v: ui.View<Msg>, key: str, label: str, hint: str, f: ui.TextField, w: f32, enter: Msg, send: |move ui.FieldChange| -> Msg) {
-    let empty = f.value.is_empty()
-    let look = v.style(ui.Style { font: sized_font(13.0, 0), radius: 18.0, bg: .Some(rgb(0x09090b)), border_w: 0.5, border: .Some(white(0.08)), pad: pads(36.0, 9.0, 14.0, 9.0), color: .Some(if empty { ui.Color.clear() } else { rgb(0xfafafa) }), caret_ink: .Some(rgb(0xfafafa)) })
-    v.stack(key, ui.Box.fixed(w, 36.0)) { mut v =>
-        v.text_field("text", label, f, .{ h: .Fixed(36.0), style: look }) { move change => send(move change) }
-        v.on_key(.Enter, ui.Mods {}, enter.clone())
-        v.row("mark", ui.Box { w: .Hug, h: .Fill, align: .Center, gap: 8.0, pad: pads(13.0, 0.0, 0.0, 0.0) }) { mut v => v.decorative(); glyph(mut v, FIND, 15.0, quiet()); if empty { words(mut v, "hint", hint, 13.0, 0, rgb(0x63636e)) } }
-    }
+    nako.ui.entry(mut v, key, label, hint, f, box_look(36.0), { move change => send(move change) }, .Fixed(w), icon(FIND, 15.0, quiet()))
+    v.on_key(.Enter, ui.Mods {}, enter.clone())
 }
 
 /// A knob to drag all the way across, for what can't be taken back. The keyboard presses it.
@@ -64,7 +51,7 @@ fn App.slider(s: App, mut v: ui.View<Msg>, label: str, w: f32, busy: bool, go: M
             v.stack("knob", ui.Box.fixed(KNOB, KNOB)) { mut v =>
                 v.row("face", ui.Box { w: .Fixed(KNOB), h: .Fixed(KNOB), align: .Center, justify: .Center, style: v.style(ui.Style { bg: .Some(rgb(PINK)), radius: KNOB / 2.0 }) }) { mut v => glyph(mut v, "M5 12h14M12 5l7 7-7 7", 20.0, black(1.0)) }
                 if !busy {
-                    hit(mut v, label, KNOB / 2.0, white(0.1), white(0.1), go)
+                    v.button_box("hit", label, .Fill, .Fill, v.style(ui.Style { font: sized_font(1.0, 0), radius: KNOB / 2.0, bg: .Some(ui.Color.clear()), hover_bg: .Some(white(0.1)), color: .Some(ui.Color.clear()), focus_ink: pink() }), go.clone())
                     v.on_drag { e => match e.kind { .Start => .None, .Move => .Some(.Drag(e.dx)), .End => .Some(if e.dx >= far * 0.9 { go.clone() } else { Msg.Drag(0.0) }), .Cancel => .Some(.Drag(0.0)) } }
                 }
             }
@@ -72,14 +59,9 @@ fn App.slider(s: App, mut v: ui.View<Msg>, label: str, w: f32, busy: bool, go: M
     }
 }
 
-fn tab_choice(mut v: ui.View<Msg>, label: str, on: bool, msg: Msg) {
-    let w = v.measure_text(label, sized_font(14.0, 0)) + 2.0
-    area(mut v, label, label, ui.Box { w: .Hug, pad: pads(0.0, 8.0, 0.0, 0.0) }, 8.0, .None, msg) { mut v =>
-        v.col("tab", ui.Box { w: .Fixed(w), gap: 9.0 }) { mut v =>
-            words(mut v, "label", label, 14.0, 0, if on { white(1.0) } else { rgb(MUTED_INK) })
-            v.rect("line", ui.Box { w: .Fixed(w), h: .Fixed(2.0), style: v.style(ui.Style { bg: .Some(rgb(if on { PINK } else { LINE })) }) })
-        }
-    }
+fn choices(mut v: ui.View<Msg>, key: str, labels: [str], picked: u64, send: |u64| -> Msg) {
+    let look = nako.ui.TabsLook { font: sized_font(14.0, 0), ink: .Some(white(1.0)), quiet: .Some(rgb(MUTED_INK)), line: pink(), rest: .Some(rgb(LINE)), down: .Some(white(0.08)), focus_ink: pink() }
+    nako.ui.tabs(mut v, key, labels, picked, look) { i => send(i) }
 }
 
 fn pink() -> Option<ui.Color> { .Some(rgb(PINK)) }

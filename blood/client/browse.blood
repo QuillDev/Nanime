@@ -98,13 +98,10 @@ fn paragraph(mut v: ui.View<Msg>, key: str, text: str, size: f32, face: u8, ink:
 
 fn heading_text(mut v: ui.View<Msg>, key: str, text: str, size: f32, room: f32, most: u64) { paragraph(mut v, key, text, size, HEADING, white(1.0), room, size * 1.12, most) }
 
-/// A press target that leaves its contents visible on hover.
+/// Something to press that shows its press over what is drawn on it.
+@inline
 fn area(mut v: ui.View<Msg>, key: str, label: str, b: ui.Box, radius: f32, fill: Option<ui.Color>, msg: Msg, body: |mut ui.View<Msg>| -> ()) {
-    let look = v.style(ui.Style { radius, bg: fill })
-    v.stack(key, ui.Box { w: b.w, h: b.h }) { mut v =>
-        v.row("face", ui.Box { style: look, ..b }) { mut v => body(mut v) }
-        hit(mut v, label, radius, ui.Color.clear(), black(0.12), msg)
-    }
+    nako.ui.press_over(mut v, key, label, b, ui.Style { radius, bg: fill, pad: b.pad, pressed_bg: .Some(black(0.12)), hover_bg: .Some(ui.Color.clear()), focus_ink: .Some(rgb(PINK)) }, true, msg.clone()) { mut v => body(mut v) }
 }
 
 fn icon_press(mut v: ui.View<Msg>, key: str, label: str, path: str, fill: Option<ui.Color>, msg: Msg) {
@@ -200,7 +197,7 @@ fn App.header(s: App, mut v: ui.View<Msg>, l: Layout) {
 const PERSON: str = "M19 21v-2a4 4 0 0 0-4-4H9a4 4 0 0 0-4 4v2M8 7a4 4 0 1 0 8 0a4 4 0 1 0 -8 0"
 const FIND: str = "m21 21-4.34-4.34M3 11a8 8 0 1 0 16 0a8 8 0 1 0 -16 0"
 
-fn query_id() -> ui.Id { ui.key("browse").child("search").child("page").child("bar").child("field").child("query") }
+fn query_id() -> ui.Id { ui.key("browse").child("search").child("page").child("bar").child("field").child("typed") }
 
 /// The first show a search found, for moving to it from the keyboard.
 fn App.first_result(s: App) -> Option<ui.Id> {
@@ -210,15 +207,9 @@ fn App.first_result(s: App) -> Option<ui.Id> {
 }
 
 fn App.search_bar(s: App, mut v: ui.View<Msg>, l: Layout) {
-    let empty = s.lib.query.value.is_empty()
     v.row("bar", ui.Box { h: .Fixed(70.0 + l.top), align: .Center, gap: 6.0, pad: pads(l.edge, l.top, l.edge, 0.0) }) { mut v =>
-        v.stack("field", ui.Box { w: .Fixed(l.inner() - 46.0), h: .Fixed(36.0) }) { mut v =>
-            let look = v.style(ui.Style { font: sized_font(13.0, 0), radius: 18.0, bg: .Some(rgb(0x09090b)), border_w: 0.5, border: .Some(white(0.08)), pad: pads(36.0, 9.0, 14.0, 9.0), color: .Some(if empty { rgb(0x63636e) } else { rgb(0xfafafa) }), caret_ink: .Some(rgb(0xfafafa)) })
-            v.text_field("query", "Search your library", s.lib.query, .{ h: .Fixed(36.0), style: look }) { move change => Msg.Query(change) }
-            v.on_key(.Enter, ui.Mods {}, .Results)
-            v.on_key(.Down, ui.Mods {}, .Results)
-            v.row("mark", ui.Box { w: .Hug, h: .Fill, align: .Center, pad: pads(13.0, 0.0, 0.0, 0.0) }) { mut v => v.decorative(); glyph(mut v, FIND, 15.0, rgb(0x8e8e99)) }
-        }
+        looking(mut v, "field", "Search your library", "Search your library", s.lib.query, l.inner() - 46.0, .Results) { move change => Msg.Query(change) }
+        v.on_key(.Down, ui.Mods {}, .Results)
         icon_press(mut v, "close", "Close search", CROSS, .None, .CloseSearch)
     }
 }
