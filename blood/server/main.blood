@@ -15,7 +15,9 @@ pub fn main() -> u8 {
     provide { std.sys.Host, std.tasks.PoolTasks, nako_sqlite.C, C, Tries.Memory, Gate.Memory, Scans.Memory, http.DnsLookup, nako_tls.Native, nako_tls.C.Live(nako_tls.contexts(false)), Web.Live, Memory.Live, Uploads.Memory, Transfers.Memory } {
         let line: std.sync.Channel<Chore> = std.sync.Channel.unbounded()
         defer std.sync.Channel.release(move line)
-        provide { Chores.Queue(line) } { try { run()?; 0 } catch {
+        let previews: std.sync.Channel<str> = std.sync.Channel.unbounded()
+        defer std.sync.Channel.release(move previews)
+        provide { Chores.Queue(line, previews) } { try { run()?; 0 } catch {
             Missing { name } => { std.sys.Stdio.eprintln("nanime: set $name"); 2 }
             std.sys.IoError { path, kind } => { std.sys.Stdio.eprintln("nanime stopped: $kind $path"); 1 }
             SetupTokenMissing {} => { std.sys.Stdio.eprintln("nanime: NANIME_ADMIN_SETUP_TOKEN is required for initial setup"); 2 }
@@ -53,6 +55,7 @@ priv fn prepare(site: Site, token: str) needs { Transfers, Gate, C, nako_sqlite.
         migrate(token, now)?
         import_progress(now)?
         recover_operations(site.media_root)?
+        let _ = sql"UPDATE media_scans SET status = 'queued' WHERE status = 'scanning'".exec()?
         hold_additions()?
         hold_downloads()?
         let _ = sql"DELETE FROM sessions WHERE expires_at <= $now".exec()?
@@ -82,6 +85,8 @@ priv fn run() needs { C, nako_sqlite.C, nako_tls.C, Tries, Gate, Scans, Web, Mem
         for _ in 0..WORKERS { crew.push_linear(fork { work(jobs, done, waker, site) }) }
         for _ in 0..HELPERS { crew.push_linear(fork { help(site) }) }
         crew.push_linear(fork { tidy(site) })
+        crew.push_linear(fork { run_scans(site) })
+        crew.push_linear(fork { run_previews(site) })
         for _ in 0..site.download_threads { crew.push_linear(fork { run_downloads(site) }) }
         serve(setting("HOST", "127.0.0.1"), port.to_u16(), mut poll, signals, jobs, done)?
     }

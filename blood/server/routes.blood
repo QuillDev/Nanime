@@ -32,7 +32,9 @@ priv fn route(r: Request, site: Site) -> Reply needs { C, sql.Db, std.sys.Fs, st
     if r.path == "/api/art" && r.method is .Get { return art_reply(r, site)? }
     if r.path == "/api/android/release" || r.path == "/android/nanime.apk" { return android_reply(r, site)? }
     if r.path == "/api/anilist/account" || r.path.starts_with("/api/anilist/list/") { return anilist_user_reply(r, user, site)? }
-    if r.path == "/api/storage" || r.path.starts_with("/api/media/") {
+    let reads = r.method is .Get | .Head
+    if reads && is_media_path(r.path) { return media_reply(r, site)? }
+    if r.path == "/api/storage" || r.path.starts_with("/api/media/") || r.path == "/api/audio-tracks" || r.path == "/api/subtitles" {
         if !user.is_admin { fail refused(403, "Forbidden") }
         return admin_reply(r, user, site)?
     }

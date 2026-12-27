@@ -14,17 +14,11 @@ pub fn run_tool(program: str, args: Vec<str>, timeout_ms: u64) -> bool needs { s
 
 priv fn is_art_width(w: i64) -> bool { let all: Vec<i64> = [160, 320, 480, 640, 960, 1280, 1920]; all.contains(w) }
 
-/// Two pictures are resized at a time, so a full page of them can't starve playback.
-priv fn art_turn() -> str needs { Memory, std.sys.Clock } {
-    while true { for key in ["art:1", "art:2"] { if Memory.begin(key) { return key.clone() } }; std.sys.Clock.sleep(std.time.millis(20)) }
-    ""
-}
-
 priv fn make_art(source: str, width: i64, target: str) -> bool needs { Web, Memory, std.sys.Fs, std.sys.Clock, std.sys.Process } {
     let most: u64 = 15_728_640
     let reply = Web.send(web_request(.Get, source, 15_000).with_max_response_bytes(most)) ?? return false
     if !reply.is_ok() || reply.body.is_empty() || !(reply.header("content-type") ?? "").starts_with("image/") { return false }
-    let turn = art_turn()
+    let turn = take_place("art")
     defer Memory.end(turn)
     let original = "$target.source"
     let half = "$target.tmp"

@@ -1,0 +1,80 @@
+/// Sending a video as it is, any part of it.
+namespace nanime.server
+
+priv enum Range { Whole, Part { from: u64, to: u64 }, Bad }
+
+/// The one range a player asked for. `to` is past the last byte. More than one isn't supported.
+priv fn read_range(header: Option<str>, size: u64) -> Range {
+    let text = header ?? return .Whole
+    if !text.starts_with("bytes=") || size == 0 { return .Bad }
+    let dash = text.find("-") ?? return .Bad
+    let first = text[6..dash].clone()
+    let last = text[dash + 1..].clone()
+    if first == "" {
+        let n = std.num.parse_u64(last) ?? return .Bad
+        return if n == 0 { .Bad } else { .Part { from: std.u64.saturating_sub(size, n), to: size } }
+    }
+    let from = std.num.parse_u64(first) ?? return .Bad
+    let end = if last == "" { size - 1 } else { std.num.parse_u64(last) ?? return .Bad }
+    if from >= size || from > end { .Bad } else { .Part { from, to: std.num.min(end, size - 1) + 1 } }
+}
+
+test "a player gets exactly the range it asked for, or is told the size" {
+    assert read_range(.None, 10) is .Whole
+    assert read_range(.Some("bytes=2-5"), 10) is .Part { from: a, to: b } && a == 2 && b == 6
+    assert read_range(.Some("bytes=-3"), 10) is .Part { from: a, to: b } && a == 7 && b == 10
+    assert read_range(.Some("bytes=-30"), 10) is .Part { from: a, .. } && a == 0
+    assert read_range(.Some("bytes=4-99"), 10) is .Part { to: b, .. } && b == 10
+    for bad in ["bytes=10-", "bytes=5-2", "bytes=0-1,5-6", "items=0-1", "bytes=-", "bytes=-0"] { assert read_range(.Some(bad.clone()), 10) is .Bad }
+}
+
+/// A file, whole or in part. A player resuming an older version of it gets the whole new one.
+pub fn ranged_reply(r: Request, path: str, kind: str, etag: str, cache: str) -> Reply needs { std.sys.Fs } fails { Refused } {
+    let st = std.sys.Fs.stat(path) ?? fail refused(404, "Not found")
+    let size = st.len
+    let stale = r.header("if-range") is .Some(known) && known != etag
+    let plain = Reply { status: 200, headers: [("accept-ranges", "bytes"), ("cache-control", cache.clone()), ("content-type", kind.clone()), ("etag", etag.clone())], body: .File { path: path.clone(), from: 0, to: size } }
+    match if stale { Range.Whole } else { read_range(r.header("range"), size) } {
+        .Whole => plain,
+        .Bad => Reply { status: 416, headers: plain.headers.clone(), body: .Bytes([]) }.with("content-range", "bytes */$size"),
+        .Part { from, to } => Reply { status: 206, headers: plain.headers.clone(), body: .File { path: path.clone(), from, to } }.with("content-range", "bytes $from-${to - 1}/$size"),
+    }
+}
+
+pub fn video_type(path: str) -> str {
+    match extension(path) {
+        ".mp4" | ".m4v" => "video/mp4", ".webm" => "video/webm", ".mov" => "video/quicktime", ".mkv" => "video/x-matroska", ".avi" => "video/x-msvideo", ".ts" | ".m2ts" => "video/mp2t",
+        ".wmv" => "video/x-ms-wmv", ".flv" => "video/x-flv", ".mpg" | ".mpeg" => "video/mpeg", ".ogv" => "video/ogg", ".3gp" => "video/3gpp", _ => "application/octet-stream",
+    }
+}
+
+pub fn stream_reply(r: Request, abs: str) -> Reply needs { std.sys.Fs } fails { Refused } {
+    let st = std.sys.Fs.stat(abs) ?? fail refused(404, "Not found")
+    ranged_reply(r, abs, video_type(abs), "\"direct-${st.len}-${st.modified.ns / 1_000_000}\"", "private, no-cache")?
+}
+
+@derive(std.Json)
+priv struct MediaInfo { duration: f64 }
+
+pub fn is_media_path(path: str) -> bool {
+    let all: Vec<str> = ["/stream", "/thumbnail", "/trickplay/sheet", "/trickplay/frame", "/subtitle", "/subtitle/styled", "/subtitle/fonts", "/subtitle/font", "/api/media-info", "/api/trickplay", "/api/subtitles", "/api/audio-tracks"]
+    all.contains(path)
+}
+
+/// Everything about one video that a signed-in viewer may read.
+pub fn media_reply(r: Request, site: Site) -> Reply needs { Chores, Memory, sql.Db, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process } fails { Refused, sql.Error, std.os.Errno } {
+    let rel = r.param("path") ?? ""
+    let abs = safe_path(site, rel) ?? fail refused(404, "Not found")
+    if !is_video(abs) { fail refused(404, "Not found") }
+    if r.path == "/stream" { return stream_reply(r, abs)? }
+    if r.path == "/thumbnail" { return thumbnail_reply(r, abs, site)? }
+    if r.path == "/api/media-info" { return Reply.json(MediaInfo { duration: duration_of(abs) }) }
+    if r.path == "/api/subtitles" { return subtitles_reply(rel, abs)? }
+    if r.path == "/api/audio-tracks" { return audio_reply(rel, abs)? }
+    if r.path == "/api/trickplay" { return preview_reply(abs, site) }
+    if r.path == "/trickplay/sheet" { return sheet_reply(r, abs, site)? }
+    if r.path == "/trickplay/frame" { return frame_reply(r, abs)? }
+    let index = std.num.parse_i64(r.param("index") ?? "") ?? fail refused(400, "Bad request")
+    if r.path == "/subtitle" { return subtitle_reply(abs, index, std.num.parse_f64(r.param("offset") ?? "0") ?? 0.0)? }
+    styled_reply(r.path, abs, index, site)?
+}

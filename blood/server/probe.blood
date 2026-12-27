@@ -1,0 +1,163 @@
+/// What ffprobe and ffmpeg say about a video.
+namespace nanime.server
+
+pub struct Ran { pub ok: bool, pub out: Vec<u8>, pub err: str }
+
+/// Runs a program to its end and keeps what it wrote. `timeout_ms` 0 waits as long as it takes.
+pub fn run_program(program: str, args: Vec<str>, timeout_ms: u64) -> Ran needs { std.sys.Process } {
+    let c = std.sys.command(program)
+    c.args = args.clone()
+    c.timeout_ns = timeout_ms * 1_000_000
+    let done = (try std.sys.run_bytes(c, 0)).ok() ?? return Ran { ok: false, out: [], err: "$program couldn't be started" }
+    Ran { ok: !done.truncated && done.status is .Code { code } && code == 0, out: done.stdout.clone(), err: std.text.trim(std.text.from_utf8_lossy(done.stderr)) }
+}
+
+/// Names a file's contents: it changes when the file is replaced or edited.
+pub fn file_mark(abs: str) -> Option<str> needs { std.sys.Fs } {
+    let st = std.sys.Fs.stat(abs) ?? return .None
+    if st.kind is .File { .Some("${st.dev}:${st.inode}:${st.len}:${st.modified.ns}") } else { .None }
+}
+
+/// What a program says about a file, remembered until the file changes. Failures aren't remembered.
+pub fn ask_about(abs: str, what: str, program: str, args: Vec<str>) -> Option<str> needs { Memory, std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    let mark = file_mark(abs) ?? return .None
+    let key = "about:$what:$mark"
+    while !Memory.begin(key) { std.sys.Clock.sleep(std.time.millis(10)) }
+    defer Memory.end(key)
+    if Memory.kept(key, now_ms()) is .Some(saved) { return .Some(saved.clone()) }
+    let ran = run_program(program, args, 600_000)
+    if !ran.ok { return .None }
+    let text = std.text.from_utf8_lossy(ran.out)
+    let now = now_ms()
+    Memory.keep(key, text, now, now + 3_600_000)
+    .Some(text)
+}
+
+/// The streams of one kind ("a", "s", "t" or "" for all), with the fields asked for.
+pub fn probe_streams(abs: str, kind: str, entries: str) -> Vec<std.json.Value> needs { Memory, std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    let args: Vec<str> = ["-v", "error"]
+    if kind != "" { args.push("-select_streams"); args.push(kind.clone()) }
+    let rest: Vec<str> = ["-show_entries", entries.clone(), "-of", "json", abs.clone()]
+    args.append_move(move rest)
+    let text = ask_about(abs, "streams:$kind:$entries", "ffprobe", args) ?? return []
+    let v = (try std.json.Value.parse(text)).ok() ?? return []
+    let list = v.get_view("streams") ?? return []
+    let out: Vec<std.json.Value> = []
+    for i in 0..list.len() { if list.at_view(i) is .Some(s) { out.push(s.to_owned()) } }
+    out
+}
+
+/// Seconds, or 0 when it can't be told.
+pub fn duration_of(abs: str) -> f64 needs { Memory, std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    let text = ask_about(abs, "duration", "ffprobe", ["-v", "error", "-show_entries", "format=duration", "-of", "default=noprint_wrappers=1:nokey=1", abs.clone()]) ?? return 0.0
+    let n = std.num.parse_f64(std.text.trim(text)) ?? 0.0
+    if n > 0.0 && n < 1.0e9 { n } else { 0.0 }
+}
+
+pub fn text_in(v: std.json.Value, key: str) -> Option<str> { match v.get_view(key) { .Some(x) => x.as_str(), .None => .None } }
+pub fn number_in(v: std.json.Value, key: str) -> Option<i64> { match v.get_view(key) { .Some(x) => x.as_i64(), .None => .None } }
+priv fn tag_in(v: std.json.Value, key: str) -> Option<str> { match v.get_view("tags") { .Some(t) => text_in(t.to_owned(), key), .None => .None } }
+
+@derive(std.Json, std.Eq)
+pub struct AudioTrack { pub index: i64, pub codec: str, pub language: str, pub label: str, pub channels: i64, @std.Json(rename: "isDefault") pub is_default: bool, @std.Json(rename: "sizeBytes") pub size: Option<i64> = .None }
+@derive(std.Json, std.Eq)
+pub struct SubtitleTrack { pub index: i64, pub codec: str, pub language: str, pub label: str, @std.Json(rename: "sizeBytes") pub size: Option<i64> = .None }
+/// A subtitle file beside its video. Their indexes count down from -1.
+pub struct Sidecar { pub track: SubtitleTrack, pub path: str }
+
+priv fn read_audio(s: std.json.Value) -> Option<AudioTrack> {
+    let index = number_in(s, "index") ?? return .None
+    let codec = text_in(s, "codec_name") ?? return .None
+    let language = std.text.lower(tag_in(s, "language") ?? "und")
+    let title = std.text.trim(tag_in(s, "title") ?? "")
+    let channels = number_in(s, "channels") ?? 0
+    let sound = if channels == 1 { "Mono" } else if channels == 2 { "Stereo" } else if channels > 0 { "$channels channels" } else { "Audio" }
+    let name = if title != "" { title } else if language == "und" { "Unknown language" } else { std.text.upper(language) }
+    let is_default = match s.get_view("disposition") { .Some(d) => number_in(d.to_owned(), "default") == .Some(1), .None => false }
+    .Some(AudioTrack { index, codec, language, label: "$name · $sound", channels, is_default })
+}
+
+pub fn audio_tracks(abs: str) -> Vec<AudioTrack> needs { Memory, std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    let out: Vec<AudioTrack> = []
+    for s in probe_streams(abs, "a", "stream=index,codec_name,channels:stream_disposition=default:stream_tags=language,title") { if read_audio(s) is .Some(t) { out.push(t.clone()) } }
+    out
+}
+
+priv fn read_subtitle(s: std.json.Value) -> Option<SubtitleTrack> {
+    let index = number_in(s, "index") ?? return .None
+    let codec = text_in(s, "codec_name") ?? return .None
+    let texts: Vec<str> = ["ass", "ssa", "subrip", "webvtt", "mov_text", "text"]
+    if !texts.contains(codec) { return .None }
+    let language = tag_in(s, "language") ?? "und"
+    .Some(SubtitleTrack { index, codec, label: tag_in(s, "title") ?? "${std.text.upper(language)} subtitles", language })
+}
+
+test "tracks are named by their title, then their language" {
+    let a = read_audio(std.json.Value.parse("{\"index\":1,\"codec_name\":\"aac\",\"channels\":1,\"disposition\":{\"default\":1},\"tags\":{\"language\":\"JPN\"}}")?)
+    assert a is .Some(t) && t.label == "JPN · Mono" && t.language == "jpn" && t.is_default
+    let b = read_audio(std.json.Value.parse("{\"index\":2,\"codec_name\":\"flac\",\"channels\":6,\"tags\":{\"title\":\" Commentary \"}}")?)
+    assert b is .Some(t) && t.label == "Commentary · 6 channels" && t.language == "und" && !t.is_default
+    assert read_subtitle(std.json.Value.parse("{\"index\":3,\"codec_name\":\"hdmv_pgs_subtitle\"}")?).is_none()
+}
+
+/// The language and label the part of a name after the video's own gives.
+priv fn sidecar_name(suffix: str) -> (str, str) {
+    let words = suffix.replace(".", " ").replace("_", " ").replace("-", " ").split(" ")
+    let last = words[words.len() - 1].clone()
+    let known = (last.len() == 2 || last.len() == 3) && std.text.skip_bytes(last, 0, { c => (c | 32) >= 'a' && (c | 32) <= 'z' }) == last.len()
+    let language = if known { std.text.ascii_lower_str(last) } else { "und" }
+    if suffix == "" { return (language, "External subtitles") }
+    (language.clone(), if known { "${std.text.upper(language)} subtitles" } else { one_line(std.text.join(words, " ")) })
+}
+
+test "subtitle files are named by how their names end" {
+    assert sidecar_name("en") == ("en", "EN subtitles") && sidecar_name("") == ("und", "External subtitles")
+    assert sidecar_name("Signs_and.songs") == ("und", "Signs and songs") && sidecar_name("full.jpn") == ("jpn", "JPN subtitles")
+}
+
+pub fn sidecars(abs: str) -> Vec<Sidecar> needs { std.sys.Fs } {
+    let folder = parent_path(abs) ?? return []
+    let own = stem(base_name(abs))
+    let names: Vec<str> = []
+    for e in std.sys.Fs.list(folder) ?? [] {
+        let end = extension(e.name)
+        if e.kind is .File && (end == ".ass" || end == ".srt") && e.name.starts_with("$own.") { names.push(e.name.clone()) }
+    }
+    names.sort_by { a, b => std.Ord.cmp(std.text.lower(a), std.text.lower(b)) }
+    let out: Vec<Sidecar> = []
+    for name in names {
+        let end = extension(name)
+        let from = std.num.min(own.len() + 1, name.len() - end.len())
+        let (language, label) = sidecar_name(name[from..std.num.max(from, name.len() - end.len())].clone())
+        out.push(Sidecar { track: SubtitleTrack { index: -(out.len().to_i64() + 1), codec: if end == ".ass" { "ass" } else { "subrip" }, language, label }, path: "$folder/$name" })
+    }
+    out
+}
+
+pub fn subtitle_tracks(abs: str) -> Vec<SubtitleTrack> needs { Memory, std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    let out: Vec<SubtitleTrack> = []
+    for s in probe_streams(abs, "s", "stream=index,codec_name:stream_tags=language,title") { if read_subtitle(s) is .Some(t) { out.push(t.clone()) } }
+    for s in sidecars(abs) { out.push(s.track.clone()) }
+    out
+}
+
+@derive(sql.Row)
+priv struct TrackSizeRow { stream_index: i64, size_bytes: i64 }
+
+/// How big each track is, once the file has been scanned as it is now.
+priv fn track_sizes(rel: str, abs: str, kind: str) -> Map<i64, i64> needs { sql.Db, std.sys.Fs } fails { sql.Error } {
+    let out: Map<i64, i64> = Map.new()
+    let st = std.sys.Fs.stat(abs) ?? return out
+    let rows = sql"SELECT stream_index, size_bytes FROM media_scan_tracks WHERE kind = $kind AND source_rel = (SELECT source_rel FROM media_scans WHERE source_rel = $rel AND status = 'complete' AND file_size = ${st.len.to_i64()} AND modified_at = ${st.modified.ns / 1_000_000})".query_as<TrackSizeRow>()?
+    for r in rows { out.insert(r.stream_index, r.size_bytes) }
+    out
+}
+
+pub fn audio_reply(rel: str, abs: str) -> Reply needs { Memory, sql.Db, std.sys.Fs, std.sys.Clock, std.sys.Process } fails { sql.Error } {
+    let sizes = track_sizes(rel, abs, "audio")?
+    Reply.json([AudioTrack { size: sizes.lookup(t.index), ..t.clone() } for t in audio_tracks(abs)])
+}
+pub fn subtitles_reply(rel: str, abs: str) -> Reply needs { Memory, sql.Db, std.sys.Fs, std.sys.Clock, std.sys.Process } fails { sql.Error } {
+    let sizes = track_sizes(rel, abs, "subtitle")?
+    Reply.json([SubtitleTrack { size: sizes.lookup(t.index), ..t.clone() } for t in subtitle_tracks(abs)])
+}

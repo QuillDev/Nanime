@@ -78,8 +78,8 @@ pub layer Memory.Live: Memory {
 }
 
 priv fn add_kept(mut all: Map<str, Kept>, key: str, value: str, now: i64, until: i64) {
-    if all.len() >= 200 {
-        for k in all.keys() { if all.len() >= 200 || (all.get_view(k) is .Some(old) && old.until <= now) { let _ = all.shift_remove(k) } }
+    if all.len() >= 1000 {
+        for k in all.keys() { if all.len() >= 1000 || (all.get_view(k) is .Some(old) && old.until <= now) { let _ = all.shift_remove(k) } }
     }
     all.insert(key.clone(), Kept { value: value.clone(), until })
 }
@@ -106,12 +106,17 @@ pub shareable service Chores {
     fn ask(chore: Chore)
     /// Waits for the next one. None once the server is stopping.
     fn next() -> Option<Chore>
+    /// Asks for a video's seek previews.
+    fn ask_previews(abs: str)
+    fn next_previews() -> Option<str>
     fn stop()
     fn stopping() -> bool
 }
-pub layer Chores.Queue(line: std.sync.Channel<Chore>): Chores {
+pub layer Chores.Queue(line: std.sync.Channel<Chore>, previews: std.sync.Channel<str>): Chores {
     fn ask(chore: Chore) { let _ = line.send(chore.clone()) }
     fn next() -> Option<Chore> { (try line.recv()).ok() }
-    fn stop() { line.close() }
+    fn ask_previews(abs: str) { let _ = previews.send(abs.clone()) }
+    fn next_previews() -> Option<str> { (try previews.recv()).ok() }
+    fn stop() { line.close(); previews.close() }
     fn stopping() -> bool { line.is_closed() }
 }
