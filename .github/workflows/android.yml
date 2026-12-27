@@ -49,6 +49,15 @@ jobs:
         with:
           distribution: temurin
           java-version: 21
+      - name: Find the 32-bit compiler's key
+        id: armv7
+        run: echo "key=$(./armv7-compiler.sh --key)" >> "$GITHUB_OUTPUT"
+      # Saved by armv7-compiler.yml on main. A release can't read what another release saved.
+      - name: Restore the 32-bit compiler
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/nanime-blood-armv7
+          key: blood-armv7-${{ steps.armv7.outputs.key }}
       - name: Build phone and TV libraries
         run: ANDROID_NDK_HOME="$ANDROID_HOME/ndk/29.0.14206865" ./build.sh --release --native-only
       - name: Set up Gradle
