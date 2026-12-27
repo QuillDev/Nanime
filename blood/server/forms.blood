@@ -58,6 +58,28 @@ pub fn part_text(parts: Vec<FormPart>, name: str) -> Option<str> {
     .None
 }
 
+pub fn text_part(name: str, value: str) -> FormPart { FormPart { name: name.clone(), file: .None, body: std.bytes.of_str(value) } }
+
+/// The body of a `multipart/form-data` request.
+pub fn form_bytes(parts: Vec<FormPart>, mark: str) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    for p in parts {
+        out.push_str("--$mark\r\nContent-Disposition: form-data; name=\"${p.name}\"")
+        if p.file is .Some(f) { out.push_str("; filename=\"${f.replace("\"", "%22").replace("\r", "%0D").replace("\n", "%0A")}\"\r\nContent-Type: application/octet-stream") }
+        out.push_str("\r\n\r\n")
+        out.push_bytes(p.body)
+        out.push_str("\r\n")
+    }
+    out.push_str("--$mark--\r\n")
+    std.bytes.Bytes.into_vec(move out)
+}
+
+test "a form that is sent reads back the same" {
+    let body = form_bytes([text_part("tags", "a"), FormPart { name: "torrents", file: .Some("a \"b\".torrent"), body: [13, 10, 0, 255] }], "x")
+    let parts = form_parts(Request { method: .Post, path: "/", query: [], headers: [("content-type", "multipart/form-data; boundary=x")], body, address: "" }) ?? []
+    assert parts.len() == 2 && part_text(parts, "tags") == .Some("a") && parts[1].file == .Some("a \"b\".torrent") && parts[1].body.len() == 4
+}
+
 test "form parts keep their bytes, and a cut-off form is refused" {
     let body = "--x\r\nContent-Disposition: form-data; name=\"offset\"\r\n\r\n12\r\n--x\r\nContent-Disposition: form-data; name=\"chunk\"; filename=\"a.bin\"\r\nContent-Type: application/octet-stream\r\n\r\na\r\n-b\r\n--x--\r\n"
     let r = Request { method: .Post, path: "/", query: [], headers: [("content-type", "multipart/form-data; boundary=x")], body: std.bytes.of_str(body), address: "" }

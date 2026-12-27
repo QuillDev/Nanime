@@ -1,0 +1,338 @@
+/// Videos fetched straight from a link. Each downloads beside the library, then is linked into place.
+namespace nanime.server
+
+@derive(sql.Row)
+pub struct FileJob { pub id: str, pub show_folder: str, pub file_name: str, pub url: str, pub headers: str, pub format: str, pub state: str, pub received: i64, pub size: i64, pub error: Option<str>, pub added_at: i64, pub source_id: Option<str>, pub episode_url: Option<str> }
+pub const FILE_JOB: str = "id, show_folder, file_name, url, headers, format, state, received, size, error, added_at, source_id, episode_url"
+pub fn FileJob.place(j: FileJob) -> str { "${j.show_folder}/${j.file_name}" }
+
+@derive(Copy)
+pub struct Live { pub received: u64, pub size: u64, pub speed: f64, pub stop: bool, pub sampled_at: i64, pub sampled: u64, pub saved_at: i64 }
+
+/// Counts what has arrived, with the speed over the last second or more.
+pub fn Live.at(l: Live, received: u64, size: u64, now: i64) -> Live {
+    let out = Live { received, size, ..l }
+    if now - l.sampled_at < 1000 { return out }
+    let gained = if received > l.sampled { (received - l.sampled).to_f64() } else { 0.0 }
+    Live { speed: gained * 1000.0 / (now - l.sampled_at).to_f64(), sampled_at: now, sampled: received, ..out }
+}
+
+test "speed is measured over at least a second" {
+    let l = Live { received: 0, size: 0, speed: 0.0, stop: false, sampled_at: 1000, sampled: 0, saved_at: 0 }
+    assert l.at(500, 900, 1500).speed == 0.0 && l.at(500, 900, 1500).received == 500
+    assert l.at(4000, 9000, 3000).speed == 2000.0
+}
+
+pub struct Moving { pub live: Map<str, Live>, pub claims: Map<str, u64>, pub seen: Map<str, u64>, pub reads: u64 }
+
+/// Downloads running now, and the paths that unfinished downloads and torrents hold.
+pub shareable service Transfers {
+    fn begin(id: str, received: u64, size: u64, now: i64) -> bool
+    fn end(id: str)
+    fn live(id: str) -> Option<Live>
+    fn stop(id: str)
+    /// Notes progress. True when it is time to save it.
+    fn report(id: str, received: u64, size: u64, now: i64) -> bool
+    fn keep_claim(key: str, claim: u64)
+    fn take_claim(key: str) -> Option<u64>
+    /// Numbers a look at qBittorrent, so an older answer never replaces a newer one.
+    fn next_read() -> u64
+    fn is_newer(tag: str, read: u64) -> bool
+    fn saw(tag: str, read: u64)
+}
+pub layer Transfers.Memory: Transfers {
+    let state: std.sync.Mutex<Moving> = std.sync.Mutex.new(Moving { live: Map.new(), claims: Map.new(), seen: Map.new(), reads: 0 })
+
+    fn begin(id: str, received: u64, size: u64, now: i64) -> bool {
+        state.with { mut s => if s.live.contains(id) { false } else { s.live.insert(id.clone(), Live { received, size, speed: 0.0, stop: false, sampled_at: now, sampled: received, saved_at: 0 }); true } }
+    }
+    fn end(id: str) { state.with { mut s => let _ = s.live.remove(id) } }
+    fn live(id: str) -> Option<Live> { state.with { mut s => s.live.lookup(id) } }
+    fn stop(id: str) { state.with { mut s => let _ = s.live.modify(id, { mut l => l.stop = true }) } }
+    fn report(id: str, received: u64, size: u64, now: i64) -> bool {
+        state.with { mut s =>
+            let due = false
+            let _ = s.live.modify(id, { mut l => due = now - l.saved_at >= 2000; l = l.at(received, size, now); if due { l.saved_at = now } })
+            due
+        }
+    }
+    fn keep_claim(key: str, claim: u64) { state.with { mut s => s.claims.insert(key.clone(), claim) } }
+    fn take_claim(key: str) -> Option<u64> { state.with { mut s => s.claims.remove(key) } }
+    fn next_read() -> u64 { state.with { mut s => s.reads += 1; s.reads } }
+    fn is_newer(tag: str, read: u64) -> bool { state.with { mut s => read >= (s.seen.lookup(tag) ?? 0) } }
+    fn saw(tag: str, read: u64) { state.with { mut s => s.seen.insert(tag.clone(), read) } }
+}
+
+/// Why a download failed, in words for the admin.
+priv struct Broken { why: str }
+priv fn broken(why: str) -> Broken { Broken { why: why.clone() } }
+
+priv fn give_up_claim(key: str) needs { Transfers, Gate } { if Transfers.take_claim(key) is .Some(id) { Gate.release(id) } }
+
+pub fn file_jobs() -> Vec<FileJob> needs { sql.Db } fails { sql.Error } { sql"SELECT ${sql.frag(FILE_JOB)} FROM download_jobs ORDER BY added_at, rowid".query_as<FileJob>()? }
+priv fn file_job(id: str) -> Option<FileJob> needs { sql.Db } fails { sql.Error } { sql"SELECT ${sql.frag(FILE_JOB)} FROM download_jobs WHERE id = $id".query_opt<FileJob>()? }
+
+/// Holds every unfinished download's place again after a restart.
+pub fn hold_downloads() needs { Transfers, Gate, sql.Db } fails { sql.Error } {
+    for j in file_jobs()? {
+        let claim = (try claim_paths([j.place()], true)).ok()
+        if claim is .Some(id) { Transfers.keep_claim(j.id, id) } else { let _ = sql"UPDATE download_jobs SET state = 'failed', error = 'Its destination is busy' WHERE id = ${j.id}".exec()? }
+    }
+}
+
+/// Queues all of these or none. Each place must be free.
+pub fn queue_files(jobs: Vec<FileJob>, site: Site) needs { Transfers, Gate, sql.Db, std.sys.Fs } fails { Refused, sql.Error } {
+    let places: Vec<str> = []
+    for j in jobs {
+        let place = j.place()
+        if places.contains(place) || (try std.sys.Fs.stat("${site.media_root}/$place")).is_ok() { fail refused(409, "A file with that name already exists") }
+        places.push(place)
+    }
+    for j in jobs {
+        let claim = try claim_paths([j.place()], true)
+        match claim { .Ok(id) => Transfers.keep_claim(j.id, id), .Err(e) => { for k in jobs { give_up_claim(k.id) }; fail e.clone() } }
+    }
+    let saved = try sql.tx_write({ tx => provide { sql.InTx(tx.id()) } {
+        for j in jobs { let _ = sql"INSERT INTO download_jobs (id, show_folder, file_name, url, headers, format, state, added_at, source_id, episode_url) VALUES (${j.id}, ${j.show_folder}, ${j.file_name}, ${j.url}, ${j.headers}, ${j.format}, 'queued', ${j.added_at}, ${j.source_id}, ${j.episode_url})".exec()? }
+    } })
+    if saved is .Err(e) { for j in jobs { give_up_claim(j.id) }; fail e.clone() }
+}
+
+/// Stops a running download and waits briefly, so what it reports next is final.
+priv fn halt(id: str) needs { Transfers, std.sys.Clock } {
+    Transfers.stop(id)
+    for _ in 0..100 { if Transfers.live(id).is_none() { return }; std.sys.Clock.sleep(std.time.millis(10)) }
+}
+
+/// False when there is no such download.
+pub fn control_file(id: str, action: str, site: Site) -> bool needs { Transfers, Gate, sql.Db, std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+    let j = file_job(id)? ?? return false
+    match action {
+        "pause" => { if sql"UPDATE download_jobs SET state = 'paused', error = NULL WHERE id = $id AND state IN ('queued', 'downloading')".exec()? > 0 { halt(id) } }
+        "resume" => { let _ = sql"UPDATE download_jobs SET state = 'queued', error = NULL WHERE id = $id AND state IN ('paused', 'failed')".exec()? }
+        _ => {
+            let _ = sql"DELETE FROM download_jobs WHERE id = $id".exec()?
+            halt(id)
+            give_up_claim(j.id)
+            // One still winding down removes this itself.
+            if Transfers.live(id).is_none() { std.sys.Fs.remove(part_path(site, id)) ?? () }
+        }
+    }
+    true
+}
+
+priv fn part_path(site: Site, id: str) -> str { "${site.media_root}/.nanime-downloads/$id.part" }
+
+/// Where a reply's bytes go. `size` is 0 when the site doesn't say.
+@derive(std.Eq, Copy)
+priv struct Piece { start: u64, size: u64 }
+
+/// None when a partial reply isn't the part that was asked for. A whole one starts the file again.
+priv fn piece_of(status: u16, range: str, length: str, have: u64) -> Option<Piece> {
+    if status != 206 { return .Some(Piece { start: 0, size: std.num.parse_u64(length) ?? 0 }) }
+    if !range.starts_with("bytes ") { return .None }
+    let dash = range.find("-") ?? return .None
+    let slash = range.find("/") ?? return .None
+    let first = std.num.parse_u64(range[6..dash]) ?? return .None
+    if first != have { return .None }
+    let total = range[slash + 1..].clone()
+    if total == "*" { return .Some(Piece { start: have, size: 0 }) }
+    .Some(Piece { start: have, size: std.num.parse_u64(total) ?? return .None })
+}
+
+test "a resumed file continues only from the right place" {
+    assert piece_of(206, "bytes 100-199/400", "100", 100) == .Some(Piece { start: 100, size: 400 })
+    assert piece_of(206, "bytes 0-399/400", "400", 100).is_none() && piece_of(206, "", "400", 100).is_none()
+    assert piece_of(200, "", "400", 100) == .Some(Piece { start: 0, size: 400 })
+    assert piece_of(206, "bytes 5-9/*", "5", 5) == .Some(Piece { start: 5, size: 0 })
+}
+
+priv enum Answer { Moved(str), Status(u16), Wrong, Stopped, Got { received: u64, size: u64 } }
+
+priv fn is_stopped(id: str) -> bool needs { Transfers, Chores } { Chores.stopping() || (Transfers.live(id) is .Some(l) && l.stop) }
+
+priv fn note_progress(id: str, received: u64, size: u64) needs { Transfers, sql.Db, std.sys.Clock } {
+    if Transfers.report(id, received, size, now_ms()) { let _: Option<i64> = try sql"UPDATE download_jobs SET received = ${received.to_i64()}, size = ${size.to_i64()} WHERE id = $id".exec() }
+}
+
+/// Sends one request and writes its reply into the part file.
+priv fn fetch_piece(request: http.ClientRequest, id: str, part: str, have: u64) -> Answer
+    needs { Transfers, Chores, sql.Db, std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, http.Tls, http.HostLookup } fails { http.ClientError, std.sys.IoError }
+{
+    let s = nako_tls.open(request, http.StreamConfig { allow_http: true, allow_private_ips: true })?
+    defer http.HttpStream.close(move s)
+    if s.is_redirect() && s.header("location") is .Some(to) { return .Moved(to.clone()) }
+    if !s.is_ok() { return .Status(s.status()) }
+    let where = piece_of(s.status(), s.header("content-range") ?? "", s.header("content-length") ?? "", have) ?? return .Wrong
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(part), if where.start > 0 { .Append } else { .Truncate }, 0x180)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let received = where.start
+    while true {
+        let .Some(chunk) = s.next_chunk()? else { break }
+        if is_stopped(id) { return .Stopped }
+        std.sys.Fs.write_all(fd, chunk)?
+        received += chunk.len()
+        note_progress(id, received, where.size)
+    }
+    .Got { received, size: where.size }
+}
+
+priv fn same_origin(a: str, b: str) -> bool {
+    let x = (try std.url.parse(a)).ok() ?? return false
+    let y = (try std.url.parse(b)).ok() ?? return false
+    x.scheme == y.scheme && x.host == y.host && x.port == y.port
+}
+
+/// Downloads a plain file, going on from a partial copy and asking again when it comes in pieces. False when stopped.
+priv fn download_file(j: FileJob, part: str) -> bool
+    needs { Transfers, Chores, sql.Db, std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, http.Tls, http.HostLookup } fails { Broken }
+{
+    let headers = std.json.decode<Map<str, str>>(j.headers) ?? Map.new()
+    let url = j.url.clone()
+    let moves: u64 = 0
+    while !is_stopped(j.id) {
+        let have: u64 = match (try std.sys.Fs.stat(part)) { .Ok(st) => st.len, .Err(_) => 0 }
+        let r = http.ClientRequest.get(url).with_timeout(http.ClientTimeout { connect_ms: 15_000, headers_ms: 60_000, total_ms: 0, idle_ms: 60_000 })
+        r = with_headers(r, [("accept", "*/*"), ("user-agent", "Nanime")])
+        for name in headers.keys() {
+            let low = std.text.ascii_lower_str(name)
+            // Credentials stay with the site they were given for.
+            if (low == "authorization" || low == "cookie") && !same_origin(url, j.url) { continue }
+            r = with_headers(r, [(name.clone(), headers.lookup(name) ?? "")])
+        }
+        if have > 0 { r = with_headers(r, [("range", "bytes=$have-")]) }
+        let answer = try { fetch_piece(r, j.id, part, have)? } catch { _ => fail broken("The download stopped unexpectedly") }
+        match answer {
+            .Moved(to) => {
+                moves += 1
+                let next = std.url.resolve(url, to) ?? fail broken("The source sent a broken redirect")
+                if moves > 10 || (next.scheme != "http" && next.scheme != "https") { fail broken("The source sent a broken redirect") }
+                url = next.text.clone()
+            }
+            .Status(code) => { if code == 416 && have > 0 && have.to_i64() == j.size { return true }; fail broken("The source answered $code") }
+            .Wrong => fail broken("The source sent a different part of the file than was asked for"),
+            .Stopped => return false,
+            .Got { received, size } => {
+                if size == 0 || received >= size { note_progress(j.id, received, received); return true }
+                if received == have { fail broken("The source stopped sending the file ($received of $size bytes)") }
+            }
+        }
+    }
+    false
+}
+
+/// `01:02:03.5` in seconds.
+pub fn clock_seconds(text: str) -> f64 {
+    let total: f64 = 0.0
+    for p in text.split(":") { total = total * 60.0 + (std.num.parse_f64(p) ?? 0.0) }
+    total
+}
+
+/// What ffmpeg has said so far about a stream it is copying.
+priv struct Copying { length: f64, done: f64, bytes: u64, said: str }
+priv fn Copying.hear(mut c: Copying, line: str) {
+    let at = line.find("=") ?? 0
+    if at > 0 && std.text.skip_bytes(line, 0, { b => std.text.is_ascii_lower(b) || std.text.is_ascii_digit(b) || b == '_' }) == at {
+        let value = std.text.trim(line[at + 1..].clone())
+        if line.starts_with("out_time_us=") { c.done = (std.num.parse_f64(value) ?? 0.0) / 1_000_000.0 }
+        if line.starts_with("total_size=") { c.bytes = std.num.parse_u64(value) ?? c.bytes }
+        return
+    }
+    if (try line.find("Duration: ")) is .Ok(from) { c.length = clock_seconds(line[from + 10..].clone().split(",")[0]) }
+    if line != "" { c.said = line.clone() }
+}
+/// A guess at the whole size, from how much of the length is done. 0 before there is enough to go on.
+priv fn Copying.size(c: Copying) -> u64 {
+    if c.length <= 0.0 { return 0 }
+    let part = std.num.min(c.done / c.length, 0.999)
+    if part > 0.01 { std.f64.round(c.bytes.to_f64() / part).to_u64() } else { 0 }
+}
+
+test "ffmpeg's lines give the length, the progress and the last thing it said" {
+    let c = Copying { length: 0.0, done: 0.0, bytes: 0, said: "" }
+    for line in ["  Duration: 00:01:40.00, start: 0.0", "out_time_us=50000000", "total_size=1000", "progress=continue", "Server returned 404", ""] { c.hear(line) }
+    assert c.size() == 2000 && c.said == "Server returned 404" && clock_seconds("01:00:01.5") == 3601.5
+}
+
+/// Copies an HLS stream into one MP4. A paused one starts over. False when stopped.
+priv fn download_hls(j: FileJob, part: str) -> bool needs { Transfers, Chores, sql.Db, std.sys.Fs, std.sys.Clock, std.sys.Process } fails { Broken } {
+    std.sys.Fs.remove(part) ?? ()
+    let headers = std.json.decode<Map<str, str>>(j.headers) ?? Map.new()
+    let lines = ""
+    for name in headers.keys() { lines.push("$name: ${headers.lookup(name) ?? ""}\r\n") }
+    let c = std.sys.command("ffmpeg")
+    c.args = ["-nostdin", "-hide_banner", "-loglevel", "info", "-nostats", "-y", "-protocol_whitelist", "http,https,tcp,tls,crypto"]
+    if lines != "" { c.args.push("-headers"); c.args.push(lines) }
+    // Some sites leave .m3u8 off, and ffmpeg won't guess.
+    let rest: Vec<str> = ["-f", "hls", "-i", j.url.clone(), "-sn", "-dn", "-c", "copy", "-bsf:a", "aac_adtstoasc", "-progress", "pipe:1", "-f", "mp4", part.clone()]
+    c.args.append_move(move rest)
+    let child = std.sys.spawn_io(c, std.sys.SpawnOptions { stdin: .Null, stdout: .Capture, stderr: .MergeStdout, own_group: true, reset_sigpipe: true }) ?? fail broken("ffmpeg couldn't be started")
+    let state = Copying { length: 0.0, done: 0.0, bytes: 0, said: "" }
+    let text = std.bytes.Bytes.new()
+    while true {
+        if is_stopped(j.id) { std.sys.IoChild.abort(move child); return false }
+        let n: Option<u64> = try { .Some(child.read_stdout_within(mut text, 250_000_000)?) } catch { std.sys.IoError { kind, .. } => if kind is .TimedOut { .None } else { .Some(0) } }
+        if n == .Some(0) { break }
+        while std.bytes.find_byte_opt(text.view_of(), '\n') is .Some(at) {
+            state.hear(std.text.trim(std.text.from_utf8_lossy(text.view_of()[..at])))
+            text.consume(at + 1)
+        }
+        if state.bytes > 0 { note_progress(j.id, state.bytes, state.size()) }
+    }
+    let ended = (try std.sys.IoChild.wait(move child)).ok()
+    if !(ended is .Some(.Code { code }) && code == 0) { fail broken(if state.said == "" { "ffmpeg could not read the stream" } else { "ffmpeg: ${state.said[..state.said.floor_char_boundary(std.num.min(state.said.len(), 300))]}" }) }
+    true
+}
+
+/// Puts a whole download in the library. It never replaces a file.
+priv fn land(j: FileJob, part: str, site: Site) needs { Transfers, Gate, Scans, Chores, sql.Db, std.sys.Fs } fails { Broken, sql.Error } {
+    let folder = make_folders(site.media_root, [j.show_folder.clone()]) ?? fail broken("The show folder can't be used")
+    Scans.begin_change()
+    defer Scans.end_change()
+    try { std.sys.Fs.link_os(std.path.OsPath.from_str(part), std.path.OsPath.from_str("$folder/${j.file_name}"))? } catch {
+        std.sys.IoError { kind, .. } => fail broken(if kind is .Exists { "A file with that name already exists" } else { "Could not move the download into the library" })
+    }
+    std.sys.Fs.remove(part) ?? ()
+    let _ = sql"DELETE FROM download_jobs WHERE id = ${j.id}".exec()?
+    give_up_claim(j.id)
+}
+
+priv fn run_file(j: FileJob, site: Site)
+    needs { nako_tls.C, Transfers, Gate, Scans, Chores, sql.Db, std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Process, http.HostLookup } fails { Broken, sql.Error }
+{
+    if j.source_id.is_some() { fail broken("Its source was removed") }
+    if make_folders(site.media_root, [".nanime-downloads"]).is_none() { fail broken("Download storage is unavailable") }
+    let part = part_path(site, j.id)
+    let whole = if j.format == "hls" { download_hls(j, part)? } else { provide { nako_tls.OpenSsl() } { download_file(j, part)? } }
+    if whole && !is_stopped(j.id) { land(j, part, site)?; Chores.ask(.Rescan) }
+}
+
+/// Takes the oldest queued download, if there is one, and sees it through.
+priv fn next_file(site: Site) -> bool
+    needs { nako_tls.C, Transfers, Gate, Scans, Chores, sql.Db, std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Process, http.HostLookup } fails { sql.Error }
+{
+    for j in sql"SELECT ${sql.frag(FILE_JOB)} FROM download_jobs WHERE state = 'queued' ORDER BY added_at, rowid".query_as<FileJob>()? {
+        if !Transfers.begin(j.id, j.received.to_u64(), j.size.to_u64(), now_ms()) { continue }
+        defer {
+            Transfers.end(j.id)
+            if (try file_job(j.id)) is .Ok(.None) { std.sys.Fs.remove(part_path(site, j.id)) ?? () }
+        }
+        if sql"UPDATE download_jobs SET state = 'downloading', error = NULL WHERE id = ${j.id} AND state = 'queued'".exec()? == 0 { continue }
+        let why: Option<str> = try { run_file(j, site)?; .None } catch { Broken { why } => .Some(why), _ => .Some("The download stopped unexpectedly") }
+        if Transfers.live(j.id) is .Some(l) { let _ = sql"UPDATE download_jobs SET received = ${l.received.to_i64()}, size = ${l.size.to_i64()} WHERE id = ${j.id}".exec()? }
+        if why.is_some() { let _ = sql"UPDATE download_jobs SET state = 'failed', error = $why WHERE id = ${j.id} AND state = 'downloading'".exec()? }
+        return true
+    }
+    false
+}
+
+/// One of the threads that download. The rest of the queue waits its turn.
+pub fn run_downloads(site: Site)
+    needs { nako_tls.C, nako_sqlite.C, Transfers, Gate, Scans, Chores, std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Stdio, http.HostLookup }
+{
+    try {
+        provide { nako_sqlite.Open(site.database) } {
+            while !Chores.stopping() { if !(next_file(site) ?? false) { std.sys.Clock.sleep(std.time.millis(200)) } }
+        }
+    } catch { _ => std.sys.Stdio.eprintln("nanime: a download thread couldn't open the database") }
+}
