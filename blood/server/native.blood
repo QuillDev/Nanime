@@ -1,0 +1,16 @@
+/// What the standard library has no call for.
+namespace nanime.server
+
+pub shareable extern service C {
+    priv fn getpeername(fd: i32, @ptr mut addr: [u8], mut len: u32) -> i32 = "getpeername";
+}
+
+/// Who is at the other end of a socket, or "unknown".
+pub fn peer_address(raw: i32) -> str needs { C } {
+    let addr = Vec.zeroed_u8(128)
+    let len: u32 = 128
+    if C.getpeername(raw, mut addr, mut len) != 0 { return "unknown" }
+    // AF_INET. The server listens on IPv4 unless told otherwise.
+    if addr[0] == 2 { return "${addr[4]}.${addr[5]}.${addr[6]}.${addr[7]}" }
+    std.enc.hex_str(addr.view_of()[8..24])
+}

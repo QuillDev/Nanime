@@ -1,7 +1,7 @@
 /// The app, its browser and Android entry points, and the kit they draw with.
 Workspace {
     members: [
-        "client", "web", "android",
+        "client", "web", "android", "server", "sqlite",
         "nako-native/native",
         "nako-native/desktop",
         "nako-native/platform",
@@ -30,6 +30,11 @@ Workspace {
         "nako-native/renderer/appkit",
         "nako-native/renderer/metal",
         "nako-native/renderer/metal_frame",
+    ]
+    grants: [
+        Grant { via: ["http", "schedule"], caps: [.Clock] }
+        Grant { via: ["http", "tls"], caps: [.Fs] }
+        Grant { via: ["http", "tls.io"], caps: [.Fs, .Net] }
     ]
     toolchain: "0.0.24"
 }

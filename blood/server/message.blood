@@ -1,0 +1,75 @@
+/// Requests and replies as the routes see them.
+namespace nanime.server
+
+pub struct Request {
+    pub method: http.Method
+    /// As sent, without the query. Percent escapes stay.
+    pub path: str
+    pub query: Vec<(str, str)>
+    /// Names are in lower case.
+    pub headers: Vec<(str, str)>
+    pub body: Vec<u8>
+    pub address: str
+}
+
+pub fn Request.header(r: Request, name: str) -> Option<str> {
+    for h in r.headers { if h.0 == name { return .Some(h.1.clone()) } }
+    .None
+}
+
+pub fn Request.param(r: Request, name: str) -> Option<str> { http.Form.get_cloned(r.query, name) }
+
+pub enum Body {
+    Bytes(Vec<u8>)
+    /// Bytes `from..to` of a file, sent as the client reads them.
+    File { path: str, from: u64, to: u64 }
+}
+
+pub struct Reply { pub status: u16, pub headers: Vec<(str, str)>, pub body: Body }
+
+pub fn Reply.text(status: u16, text: str) -> Reply {
+    Reply { status, headers: [("content-type", "text/plain;charset=utf-8")], body: .Bytes(std.bytes.of_str(text)) }
+}
+
+pub fn Reply.empty(status: u16) -> Reply { Reply { status, headers: [], body: .Bytes([]) } }
+
+pub fn Reply.json<T: std.Json>(value: T) -> Reply { Reply.json_as(200, value) }
+
+pub fn Reply.json_as<T: std.Json>(status: u16, value: T) -> Reply {
+    Reply { status, headers: [("content-type", "application/json;charset=utf-8")], body: .Bytes(std.bytes.of_str(std.json.encode(value))) }
+}
+
+/// Replaces a header that is already there.
+pub fn Reply.with(move r: Reply, name: str, value: str) -> Reply {
+    r.headers.retain { h => h.0 != name }
+    r.headers.push((name.clone(), value.clone()))
+    r
+}
+
+pub fn Reply.length(r: Reply) -> u64 { match r.body { .Bytes(b) => b.len(), .File { from, to, .. } => to - from } }
+
+/// The header lines between the request line and the blank line.
+pub fn parse_headers(lines: str) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    for line in lines.split("\r\n") {
+        let at = line.find(":") ?? continue
+        let name = line[..at].clone()
+        let value = line[at + 1..].clone()
+        out.push((std.text.ascii_lower_str(name).clone(), std.text.trim(value).clone()))
+    }
+    out
+}
+
+/// The status line and headers of a reply, up to and including the blank line.
+pub fn head_bytes(r: Reply, keep: bool) -> str {
+    let out = "HTTP/1.1 ${r.status} ${http.reason(r.status)}\r\n"
+    for h in r.headers {
+        // A value with a line break could add headers of its own.
+        if h.1.contains("\r") || h.1.contains("\n") { continue }
+        out.push("${h.0}: ${h.1}\r\n")
+    }
+    if r.status != 204 && r.status != 304 { out.push("content-length: ${r.length()}\r\n") }
+    if !keep { out.push("connection: close\r\n") }
+    out.push("\r\n")
+    out
+}

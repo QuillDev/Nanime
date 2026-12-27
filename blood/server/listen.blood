@@ -1,0 +1,240 @@
+/// One thread reads requests and writes replies. Workers answer them, so a slow one holds up nobody else.
+/// Blood's own server can't give a long reply a Content-Length, which seeking in a video needs.
+namespace nanime.server
+
+priv const MAX_BODY: u64 = 11_534_336
+priv const LISTENER: u64 = 0
+priv const WAKE: u64 = 1
+priv const FILE_CHUNK: u64 = 1_048_576
+
+pub struct Job { conn: u64, request: Request, keep: bool }
+pub struct Done { conn: u64, reply: Reply, head_only: bool, keep: bool }
+
+@derive(Copy)
+priv struct Sending { raw: i32, at: u64, to: u64 }
+
+@derive(Copy)
+priv enum Stage { Reading, Working, Writing }
+
+priv struct Conn {
+    raw: i32
+    address: str
+    rx: std.bytes.Bytes
+    scanned: u64 = 0
+    continued: bool = false
+    stage: Stage
+    tx: std.bytes.Bytes
+    sent: u64 = 0
+    file: Option<Sending> = .None
+    keep: bool = true
+}
+
+priv enum Read { More, Refused { status: u16 }, Whole { request: Request, keep: bool, used: u64 } }
+
+priv const LIMITS: http.ConnLimits = http.ConnLimits { max_head: 65_536, max_headers: 100, max_body: 11_534_336 }
+
+/// The first request in `rx`, once all of it has arrived.
+priv fn next(rx: [u8], mut scanned: u64, address: str) -> Read {
+    let (head, end) = match http.next_head(rx, mut scanned, LIMITS) {
+        .More => return .More,
+        .Refused { status, .. } => return .Refused { status },
+        .Whole { head, end } => (head, end),
+    }
+    let body: Vec<u8> = []
+    let used = end
+    if head.chunked {
+        let decoder = http.ChunkedDecoder.new()
+        let out = std.bytes.Bytes.new()
+        used += try { decoder.feed_bounded(rx[end..], mut out, MAX_BODY)? } catch {
+            http.BadReply { .. } => return .Refused { status: 400 },
+            http.BodyTooLarge { .. } => return .Refused { status: 413 },
+        }
+        if !decoder.is_done() { return .More }
+        body = std.bytes.Bytes.into_vec(move out)
+    } else {
+        if head.content_length > MAX_BODY { return .Refused { status: 413 } }
+        used += head.content_length
+        if rx.len() < used { return .More }
+        body = std.slice.to_vec(rx[end..used])
+    }
+    let from = head.headers.off.to_u64()
+    let lines = std.text.from_utf8_lossy(rx[from..from + head.headers.len.to_u64()])
+    .Whole {
+        request: Request { method: head.method, path: http.path(rx, head), query: http.Form.parse(http.query_text(rx, head)), headers: parse_headers(lines), body, address: address.clone() },
+        keep: head.keep_alive, used,
+    }
+}
+
+priv fn reading() -> std.sys.Interest { std.sys.Interest.of(.Readable) }
+priv fn writing() -> std.sys.Interest { std.sys.Interest.of(.Writable) }
+
+pub fn wake_token() -> std.sys.Token { std.sys.Token { raw: WAKE } }
+
+/// Serves until a stop signal. Jobs go out on `jobs`, and their answers come back on `done` with a wake.
+pub fn serve(host: str, port: u16, mut poll: std.sys.Poller, signals: std.sys.SignalWatcher, jobs: std.sync.Channel<Job>, done: std.sync.Channel<Done>)
+    needs { C, std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Signals } fails { std.sys.IoError, std.Malformed }
+{
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.parse_ip(host, port)?, std.sys.ListenOptions { backlog: 512 })?
+    defer std.sys.Net.close_quiet(move listener)
+    std.sys.Net.set_nonblocking(listener, true)?
+    std.sys.Poll.register(mut poll, listener.borrow().raw_fd(), std.sys.Token { raw: LISTENER }, reading())?
+    let conns: Map<u64, Conn> = Map.new()
+    let last: u64 = WAKE
+    let ready: Vec<std.sys.PollEvent> = []
+    while std.sys.Signals.try_recv(signals)? is .None {
+        let _ = std.sys.Poll.wait(mut poll, mut ready, .Some(250_000_000))?
+        for event in ready {
+            if event.token.raw == LISTENER { accept_all(listener, mut poll, mut conns, mut last); continue }
+            if event.token.raw == WAKE { continue }
+            step(event.token.raw, mut poll, mut conns, jobs)
+        }
+        while done.try_recv() is .Ok(answer) { answered(answer, mut poll, mut conns, jobs) }
+    }
+    for id in conns.keys() { drop_conn(id, mut poll, mut conns) }
+}
+
+priv fn accept_all(listener: std.os.Fd, mut poll: std.sys.Poller, mut conns: Map<u64, Conn>, mut last: u64) needs { C, std.sys.Net, std.sys.Poll } {
+    while true {
+        let fd = std.sys.Net.accept_nonblocking(listener) ?? return
+        let raw = std.os.into_raw(move fd)
+        last += 1
+        if (try std.sys.Poll.register(mut poll, raw, std.sys.Token { raw: last }, reading())) is .Err(_) { std.sys.Net.close_quiet(std.os.from_raw(raw)); continue }
+        conns.insert(last, Conn { raw, address: peer_address(raw), rx: std.bytes.Bytes.new(), tx: std.bytes.Bytes.new(), stage: .Reading })
+    }
+}
+
+priv fn drop_conn(id: u64, mut poll: std.sys.Poller, mut conns: Map<u64, Conn>) needs { std.sys.Net, std.sys.Poll, std.sys.Fs } {
+    let .Some(c) = conns.remove(id) else { return }
+    std.sys.Poll.deregister(mut poll, c.raw) ?? ()
+    std.sys.Net.close_quiet(std.os.from_raw(c.raw))
+    if c.file is .Some(f) { std.sys.Fs.close_quiet(std.os.from_raw(f.raw)) }
+}
+
+/// Does what a connection can do now, and closes it when it is over.
+priv fn step(id: u64, mut poll: std.sys.Poller, mut conns: Map<u64, Conn>, jobs: std.sync.Channel<Job>) needs { std.sys.Net, std.sys.Poll, std.sys.Fs } {
+    let open = true
+    let _ = conns.modify(id, { mut c => open = advance(id, mut c, mut poll, jobs) })
+    if !open { drop_conn(id, mut poll, mut conns) }
+}
+
+priv fn advance(id: u64, mut c: Conn, mut poll: std.sys.Poller, jobs: std.sync.Channel<Job>) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Fs } {
+    match c.stage {
+        .Reading => { if !receive(mut c) { return false }; take_request(id, mut c, mut poll, jobs) }
+        // A peer that hangs up is noticed when its reply is written.
+        .Working => true,
+        .Writing => send(id, mut c, mut poll, jobs),
+    }
+}
+
+/// False when the peer has closed.
+priv fn receive(mut c: Conn) -> bool needs { std.sys.Net } {
+    let fd = std.os.from_raw(c.raw)
+    defer { let _ = std.os.into_raw(move fd) }
+    try { std.sys.Net.recv_upto(fd, mut c.rx, 262_144)? > 0 } catch { std.sys.IoError { kind, .. } => kind is .WouldBlock }
+}
+
+priv fn watch(id: u64, c: Conn, mut poll: std.sys.Poller, how: std.sys.Interest) -> bool needs { std.sys.Poll } {
+    (try std.sys.Poll.modify(mut poll, c.raw, std.sys.Token { raw: id }, how)).is_ok()
+}
+
+/// Hands on the first whole request, if there is one.
+priv fn take_request(id: u64, mut c: Conn, mut poll: std.sys.Poller, jobs: std.sync.Channel<Job>) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Fs } {
+    let found = next(c.rx.view_of(), mut c.scanned, c.address)
+    match move found {
+        .More => {
+            if !c.continued && expects_continue(c.rx.view_of()) {
+                c.continued = true
+                let fd = std.os.from_raw(c.raw)
+                std.sys.Net.send(fd, b"HTTP/1.1 100 Continue\r\n\r\n") ?? ()
+                let _ = std.os.into_raw(move fd)
+            }
+            true
+        }
+        .Refused { status } => { start(mut c, Done { conn: id, reply: Reply.empty(status), head_only: false, keep: false }); watch(id, c, mut poll, writing()) }
+        .Whole { request, keep, used } => {
+            c.rx.consume(used)
+            c.scanned = 0
+            c.continued = false
+            c.stage = .Working
+            // Nothing is read while a worker answers. An error or hangup is still reported, so stop watching altogether.
+            std.sys.Poll.deregister(mut poll, c.raw) ?? ()
+            jobs.send(Job { conn: id, request, keep }) is .Ok(_)
+        }
+    }
+}
+
+priv fn expects_continue(rx: [u8]) -> bool {
+    let scanned: u64 = 0
+    http.next_head(rx, mut scanned, LIMITS) is .Whole { head, .. } && head.expect_continue
+}
+
+priv fn answered(answer: Done, mut poll: std.sys.Poller, mut conns: Map<u64, Conn>, jobs: std.sync.Channel<Job>) needs { std.sys.Net, std.sys.Poll, std.sys.Fs } {
+    let id = answer.conn
+    let open = true
+    let _ = conns.modify(id, { mut c =>
+        start(mut c, answer)
+        open = (try std.sys.Poll.register(mut poll, c.raw, std.sys.Token { raw: id }, writing())).is_ok() && send(id, mut c, mut poll, jobs)
+    })
+    if !open { drop_conn(id, mut poll, mut conns) }
+}
+
+priv fn start(mut c: Conn, answer: Done) needs { std.sys.Fs } {
+    let reply = answer.reply.clone()
+    c.file = .None
+    if reply.body is .File { path, from, to } && !answer.head_only && to > from {
+        let raw = open_raw(path)
+        if raw < 0 { reply = Reply.text(404, "Not found") } else { c.file = .Some(Sending { raw, at: from, to }) }
+    }
+    c.keep = answer.keep
+    c.tx = std.bytes.Bytes.new()
+    c.tx.push_str(head_bytes(reply, answer.keep))
+    if !answer.head_only && reply.body is .Bytes(b) { c.tx.push_bytes(b) }
+    c.sent = 0
+    c.stage = .Writing
+}
+
+priv fn open_raw(path: str) -> i32 needs { std.sys.Fs } {
+    let fd = std.sys.Fs.open(path, .Read) ?? return -1
+    std.os.into_raw(move fd)
+}
+
+/// Writes until the socket is full or the reply is out, then reads the next request.
+priv fn send(id: u64, mut c: Conn, mut poll: std.sys.Poller, jobs: std.sync.Channel<Job>) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Fs } {
+    match write_some(mut c) {
+        .Blocked => true,
+        .Failed => false,
+        .Finished => {
+            if !c.keep { return false }
+            c.stage = .Reading
+            c.tx = std.bytes.Bytes.new()
+            watch(id, c, mut poll, reading()) && take_request(id, mut c, mut poll, jobs)
+        }
+    }
+}
+
+@derive(Copy)
+priv enum Written { Blocked, Failed, Finished }
+
+priv fn write_some(mut c: Conn) -> Written needs { std.sys.Net, std.sys.Fs } {
+    let fd = std.os.from_raw(c.raw)
+    defer { let _ = std.os.into_raw(move fd) }
+    try {
+        while c.sent < c.tx.len() { c.sent += std.sys.Net.send_from(fd, c.tx, c.sent)? }
+        let .Some(f) = c.file.clone() else { return .Finished }
+        // One piece a turn, so a fast download can't hold up the others.
+        let moved = send_piece(fd, f)?
+        // The file got shorter than the length already promised.
+        if moved == 0 { return .Failed }
+        f.at += moved
+        if f.at < f.to { c.file = .Some(f); return .Blocked }
+        std.sys.Fs.close_quiet(std.os.from_raw(f.raw))
+        c.file = .None
+        .Finished
+    } catch { std.sys.IoError { kind, .. } => if kind is .WouldBlock { .Blocked } else { .Failed } }
+}
+
+priv fn send_piece(to: std.os.Fd, f: Sending) -> u64 needs { std.sys.Net, std.sys.Fs } fails { std.sys.IoError } {
+    let file = std.os.from_raw(f.raw)
+    defer { let _ = std.os.into_raw(move file) }
+    std.sys.Net.sendfile(to, file, f.at, std.num.min(FILE_CHUNK, f.to - f.at))?
+}
