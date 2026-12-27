@@ -1,0 +1,91 @@
+/// What an admin may do to accounts.
+namespace nanime.server
+
+@derive(std.Json, sql.Row)
+priv struct Listed { id: i64, username: str, @std.Json(rename: "isAdmin") is_admin: bool, @std.Json(rename: "passwordSet") password_set: bool, deactivated: bool }
+@derive(std.Json)
+priv struct NewUser { username: str, @std.Json(rename: "isAdmin") is_admin: bool }
+@derive(std.Json)
+priv struct Change { action: str, password: Option<str> }
+@derive(std.Json)
+priv struct SetupToken { @std.Json(rename: "setupToken") token: Option<str> }
+@derive(sql.Row)
+priv struct Target { username: str, deactivated: bool }
+
+priv fn invite(r: Request) -> Reply needs { sql.Db, std.sys.Clock, std.sys.Random } fails { Refused, sql.Error, std.os.Errno } {
+    let b = body_as<NewUser>(r)?
+    if !valid_username(b.username) { fail refused(400, "Invalid user") }
+    let token = random_token(24)?
+    let hash = token_hash(token)
+    let made = try sql"INSERT INTO users (username, setup_token_hash, is_admin, created_at) VALUES (${b.username}, $hash, ${b.is_admin}, ${now_ms()})".exec()
+    if made is .Err(e) { if e is .UniqueViolation { fail refused(409, "Username already exists") }; fail e }
+    Reply.json_as(201, SetupToken { token: .Some(token) })
+}
+
+priv fn change_user(id: i64, action: str, password: Option<str>, link: str, now: i64) -> SetupToken needs { sql.Db } fails { Refused, sql.Error } {
+    let target = sql"SELECT username, deactivated FROM users WHERE id = $id AND password_hash IS NOT NULL".query_opt<Target>()?
+    let .Some(t) = target else { fail refused(409, "Account unavailable") }
+    if std.text.ascii_lower_str(t.username) == "admin" { fail refused(409, "Account unavailable") }
+    if action == "delete" { let _ = sql"DELETE FROM users WHERE id = $id".exec()?; return SetupToken { token: .None } }
+    if (action == "reactivate") != t.deactivated { fail refused(409, "Account status changed. Refresh and try again.") }
+    if action == "reset" {
+        let hash = token_hash(link)
+        let _ = sql"UPDATE users SET setup_token_hash = $hash, reset_expires_at = ${now + 3_600_000} WHERE id = $id".exec()?
+        return SetupToken { token: .Some(link.clone()) }
+    }
+    if password is .Some(hash) {
+        let _ = sql"UPDATE users SET setup_token_hash = NULL, reset_expires_at = NULL, password_hash = $hash WHERE id = $id".exec()?
+    } else {
+        let off = action == "deactivate"
+        let _ = sql"UPDATE users SET setup_token_hash = NULL, reset_expires_at = NULL, deactivated = $off WHERE id = $id".exec()?
+    }
+    sign_out_everywhere(id)?
+    SetupToken { token: .None }
+}
+
+priv fn manage_user(r: Request, id: i64, admin: User) -> Reply needs { sql.Db, std.sys.Clock, std.sys.Random } fails { Refused, sql.Error, std.os.Errno, std.crypto.Argon2Error } {
+    let b = body_as<Change>(r)?
+    let known: Vec<str> = ["password", "reset", "deactivate", "reactivate", "delete"]
+    if !known.contains(b.action) { fail invalid() }
+    if id == admin.id { fail refused(409, "Account unavailable") }
+    let password: Option<str> = .None
+    if b.action == "password" {
+        let given = b.password ?? ""
+        if !valid_password(given) { fail refused(400, "Password must be 15–256 characters") }
+        password = .Some(hash_password(given, std.sys.Random.bytes(32)?)?)
+    }
+    let link = random_token(32)?
+    let now = now_ms()
+    // Checked again after the slow hash: this admin may have been signed out meanwhile.
+    let still = signed_in(r)?
+    if !(still is .Some(u) && u.id == admin.id) { fail refused(403, "Forbidden") }
+    let done = sql.tx_write({ tx => provide { sql.InTx(tx.id()) } { change_user(id, b.action, password, link, now)? } })?
+    let reply = Reply.json(done)
+    if done.token.is_some() { reply.with("cache-control", "no-store") } else { reply }
+}
+
+pub fn users_reply(r: Request, user: User) -> Reply needs { sql.Db, std.sys.Clock, std.sys.Random } fails { Refused, sql.Error, std.os.Errno, std.crypto.Argon2Error } {
+    if uses_agent_key(r) || !user.is_admin { fail refused(403, "Forbidden") }
+    if r.path == "/api/users" {
+        if r.method is .Post { return invite(r)? }
+        if !(r.method is .Get) { fail refused(405, "Method not allowed") }
+        return Reply.json(sql"SELECT id, username, is_admin, deactivated, password_hash IS NOT NULL AS password_set FROM users ORDER BY username COLLATE NOCASE".query_as<Listed>()?)
+    }
+    let id = path_id(r.path, "/api/users/") ?? fail refused(400, "Invalid user ID")
+    match r.method {
+        .Put => manage_user(r, id, user)?,
+        .Post => {
+            let token = random_token(24)?
+            let hash = token_hash(token)
+            if sql"UPDATE users SET setup_token_hash = $hash WHERE id = $id AND password_hash IS NULL".exec()? != 1 { fail refused(409, "This invite is no longer pending") }
+            Reply.json(SetupToken { token: .Some(token) })
+        }
+        .Delete => {
+            if id == user.id { fail refused(409, "Cannot cancel your own account") }
+            if sql"SELECT 1 FROM users WHERE id = $id".scalar_opt<i64>()?.is_none() { fail refused(404, "User not found") }
+            if sql"DELETE FROM users WHERE id = $id AND password_hash IS NULL".exec()? == 0 { fail refused(409, "Only pending provisions can be cancelled") }
+            Reply.empty(204)
+        }
+        _ => fail refused(405, "Method not allowed"),
+    }
+}

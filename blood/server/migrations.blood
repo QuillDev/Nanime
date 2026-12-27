@@ -1,0 +1,163 @@
+/// Creates every table and upgrades older Nanime files in place, oldest change first.
+namespace nanime.server
+
+pub struct SetupTokenMissing {}
+pub struct SetupTokenShort {}
+
+priv fn has_column(table: str, column: str) -> bool needs { sql.Db } fails { sql.Error } {
+    sql.scalar_opt<i64>("SELECT 1 FROM pragma_table_info(?) WHERE name = ?", [sql.text(table), sql.text(column)])?.is_some()
+}
+
+priv fn add_column(table: str, column: str, kind: str) needs { sql.Db } fails { sql.Error } {
+    if !has_column(table, column)? { let _ = sql.exec("ALTER TABLE $table ADD COLUMN $column $kind", [])? }
+}
+
+priv fn run_all(statements: [str]) needs { sql.Db } fails { sql.Error } { for s in statements { let _ = sql.exec(s, [])? } }
+
+priv const USERS: [str; 6] = [
+    "CREATE TABLE IF NOT EXISTS users ( id INTEGER PRIMARY KEY AUTOINCREMENT, username TEXT NOT NULL UNIQUE COLLATE NOCASE, password_hash TEXT, setup_token_hash TEXT, is_admin INTEGER NOT NULL DEFAULT 0, created_at INTEGER NOT NULL )",
+    "CREATE TABLE IF NOT EXISTS sessions ( token_hash TEXT PRIMARY KEY, user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE, expires_at INTEGER NOT NULL, created_at INTEGER NOT NULL )",
+    "CREATE INDEX IF NOT EXISTS sessions_user_id ON sessions(user_id)",
+    "CREATE INDEX IF NOT EXISTS sessions_expires_at ON sessions(expires_at)",
+    "CREATE TABLE IF NOT EXISTS device_logins ( device_hash TEXT PRIMARY KEY, user_code TEXT NOT NULL UNIQUE, device TEXT NOT NULL, user_id INTEGER REFERENCES users(id) ON DELETE CASCADE, created_at INTEGER NOT NULL, expires_at INTEGER NOT NULL )",
+    "CREATE TABLE IF NOT EXISTS agent_keys ( id INTEGER PRIMARY KEY, name TEXT NOT NULL, key_hash TEXT NOT NULL UNIQUE, user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE, created_at INTEGER NOT NULL, last_used_at INTEGER )",
+]
+
+priv const PLAYBACK: [str; 10] = [
+    "CREATE TABLE IF NOT EXISTS playback_progress ( user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE, rel TEXT NOT NULL, position REAL NOT NULL, duration REAL NOT NULL, completed INTEGER NOT NULL, updated_at INTEGER NOT NULL, dismissed_at INTEGER, PRIMARY KEY (user_id, rel) )",
+    "CREATE TABLE IF NOT EXISTS playback_audit_log ( id INTEGER PRIMARY KEY AUTOINCREMENT, user_id INTEGER NOT NULL, actor_user_id INTEGER, actor_username TEXT NOT NULL, rel TEXT NOT NULL, action TEXT NOT NULL, origin TEXT NOT NULL, previous_state TEXT, next_state TEXT, anilist_media_id INTEGER, episode INTEGER, total_episodes INTEGER, session_seconds REAL, reverts_event_id INTEGER, created_at INTEGER NOT NULL )",
+    "CREATE INDEX IF NOT EXISTS playback_audit_user_created ON playback_audit_log(user_id, created_at DESC, id DESC)",
+    "CREATE INDEX IF NOT EXISTS playback_audit_user_rel_created ON playback_audit_log(user_id, rel, created_at DESC, id DESC)",
+    "CREATE TRIGGER IF NOT EXISTS playback_audit_log_no_update BEFORE UPDATE ON playback_audit_log BEGIN SELECT RAISE(ABORT, 'playback audit entries are immutable'); END",
+    "CREATE TABLE IF NOT EXISTS playback_event_receipts ( user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE, event_id TEXT NOT NULL, response TEXT NOT NULL, created_at INTEGER NOT NULL, PRIMARY KEY (user_id, event_id) )",
+    "CREATE TABLE IF NOT EXISTS library_activity_log ( id INTEGER PRIMARY KEY AUTOINCREMENT, actor_user_id INTEGER NOT NULL, actor_username TEXT NOT NULL, action TEXT NOT NULL, subject TEXT NOT NULL, previous_state TEXT, next_state TEXT NOT NULL, created_at INTEGER NOT NULL )",
+    "CREATE INDEX IF NOT EXISTS library_activity_created ON library_activity_log(created_at DESC, id DESC)",
+    "CREATE TRIGGER IF NOT EXISTS library_activity_log_no_delete BEFORE DELETE ON library_activity_log BEGIN SELECT RAISE(ABORT, 'library activity entries are immutable'); END",
+    "CREATE TABLE IF NOT EXISTS user_show_preferences ( user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE, show TEXT NOT NULL, audio_language TEXT, audio_label TEXT, subtitle_mode TEXT, subtitle_language TEXT, subtitle_label TEXT, updated_at INTEGER NOT NULL, PRIMARY KEY (user_id, show) )",
+]
+
+priv const LEGACY_PROGRESS: [str; 4] = [
+    "ALTER TABLE playback_progress RENAME TO playback_progress_legacy",
+    "CREATE TABLE playback_progress ( user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE, rel TEXT NOT NULL, position REAL NOT NULL, duration REAL NOT NULL, completed INTEGER NOT NULL, updated_at INTEGER NOT NULL, dismissed_at INTEGER, PRIMARY KEY (user_id, rel) )",
+    "INSERT INTO playback_progress (user_id, rel, position, duration, completed, updated_at) SELECT users.id, legacy.rel, legacy.position, legacy.duration, legacy.completed, legacy.updated_at FROM playback_progress_legacy AS legacy CROSS JOIN users WHERE users.username = 'admin'",
+    "DROP TABLE playback_progress_legacy",
+]
+
+priv const CACHES: [str; 6] = [
+    "CREATE TABLE IF NOT EXISTS media_metadata ( key TEXT PRIMARY KEY, payload TEXT NOT NULL, updated_at INTEGER NOT NULL )",
+    "CREATE TABLE IF NOT EXISTS metadata_cache ( ref TEXT PRIMARY KEY, payload TEXT NOT NULL, updated_at INTEGER NOT NULL )",
+    "CREATE TABLE IF NOT EXISTS episode_metadata_cache ( anilist_id INTEGER PRIMARY KEY, providers TEXT NOT NULL, payload TEXT NOT NULL, updated_at INTEGER NOT NULL )",
+    "CREATE TABLE IF NOT EXISTS metadata_files_migration ( id INTEGER PRIMARY KEY CHECK (id = 1), migrated_at INTEGER NOT NULL )",
+    "CREATE TABLE IF NOT EXISTS media_library ( rel TEXT PRIMARY KEY, name TEXT NOT NULL, folder TEXT NOT NULL, size INTEGER NOT NULL, direct INTEGER NOT NULL, added_at INTEGER NOT NULL DEFAULT 0 )",
+    "CREATE TABLE IF NOT EXISTS media_library_state ( id INTEGER PRIMARY KEY CHECK (id = 1), last_scanned_at INTEGER NOT NULL, entry_count INTEGER NOT NULL )",
+]
+
+priv const JOBS: [str; 12] = [
+    "CREATE TABLE IF NOT EXISTS transcode_jobs ( id TEXT PRIMARY KEY, source_rel TEXT NOT NULL, preset TEXT NOT NULL, output_rel TEXT NOT NULL, status TEXT NOT NULL, input_size INTEGER NOT NULL, output_size INTEGER, progress REAL NOT NULL DEFAULT 0, speed REAL NOT NULL DEFAULT 0, started_at INTEGER, error TEXT, original_deleted INTEGER NOT NULL DEFAULT 0, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL )",
+    "CREATE INDEX IF NOT EXISTS transcode_jobs_source_created ON transcode_jobs(source_rel, created_at DESC)",
+    "CREATE TABLE IF NOT EXISTS offline_media_artifacts ( id TEXT PRIMARY KEY, source_rel TEXT NOT NULL, source_size INTEGER NOT NULL, source_modified_at REAL NOT NULL, audio_index INTEGER NOT NULL, direct INTEGER NOT NULL, output_name TEXT, status TEXT NOT NULL, progress REAL NOT NULL DEFAULT 0, speed REAL NOT NULL DEFAULT 0, duration REAL NOT NULL DEFAULT 0, size_bytes INTEGER, mime_type TEXT NOT NULL, error TEXT, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL, UNIQUE(source_rel, source_size, source_modified_at, audio_index) )",
+    "CREATE INDEX IF NOT EXISTS offline_media_artifacts_status_created ON offline_media_artifacts(status, created_at)",
+    "UPDATE offline_media_artifacts SET status = 'queued', progress = 0, speed = 0, error = NULL WHERE status = 'preparing'",
+    "CREATE TABLE IF NOT EXISTS media_scans ( source_rel TEXT PRIMARY KEY, status TEXT NOT NULL, file_size INTEGER NOT NULL, modified_at INTEGER NOT NULL, duration REAL, format_name TEXT, video_codec TEXT, width INTEGER, height INTEGER, audio_bytes INTEGER NOT NULL DEFAULT 0, subtitle_bytes INTEGER NOT NULL DEFAULT 0, scanned_at INTEGER, error TEXT, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL )",
+    "CREATE TABLE IF NOT EXISTS media_scan_tracks ( source_rel TEXT NOT NULL REFERENCES media_scans(source_rel) ON DELETE CASCADE, stream_index INTEGER NOT NULL, kind TEXT NOT NULL, size_bytes INTEGER NOT NULL, PRIMARY KEY (source_rel, stream_index, kind) )",
+    "CREATE INDEX IF NOT EXISTS media_scans_status_created ON media_scans(status, created_at)",
+    "CREATE TABLE IF NOT EXISTS anilist_accounts ( user_id INTEGER PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE, anilist_id INTEGER NOT NULL UNIQUE, anilist_name TEXT NOT NULL, avatar_url TEXT, encrypted_token TEXT NOT NULL, token_expires_at INTEGER NOT NULL, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL )",
+    "CREATE TABLE IF NOT EXISTS anilist_oauth_states ( state_hash TEXT PRIMARY KEY, user_id INTEGER REFERENCES users(id) ON DELETE CASCADE, expires_at INTEGER NOT NULL, created_at INTEGER NOT NULL )",
+    "CREATE INDEX IF NOT EXISTS anilist_oauth_states_expires_at ON anilist_oauth_states(expires_at)",
+    "CREATE TABLE IF NOT EXISTS anilist_sync_progress ( user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE, media_id INTEGER NOT NULL, progress INTEGER NOT NULL, status TEXT NOT NULL, updated_at INTEGER NOT NULL, PRIMARY KEY (user_id, media_id) )",
+]
+
+priv const PARTY: [str; 1] = [
+    "CREATE TABLE IF NOT EXISTS watch_together ( id TEXT PRIMARY KEY, host_id INTEGER NOT NULL UNIQUE REFERENCES users(id) ON DELETE CASCADE, host_token TEXT NOT NULL, rel TEXT NOT NULL, position REAL NOT NULL, paused INTEGER NOT NULL, rate REAL NOT NULL, updated_at INTEGER NOT NULL )",
+]
+
+priv const PARTY_MEMBERSHIP: [str; 4] = [
+    "CREATE TABLE watch_together_membership_migration ( id TEXT PRIMARY KEY, host_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE, host_token TEXT NOT NULL, rel TEXT NOT NULL, position REAL NOT NULL, paused INTEGER NOT NULL, rate REAL NOT NULL, updated_at INTEGER NOT NULL, host_member_id TEXT, generation INTEGER NOT NULL DEFAULT 1, active_at INTEGER NOT NULL )",
+    "INSERT INTO watch_together_membership_migration (id, host_id, host_token, rel, position, paused, rate, updated_at, active_at) SELECT id, host_id, host_token, rel, position, paused, rate, updated_at, updated_at FROM watch_together",
+    "DROP TABLE watch_together",
+    "ALTER TABLE watch_together_membership_migration RENAME TO watch_together",
+]
+
+priv const PARTY_MEMBERS: [str; 2] = [
+    "CREATE TABLE IF NOT EXISTS watch_together_members ( id TEXT PRIMARY KEY, room_id TEXT NOT NULL REFERENCES watch_together(id) ON DELETE CASCADE, user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE, token_hash TEXT NOT NULL, connection_id TEXT NOT NULL, incarnation INTEGER NOT NULL, joined_at INTEGER NOT NULL, seen_at INTEGER NOT NULL, left_at INTEGER, UNIQUE (room_id, token_hash) )",
+    "CREATE INDEX IF NOT EXISTS watch_members_room ON watch_together_members(room_id, seen_at)",
+]
+
+priv const FILES: [str; 7] = [
+    "CREATE TABLE IF NOT EXISTS library_file_operations ( id TEXT PRIMARY KEY, kind TEXT NOT NULL, status TEXT NOT NULL, actor_user_id INTEGER NOT NULL, actor_username TEXT NOT NULL, steps TEXT NOT NULL, reverts_operation_id TEXT, reverted_by_operation_id TEXT, error TEXT, progress TEXT, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL )",
+    "CREATE INDEX IF NOT EXISTS library_file_operations_status ON library_file_operations(status, created_at)",
+    "CREATE TABLE IF NOT EXISTS media_path_history ( id INTEGER PRIMARY KEY AUTOINCREMENT, operation_id TEXT NOT NULL, old_rel TEXT NOT NULL, new_rel TEXT NOT NULL, created_at INTEGER NOT NULL, audit_watermark INTEGER )",
+    "CREATE INDEX IF NOT EXISTS media_path_history_old ON media_path_history(old_rel, id)",
+    "CREATE INDEX IF NOT EXISTS media_path_history_new ON media_path_history(new_rel, id)",
+    "CREATE TRIGGER IF NOT EXISTS media_path_history_no_update BEFORE UPDATE ON media_path_history BEGIN SELECT RAISE(ABORT, 'media path history entries are immutable'); END",
+    "CREATE TRIGGER IF NOT EXISTS media_path_history_no_delete BEFORE DELETE ON media_path_history BEGIN SELECT RAISE(ABORT, 'media path history entries are immutable'); END",
+]
+
+priv const ACCOUNT_DELETION: [str; 5] = [
+    "DROP TRIGGER IF EXISTS playback_audit_log_no_delete",
+    "CREATE TRIGGER playback_audit_log_no_delete BEFORE DELETE ON playback_audit_log WHEN EXISTS (SELECT 1 FROM users WHERE id = OLD.user_id) BEGIN SELECT RAISE(ABORT, 'playback audit entries are immutable'); END",
+    "DROP TRIGGER IF EXISTS library_activity_log_no_update",
+    "CREATE TRIGGER library_activity_log_no_update BEFORE UPDATE ON library_activity_log WHEN EXISTS (SELECT 1 FROM users WHERE id = OLD.actor_user_id) OR NEW.actor_user_id != 0 OR NEW.actor_username != 'Deleted user' OR NEW.id != OLD.id OR NEW.action != OLD.action OR NEW.subject != OLD.subject OR NEW.previous_state IS NOT OLD.previous_state OR NEW.next_state != OLD.next_state OR NEW.created_at != OLD.created_at BEGIN SELECT RAISE(ABORT, 'library activity entries are immutable'); END",
+    "CREATE TRIGGER IF NOT EXISTS erase_account AFTER DELETE ON users BEGIN DELETE FROM playback_audit_log WHERE user_id = OLD.id; UPDATE library_activity_log SET actor_user_id = 0, actor_username = 'Deleted user' WHERE actor_user_id = OLD.id; UPDATE library_file_operations SET actor_user_id = 0, actor_username = 'Deleted user' WHERE actor_user_id = OLD.id; END",
+]
+
+priv const DOWNLOADS_AND_SOURCES: [str; 5] = [
+    "CREATE TABLE IF NOT EXISTS download_jobs ( id TEXT PRIMARY KEY, show_folder TEXT NOT NULL, file_name TEXT NOT NULL, url TEXT NOT NULL, headers TEXT NOT NULL, format TEXT NOT NULL CHECK (format IN ('file', 'hls')), state TEXT NOT NULL CHECK (state IN ('queued', 'downloading', 'paused', 'failed')), received INTEGER NOT NULL DEFAULT 0, size INTEGER NOT NULL DEFAULT 0, error TEXT, added_at INTEGER NOT NULL )",
+    "CREATE TABLE IF NOT EXISTS library_torrent_additions ( tag TEXT PRIMARY KEY, root TEXT NOT NULL, scope TEXT NOT NULL, owned TEXT NOT NULL )",
+    "CREATE TABLE IF NOT EXISTS source_repos ( url TEXT PRIMARY KEY, added_at INTEGER NOT NULL )",
+    "CREATE TABLE IF NOT EXISTS sources ( id TEXT PRIMARY KEY, repo_url TEXT NOT NULL, name TEXT NOT NULL, lang TEXT NOT NULL, version TEXT NOT NULL, icon_url TEXT, nsfw INTEGER NOT NULL, info TEXT NOT NULL, code TEXT NOT NULL, installed_at INTEGER NOT NULL )",
+    "CREATE TABLE IF NOT EXISTS source_settings ( source_id TEXT NOT NULL, key TEXT NOT NULL, value TEXT NOT NULL, PRIMARY KEY (source_id, key) )",
+]
+
+@derive(sql.Row)
+priv struct AdminRow { password_hash: Option<str>, setup_token_hash: Option<str> }
+
+/// Whether the admin still has no way to sign in.
+pub fn needs_token(admin: Option<(bool, bool)>) -> bool { match admin { .Some((password, token)) => !password && !token, .None => true } }
+
+priv fn seed_admin(token: str, now: i64) needs { sql.Db } fails { sql.Error, SetupTokenMissing, SetupTokenShort } {
+    if token != "" && token.len() < 32 { fail SetupTokenShort {} }
+    let admin = sql"SELECT password_hash, setup_token_hash FROM users WHERE username = 'admin'".query_opt<AdminRow>()?
+    let known: Option<(bool, bool)> = match admin { .Some(a) => .Some((a.password_hash.is_some(), a.setup_token_hash.is_some())), .None => .None }
+    if token == "" && needs_token(known) { fail SetupTokenMissing {} }
+    let hash: Option<str> = if token == "" { .None } else { .Some(token_hash(token)) }
+    let _ = sql"INSERT INTO users (username, setup_token_hash, is_admin, created_at) VALUES ('admin', $hash, 1, $now) ON CONFLICT(username) DO UPDATE SET is_admin = 1".exec()?
+    if hash is .Some(h) { let _ = sql"UPDATE users SET setup_token_hash = $h WHERE username = 'admin' AND password_hash IS NULL AND setup_token_hash IS NULL".exec()? }
+}
+
+priv fn together(statements: [str]) needs { sql.Db } fails { sql.Error } {
+    sql.tx_write({ tx => provide { sql.InTx(tx.id()) } { run_all(statements)? } })?
+}
+
+pub fn migrate(token: str, now: i64) needs { sql.Db } fails { sql.Error, SetupTokenMissing, SetupTokenShort } {
+    let _ = sql.exec(USERS[0], [])?
+    add_column("users", "setup_token_hash", "TEXT")?
+    add_column("users", "preferred_audio_language", "TEXT")?
+    add_column("users", "deactivated", "INTEGER NOT NULL DEFAULT 0")?
+    add_column("users", "reset_expires_at", "INTEGER")?
+    seed_admin(token, now)?
+    run_all(USERS)?
+    if has_column("playback_progress", "rel")? && !has_column("playback_progress", "user_id")? { together(LEGACY_PROGRESS)? }
+    run_all(PLAYBACK)?
+    add_column("playback_audit_log", "session_seconds", "REAL")?
+    add_column("playback_progress", "dismissed_at", "INTEGER")?
+    run_all(CACHES)?
+    add_column("media_library", "added_at", "INTEGER NOT NULL DEFAULT 0")?
+    run_all(JOBS)?
+    add_column("transcode_jobs", "progress", "REAL NOT NULL DEFAULT 0")?
+    add_column("transcode_jobs", "speed", "REAL NOT NULL DEFAULT 0")?
+    add_column("transcode_jobs", "started_at", "INTEGER")?
+    run_all(PARTY)?
+    if !has_column("watch_together", "host_member_id")? { together(PARTY_MEMBERSHIP)? }
+    run_all(PARTY_MEMBERS)?
+    let _ = sql.exec(FILES[0], [])?
+    add_column("library_file_operations", "progress", "TEXT")?
+    run_all(FILES)?
+    add_column("media_path_history", "audit_watermark", "INTEGER")?
+    if sql"SELECT 1 FROM sqlite_master WHERE type = 'trigger' AND name = 'erase_account'".scalar_opt<i64>()?.is_none() { together(ACCOUNT_DELETION)? }
+    run_all(DOWNLOADS_AND_SOURCES)?
+    add_column("download_jobs", "source_id", "TEXT")?
+    add_column("download_jobs", "episode_url", "TEXT")?
+    // A process that stopped mid-download left its jobs "downloading". They resume.
+    let _ = sql"UPDATE download_jobs SET state = 'queued' WHERE state = 'downloading'".exec()?
+}

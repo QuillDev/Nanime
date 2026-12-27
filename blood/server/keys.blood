@@ -1,0 +1,72 @@
+/// Keys an admin makes for an agent. A key acts as that admin, and can't manage keys or users.
+namespace nanime.server
+
+@derive(sql.Row)
+priv struct KeyUser { key_id: i64, last_used_at: Option<i64>, id: i64, username: str, is_admin: bool, preferred_audio_language: Option<str> }
+
+@derive(std.Json, sql.Row)
+priv struct KeyView {
+    id: i64
+    name: str
+    @std.Json(rename: "createdBy") @sql.Row(column: "username") created_by: str
+    @std.Json(rename: "createdAt") created_at: i64
+    @std.Json(rename: "lastUsedAt") last_used_at: Option<i64>
+}
+
+@derive(std.Json)
+priv struct McpCommand { command: str, args: Vec<str> }
+@derive(std.Json)
+priv struct KeyList { keys: Vec<KeyView>, mcp: McpCommand }
+@derive(std.Json)
+priv struct NewKey { key: str, @std.Json(rename: "agentKey") agent_key: KeyView }
+@derive(std.Json)
+priv struct KeyBody { name: str }
+
+priv fn bearer_key(r: Request) -> Option<str> {
+    let value = r.header("authorization") ?? ""
+    if !value.starts_with("Bearer ") { return .None }
+    let key = std.text.trim(value[7..])
+    if key.starts_with("nanime_") { .Some(key) } else { .None }
+}
+
+/// Whether the request shows an agent key rather than a browser session.
+pub fn uses_agent_key(r: Request) -> bool { bearer_key(r).is_some() && r.header("cookie").is_none() }
+
+/// The admin the key acts as. Notes the use at most once a minute.
+pub fn agent_key_user(r: Request) -> Option<User> needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let key = bearer_key(r) ?? return .None
+    let hash = token_hash(key)
+    let found = sql"SELECT agent_keys.id AS key_id, agent_keys.last_used_at, users.id, users.username, users.is_admin, users.preferred_audio_language FROM agent_keys JOIN users ON users.id = agent_keys.user_id WHERE users.deactivated = 0 AND agent_keys.key_hash = $hash".query_opt<KeyUser>()?
+    let .Some(k) = found else { return .None }
+    let now = now_ms()
+    if now - (k.last_used_at ?? 0) >= 60_000 { let _ = sql"UPDATE agent_keys SET last_used_at = $now WHERE id = ${k.key_id}".exec()? }
+    .Some(User { id: k.id, username: k.username.clone(), is_admin: k.is_admin, audio: known_audio(k.preferred_audio_language) })
+}
+
+pub fn keys_reply(r: Request, user: User, program: str) -> Reply needs { sql.Db, std.sys.Clock, std.sys.Random } fails { Refused, sql.Error, std.os.Errno } {
+    if !user.is_admin || uses_agent_key(r) { fail refused(403, "Forbidden") }
+    if r.path != "/api/agent-keys" {
+        if !(r.method is .Delete) { fail refused(405, "Method not allowed") }
+        let id = path_id(r.path, "/api/agent-keys/") ?? 0
+        if sql"DELETE FROM agent_keys WHERE id = $id".exec()? == 0 { fail refused(404, "Key not found") }
+        return Reply.empty(204)
+    }
+    if r.method is .Get {
+        let keys = sql"SELECT agent_keys.id, agent_keys.name, users.username, agent_keys.created_at, agent_keys.last_used_at FROM agent_keys JOIN users ON users.id = agent_keys.user_id ORDER BY agent_keys.created_at DESC, agent_keys.id DESC".query_as<KeyView>()?
+        return Reply.json(KeyList { keys, mcp: McpCommand { command: program.clone(), args: ["mcp"] } })
+    }
+    if !(r.method is .Post) { fail refused(405, "Method not allowed") }
+    let name = std.text.trim(body_as<KeyBody>(r)?.name)
+    if name == "" || js_len(name) > 60 { fail refused(400, "Name the key") }
+    let key = "nanime_${random_token(32)?}"
+    let hash = token_hash(key)
+    let made = sql"INSERT INTO agent_keys (name, key_hash, user_id, created_at) VALUES ($name, $hash, ${user.id}, ${now_ms()}) RETURNING id, name, (SELECT username FROM users WHERE users.id = user_id) AS username, created_at, last_used_at".returning_one<KeyView>()?
+    Reply.json_as(201, NewKey { key, agent_key: made })
+}
+
+/// The number after `before`, if that's all there is.
+pub fn path_id(path: str, before: str) -> Option<i64> {
+    if !path.starts_with(before) { return .None }
+    let id = std.num.parse_i64(path[before.len()..].clone()) ?? return .None
+    if id > 0 { .Some(id) } else { .None }
+}

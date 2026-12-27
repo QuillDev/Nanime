@@ -1,0 +1,112 @@
+/// Signing in a TV from a phone that is already signed in (the OAuth device flow, RFC 8628).
+/// The TV keeps a secret device code. The short user code only names the request on the approval page.
+namespace nanime.server
+
+priv const LIFETIME_MS: i64 = 600_000
+/// No 0/O, 1/I/L, 2/Z, 5/S or 8/B, which look alike on a TV.
+priv const CODE_LETTERS: str = "ACDEFGHJKMNPQRTUVWXY34679"
+
+@derive(std.Json)
+pub struct DeviceState { pub status: str, @std.Json(omit_empty: true) pub user: Option<User> = .None }
+@derive(std.Json)
+priv struct Started { @std.Json(rename: "deviceCode") device_code: str, @std.Json(rename: "userCode") user_code: str, @std.Json(rename: "expiresAt") expires_at: i64, interval: u64 }
+@derive(std.Json, sql.Row)
+priv struct Pending { @std.Json(rename: "userCode") user_code: str, device: str, @std.Json(rename: "createdAt") created_at: i64, @std.Json(rename: "expiresAt") expires_at: i64 }
+@derive(std.Json)
+priv struct PollBody { @std.Json(rename: "deviceCode") device_code: str }
+@derive(std.Json)
+priv struct ApproveBody { @std.Json(rename: "userCode") user_code: str }
+@derive(sql.Row)
+priv struct Waiting { user_id: Option<i64> }
+
+/// The code as typed or scanned: any case, with or without the dash.
+pub fn normal_code(typed: str) -> Option<str> {
+    let code = std.text.ascii_upper_str(typed.replace("-", "").replace(" ", ""))
+    if code.len() != 8 { return .None }
+    for i in 0..8 { if std.bytes.find_byte(CODE_LETTERS, 0, CODE_LETTERS.len(), code.byte(i)) == CODE_LETTERS.len() { return .None } }
+    .Some(code)
+}
+
+/// Eight letters, from bytes that are each equally likely to give any of the 25.
+pub fn code_from(random: [u8]) -> Option<str> {
+    let out = ""
+    for b in random { if b < 250 && out.len() < 8 { let i = b.to_u64() % 25; out.push(CODE_LETTERS[i..i + 1]) } }
+    if out.len() == 8 { .Some(out) } else { .None }
+}
+
+test "a device code is read as typed, and drawn without bias" {
+    assert normal_code("acde-fghj") == .Some("ACDEFGHJ")
+    assert normal_code("ACDEFGH0").is_none() && normal_code("ACDEFGH").is_none() && normal_code("ACDEFGé").is_none()
+    assert code_from([0, 255, 24, 25, 251, 1, 2, 3, 4, 5]) == .Some("A9ACDEFG")
+    assert code_from([0, 1, 2]).is_none()
+}
+
+priv fn device_name(r: Request) -> str {
+    let agent = r.header("user-agent") ?? ""
+    if agent.contains("NanimeTV/") { "Android TV" } else if agent.contains("NanimeAndroid/") { "Android app" } else { "Web browser" }
+}
+
+priv fn start_device(r: Request, address: str) -> Reply needs { Tries, sql.Db, std.sys.Clock, std.sys.Random } fails { Refused, sql.Error, std.os.Errno } {
+    let now = now_ms()
+    let key = "start:$address"
+    let many = refused(429, "Too many sign-in codes; try again later")
+    if Tries.over(key, 30, now) { fail many }
+    Tries.add(key, now)
+    let _ = sql"DELETE FROM device_logins WHERE expires_at <= $now".exec()?
+    if sql"SELECT COUNT(*) FROM device_logins".scalar<i64>()? >= 500 { fail many }
+    let device_code = random_token(32)?
+    let user_code = code_from(std.sys.Random.bytes(64)?) ?? fail many
+    let hash = token_hash(device_code)
+    let expires_at = now + LIFETIME_MS
+    let _ = sql"INSERT INTO device_logins (device_hash, user_code, device, created_at, expires_at) VALUES ($hash, $user_code, ${device_name(r)}, $now, $expires_at)".exec()?
+    Reply.json(Started { device_code, user_code, expires_at, interval: 2 })
+}
+
+priv fn poll_device(r: Request, secure: bool) -> Reply needs { sql.Db, std.sys.Clock, std.sys.Random } fails { Refused, sql.Error, std.os.Errno } {
+    let code = body_as<PollBody>(r)?.device_code
+    let hash = token_hash(code)
+    let now = now_ms()
+    let row = sql"SELECT user_id FROM device_logins WHERE device_hash = $hash AND expires_at > $now".query_opt<Waiting>()?
+    let .Some(w) = row else { return Reply.json(DeviceState { status: "expired" }) }
+    if w.user_id.is_none() { return Reply.json(DeviceState { status: "pending" }) }
+    // Whichever poll removes the approved row gets the session.
+    let claimed = sql"DELETE FROM device_logins WHERE device_hash = $hash AND expires_at > $now AND user_id IS NOT NULL RETURNING user_id".returning_opt<Waiting>()?
+    if claimed is .Some(c) && c.user_id is .Some(user) { approved_device(user, secure)? } else { Reply.json(DeviceState { status: "expired" }) }
+}
+
+/// Only a signed-in browser may look up or approve a code. An agent key can't hand out sessions.
+priv fn browser_user(r: Request) -> User needs { sql.Db, std.sys.Clock } fails { Refused, sql.Error } {
+    let user = signed_in(r)? ?? fail refused(401, "Unauthorized")
+    if uses_agent_key(r) { fail refused(403, "Forbidden") }
+    user
+}
+
+priv fn approve_device(r: Request) -> Reply needs { Tries, sql.Db, std.sys.Clock } fails { Refused, sql.Error } {
+    let user = browser_user(r)?
+    let now = now_ms()
+    let key = "approve:${user.id}"
+    if Tries.over(key, 10, now) { fail refused(429, "Too many attempts; try again later") }
+    let code = normal_code(body_as<ApproveBody>(r)?.user_code) ?? ""
+    if sql"UPDATE device_logins SET user_id = ${user.id} WHERE user_code = $code AND expires_at > $now AND user_id IS NULL".exec()? == 0 {
+        Tries.add(key, now)
+        fail refused(404, "This code has expired or was already used")
+    }
+    Reply.empty(204)
+}
+
+pub fn device_reply(r: Request, address: str, site: Site) -> Option<Reply> needs { Tries, sql.Db, std.sys.Clock, std.sys.Random } fails { Refused, sql.Error, std.os.Errno } {
+    match (r.method, r.path) {
+        (.Post, "/api/auth/device") => return .Some(start_device(r, address)?),
+        (.Post, "/api/auth/device/poll") => return .Some(poll_device(r, site.secure_cookies)?),
+        (.Post, "/api/auth/device/approve") => return .Some(approve_device(r)?),
+        _ => {}
+    }
+    if !(r.method is .Get) || !r.path.starts_with("/api/auth/device/") { return .None }
+    let _ = browser_user(r)?
+    let typed = ""
+    std.url.decode_segment(r.path[17..], mut typed) ?? ()
+    let code = normal_code(typed) ?? ""
+    let now = now_ms()
+    let row = sql"SELECT user_code, device, created_at, expires_at FROM device_logins WHERE user_code = $code AND expires_at > $now AND user_id IS NULL".query_opt<Pending>()?
+    .Some(Reply.json(row ?? fail refused(404, "This code has expired or was already used")))
+}

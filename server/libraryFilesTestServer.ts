@@ -218,7 +218,8 @@ interface ServerProcess {
 }
 
 async function spawnServer(origin: string, env: Record<string, string | undefined>): Promise<ServerProcess> {
-  const child = Bun.spawn([process.execPath, "run", "server/app.ts"], {
+  const binary = process.env["NANIME_SERVER_BINARY"];
+  const child = Bun.spawn(binary === undefined ? [process.execPath, "run", "server/app.ts"] : [binary], {
     cwd: join(import.meta.dir, ".."), env, stdout: "pipe", stderr: "pipe",
   });
   const stdout = collect(child.stdout);
