@@ -1,0 +1,90 @@
+/// Show pictures at the size a page shows them, and the Android app's own updates.
+namespace nanime.server
+
+/// Runs a program to its end. False when it failed or took too long.
+pub fn run_tool(program: str, args: Vec<str>, timeout_ms: u64) -> bool needs { std.sys.Process } {
+    let c = std.sys.command(program)
+    c.args = args.clone()
+    c.stdout = .Null
+    c.stderr = .Null
+    c.timeout_ns = timeout_ms * 1_000_000
+    let done = (try std.sys.run_bytes(c, 0)).ok() ?? return false
+    done.status is .Code { code } && code == 0
+}
+
+priv fn is_art_width(w: i64) -> bool { let all: Vec<i64> = [160, 320, 480, 640, 960, 1280, 1920]; all.contains(w) }
+
+/// Two pictures are resized at a time, so a full page of them can't starve playback.
+priv fn art_turn() -> str needs { Memory, std.sys.Clock } {
+    while true { for key in ["art:1", "art:2"] { if Memory.begin(key) { return key.clone() } }; std.sys.Clock.sleep(std.time.millis(20)) }
+    ""
+}
+
+priv fn make_art(source: str, width: i64, target: str) -> bool needs { Web, Memory, std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    let most: u64 = 15_728_640
+    let reply = Web.send(web_request(.Get, source, 15_000).with_max_response_bytes(most)) ?? return false
+    if !reply.is_ok() || reply.body.is_empty() || !(reply.header("content-type") ?? "").starts_with("image/") { return false }
+    let turn = art_turn()
+    defer Memory.end(turn)
+    let original = "$target.source"
+    let half = "$target.tmp"
+    defer { std.sys.Fs.remove(original) ?? (); std.sys.Fs.remove(half) ?? () }
+    std.sys.Fs.make_dir_all(parent_path(target) ?? "/") ?? return false
+    std.sys.Fs.write(original, reply.body.clone()) ?? return false
+    // Never upscaled: a 460 px cover asked for at 640 stays 460.
+    if !run_tool("ffmpeg", ["-hide_banner", "-loglevel", "error", "-nostdin", "-y", "-i", original.clone(), "-vf", "scale='min($width,iw)':-2:flags=lanczos", "-frames:v", "1", "-c:v", "libwebp", "-quality", "78", "-f", "webp", half.clone()], 60_000) { return false }
+    let st = std.sys.Fs.stat(half) ?? return false
+    st.len > 0 && (try std.sys.Fs.rename(half, target)).is_ok()
+}
+
+/// `/api/art?src=<picture>&w=<width>`: made once, then kept. If it can't be made, the browser gets the original's address.
+pub fn art_reply(r: Request, site: Site) -> Reply needs { Web, Memory, std.sys.Fs, std.sys.Clock, std.sys.Process } fails { Refused } {
+    let source = r.param("src") ?? ""
+    let width = std.num.parse_i64(r.param("w") ?? "") ?? 0
+    if !is_art_url(source) || !is_art_width(width) { fail refused(400, "Unsupported image") }
+    let href = match (try std.url.parse(source)) { .Ok(u) => u.text.clone(), .Err(_) => fail refused(400, "Unsupported image") }
+    let target = "${site.cache}/art/${token_hash("1\0$href\0$width")[..40]}.webp"
+    if whole_file(target).is_none() {
+        while !Memory.begin(target) { std.sys.Clock.sleep(std.time.millis(20)) }
+        defer Memory.end(target)
+        if whole_file(target).is_none() && !make_art(href, width, target) { return Reply.empty(302).with("location", href) }
+    }
+    let made = whole_file(target) ?? return Reply.empty(302).with("location", href)
+    made.with("cache-control", "private, max-age=31536000, immutable")
+}
+
+@derive(std.Json, std.Eq)
+pub struct Release {
+    @std.Json(rename: "versionCode") pub code: i64
+    @std.Json(rename: "versionName") pub name: str
+    pub sha256: str
+    @std.Json(rename: "sizeBytes") pub size: i64
+    @std.Json(rename: "apkUrl", default: true) pub url: str
+}
+
+/// The release a manifest describes, when it is whole and the app beside it is `size` bytes.
+pub fn read_release(text: [u8], size: u64) -> Option<Release> {
+    let m = (try std.json.decode_bytes<Release>(text)).ok() ?? return .None
+    let hash_ok = m.sha256.len() == 64 && std.text.skip_bytes(m.sha256, 0, { c => std.text.is_ascii_digit(c) || (c >= 'a' && c <= 'f') }) == 64
+    if m.code <= 0 || m.name == "" || !hash_ok || m.size <= 0 || m.size.to_u64() != size { return .None }
+    .Some(Release { url: "/android/nanime.apk", ..m.clone() })
+}
+
+test "an app release is offered only when its manifest is whole and its size is right" {
+    let hash = std.text.join(Vec.filled(64, "a"), "")
+    let text = std.bytes.of_str("{\"versionCode\":12,\"versionName\":\"0.1.12\",\"sha256\":\"$hash\",\"sizeBytes\":8}")
+    assert read_release(text, 8) is .Some(m) && m.url == "/android/nanime.apk" && m.code == 12
+    assert read_release(text, 9).is_none()
+    assert read_release(std.bytes.of_str("{\"versionCode\":0,\"versionName\":\"\",\"sha256\":\"nope\",\"sizeBytes\":8}"), 8).is_none()
+}
+
+pub fn android_reply(r: Request, site: Site) -> Reply needs { std.sys.Fs } fails { Refused } {
+    if !(r.method is .Get | .Head) { fail refused(405, "Method not allowed") }
+    let none = refused(404, "No Android release is published")
+    if site.release_dir == "" { fail none }
+    let app = whole_file("${site.release_dir}/nanime.apk") ?? fail none
+    let text = std.sys.Fs.read("${site.release_dir}/android-release.json") ?? fail none
+    let release = read_release(text, app.length()) ?? fail none
+    if r.path == "/api/android/release" { return Reply.json(release).with("cache-control", "no-store") }
+    app.with("cache-control", "no-store").with("content-disposition", "attachment; filename=\"nanime-${release.code}.apk\"").with("content-type", "application/vnd.android.package-archive")
+}

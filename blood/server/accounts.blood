@@ -1,0 +1,289 @@
+/// Linked AniList accounts: signing in with one, its list, and keeping that list up with what was watched.
+namespace nanime.server
+
+pub struct OAuth { pub client: str, pub secret: str, pub redirect: str, pub origin: str, pub key: Vec<u8> }
+
+@derive(sql.Row)
+priv struct Linked { user_id: i64, anilist_id: i64, anilist_name: str, avatar_url: Option<str>, encrypted_token: str, token_expires_at: i64 }
+@derive(sql.Row)
+priv struct LinkState { user_id: Option<i64>, expires_at: i64 }
+@derive(sql.Row, std.Eq)
+pub struct Synced { pub progress: i64, pub status: str }
+/// What was watched, for AniList. `lower` lets marking by hand take progress back.
+pub struct Watch { pub episode: Episode, pub completed: bool, pub lower: bool }
+
+@derive(std.Json)
+priv struct Enabled { enabled: bool }
+@derive(std.Json)
+priv struct AccountView { id: i64, name: str, @std.Json(rename: "avatarUrl") avatar: Option<str>, @std.Json(rename: "expiresAt") expires_at: i64 }
+@derive(std.Json)
+priv struct AccountState { configured: bool, connected: bool, account: Option<AccountView> }
+@derive(std.Json)
+priv struct CodeBody { grant_type: str, client_id: str, client_secret: str, redirect_uri: str, code: str }
+@derive(std.Json)
+priv struct TokenBody { access_token: str, expires_in: i64 }
+@derive(std.Json)
+priv struct Avatar { large: Option<str> }
+@derive(std.Json)
+priv struct Viewer { id: i64, name: str, avatar: Avatar }
+@derive(std.Json)
+priv struct ViewerData { @std.Json(rename: "Viewer") viewer: Viewer }
+
+priv const LINKED: str = "user_id, anilist_id, anilist_name, avatar_url, encrypted_token, token_expires_at"
+priv const STATE_MS: i64 = 600_000
+
+/// Reads the four settings. They go together, and must match the address the app is served from.
+pub fn oauth_from(client: str, secret: str, redirect: str, key: str, origin: str, secure: bool) -> Option<OAuth> fails { Refused } {
+    if client == "" && secret == "" && redirect == "" && key == "" { return .None }
+    if client == "" || secret == "" || redirect == "" || key == "" { fail refused(500, "all four NANIME_ANILIST_CLIENT_ID, NANIME_ANILIST_CLIENT_SECRET, NANIME_ANILIST_REDIRECT_URI and NANIME_TOKEN_ENCRYPTION_KEY, or none") }
+    let end = "/api/auth/anilist/callback"
+    if !redirect.ends_with(end) { fail refused(500, "NANIME_ANILIST_REDIRECT_URI to the AniList callback path") }
+    let from = valid_origin(redirect[..redirect.len() - end.len()].clone(), secure) ?? fail refused(500, "NANIME_ANILIST_REDIRECT_URI to an address on this site, https with secure cookies")
+    if origin != "" && origin != from { fail refused(500, "NANIME_ANILIST_REDIRECT_URI and NANIME_PUBLIC_ORIGIN to the same origin") }
+    let bytes = std.enc.base64_decode_vec(std.bytes.of_str(key), .Standard) ?? []
+    if bytes.len() != 32 { fail refused(500, "NANIME_TOKEN_ENCRYPTION_KEY to a base64-encoded 32-byte key") }
+    .Some(OAuth { client: client.clone(), secret: secret.clone(), redirect: redirect.clone(), origin: from, key: bytes })
+}
+
+/// `v1:iv:tag:data`, as the old server wrote it.
+priv fn seal_token(token: str, key: Vec<u8>, iv: Vec<u8>) -> Option<str> {
+    let out = std.bytes.Bytes.new()
+    std.crypto.aes_gcm_seal(key, iv, [], std.bytes.of_str(token), mut out) ?? return .None
+    let all = std.bytes.Bytes.into_vec(move out)
+    let cut = all.len() - 16
+    let data = all.slice(0, cut)
+    let tag = all.slice(cut, all.len())
+    .Some("v1:${std.enc.base64_str(iv, .UrlNoPad)}:${std.enc.base64_str(tag, .UrlNoPad)}:${std.enc.base64_str(data, .UrlNoPad)}")
+}
+
+priv fn open_token(stored: str, key: Vec<u8>) -> Option<str> {
+    let parts = stored.split(":")
+    if parts.len() != 4 || parts[0] != "v1" { return .None }
+    let iv = std.enc.base64_decode_vec(std.bytes.of_str(parts[1]), .UrlNoPad) ?? return .None
+    let tag = std.enc.base64_decode_vec(std.bytes.of_str(parts[2]), .UrlNoPad) ?? return .None
+    let sealed = std.enc.base64_decode_vec(std.bytes.of_str(parts[3]), .UrlNoPad) ?? return .None
+    if tag.len() != 16 { return .None }
+    sealed.append_move(move tag)
+    let out = std.bytes.Bytes.new()
+    std.crypto.aes_gcm_open(key, iv, [], sealed, mut out) ?? return .None
+    (try out.to_str()).ok()
+}
+
+priv fn linked_by(column: str, id: i64) -> Option<Linked> needs { sql.Db } fails { sql.Error } {
+    sql"SELECT ${sql.frag(LINKED)} FROM anilist_accounts WHERE ${sql.ident(column)} = $id".query_opt<Linked>()?
+}
+
+/// The user's token, while it still works.
+priv fn token_for(user: i64, site: Site) -> Option<str> needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let .Some(config) = site.oauth else { return .None }
+    let a = linked_by("user_id", user)? ?? return .None
+    if a.token_expires_at <= now_ms() { return .None }
+    open_token(a.encrypted_token, config.key)
+}
+
+priv fn state_cookie(value: str, seconds: i64, secure: bool) -> str { "nanime_anilist_oauth=$value; Path=/api/auth/anilist/callback; HttpOnly; SameSite=Lax; Max-Age=$seconds${if secure { "; Secure" } else { "" }}" }
+
+priv fn back_to_app(config: OAuth, result: str, secure: bool) -> Reply { Reply.empty(303).with("location", "${config.origin}/?anilist=$result").with("set-cookie", state_cookie("", 0, secure)) }
+
+priv fn start_link(user: Option<User>, site: Site) -> Reply needs { sql.Db, std.sys.Clock, std.sys.Random } fails { Refused, sql.Error, std.os.Errno } {
+    let .Some(config) = site.oauth else { fail refused(503, "AniList login is not configured") }
+    let now = now_ms()
+    let _ = sql"DELETE FROM anilist_oauth_states WHERE expires_at <= $now".exec()?
+    if sql"SELECT COUNT(*) FROM anilist_oauth_states".scalar<i64>()? >= 10_000 { fail refused(429, "Too many pending AniList login requests") }
+    let state = random_token(32)?
+    let id: Option<i64> = match user { .Some(u) => .Some(u.id), .None => .None }
+    let _ = sql"INSERT INTO anilist_oauth_states (state_hash, user_id, expires_at, created_at) VALUES (${token_hash(state)}, $id, ${now + STATE_MS}, $now)".exec()?
+    let query = form_text([("client_id", config.client.clone()), ("redirect_uri", config.redirect.clone()), ("response_type", "code"), ("state", state.clone())])
+    Reply.empty(302).with("location", "https://anilist.co/api/v2/oauth/authorize?$query").with("set-cookie", state_cookie(state, STATE_MS / 1000, site.secure_cookies)).with("cache-control", "no-store")
+}
+
+priv struct Arrived { viewer: Viewer, token: str, expires_at: i64 }
+
+priv fn trade_code(code: str, config: OAuth) -> Option<Arrived> needs { Web, Memory, std.sys.Clock } {
+    let body = std.json.encode(CodeBody { grant_type: "authorization_code", client_id: config.client.clone(), client_secret: config.secret.clone(), redirect_uri: config.redirect.clone(), code: code.clone() })
+    let reply = Web.send(web_request(.Post, "https://anilist.co/api/v2/oauth/token", 15_000).with_json_body(body)) ?? return .None
+    if !reply.is_ok() { return .None }
+    let t = (try std.json.decode_bytes<TokenBody>(reply.body)).ok() ?? return .None
+    let data = (try ask_anilist("query { Viewer { id name avatar { large } } }", "{}", t.access_token)).ok() ?? return .None
+    let who = (try std.json.decode<ViewerData>(data.encode())).ok() ?? return .None
+    .Some(Arrived { viewer: who.viewer.clone(), token: t.access_token.clone(), expires_at: now_ms() + t.expires_in * 1000 })
+}
+
+priv fn save_link(user: i64, a: Arrived, config: OAuth) needs { sql.Db, std.sys.Clock, std.sys.Random } fails { Refused, sql.Error, std.os.Errno } {
+    let now = now_ms()
+    let sealed = seal_token(a.token, config.key, std.sys.Random.bytes(12)?) ?? fail refused(500, "Server error")
+    let _ = sql"INSERT INTO anilist_accounts (user_id, anilist_id, anilist_name, avatar_url, encrypted_token, token_expires_at, created_at, updated_at) VALUES ($user, ${a.viewer.id}, ${a.viewer.name}, ${a.viewer.avatar.large}, $sealed, ${a.expires_at}, $now, $now) ON CONFLICT(user_id) DO UPDATE SET anilist_id = excluded.anilist_id, anilist_name = excluded.anilist_name, avatar_url = excluded.avatar_url, encrypted_token = excluded.encrypted_token, token_expires_at = excluded.token_expires_at, updated_at = excluded.updated_at".exec()?
+}
+
+priv fn oauth_cookie(r: Request) -> str {
+    for part in (r.header("cookie") ?? "").split(";") { let item = std.text.trim(part); if item.starts_with("nanime_anilist_oauth=") { return item[21..].clone() } }
+    ""
+}
+
+/// AniList sends the browser back here. The cookie proves it is the browser that left.
+priv fn finish_link(r: Request, site: Site) -> Reply needs { Web, Memory, sql.Db, std.sys.Clock, std.sys.Random } fails { Refused, sql.Error, std.os.Errno } {
+    let .Some(config) = site.oauth else { fail refused(503, "AniList login is not configured") }
+    let state = r.param("state") ?? ""
+    let code = r.param("code") ?? ""
+    if state.len() != 43 || code == "" || code.len() > 4096 || !std.crypto.ct_eq(state, oauth_cookie(r)) { return back_to_app(config, "invalid-state", site.secure_cookies) }
+    let hash = token_hash(state)
+    let found = sql"DELETE FROM anilist_oauth_states WHERE state_hash = $hash RETURNING user_id, expires_at".query_opt<LinkState>()?
+    let .Some(p) = found else { return back_to_app(config, "expired-state", site.secure_cookies) }
+    if p.expires_at <= now_ms() { return back_to_app(config, "expired-state", site.secure_cookies) }
+    let .Some(a) = trade_code(code, config) else { return back_to_app(config, "failed", site.secure_cookies) }
+    let owner = linked_by("anilist_id", a.viewer.id)?
+    if p.user_id is .Some(user) {
+        if owner is .Some(o) && o.user_id != user { return back_to_app(config, "already-linked", site.secure_cookies) }
+        if linked_by("user_id", user)? is .Some(was) && was.anilist_id != a.viewer.id { let _ = sql"DELETE FROM anilist_sync_progress WHERE user_id = $user".exec()? }
+        save_link(user, a, config)?
+        return back_to_app(config, "connected", site.secure_cookies)
+    }
+    let .Some(o) = owner else { return back_to_app(config, "not-linked", site.secure_cookies) }
+    save_link(o.user_id, a, config)?
+    if user_by_id(o.user_id)?.is_none() { return Reply.empty(303).with("location", "${config.origin}?anilist=account-missing") }
+    start_session(Reply.empty(303).with("location", config.origin), o.user_id, site.secure_cookies)?
+}
+
+/// The routes that work signed out. None for any other.
+pub fn anilist_auth_reply(r: Request, site: Site) -> Option<Reply> needs { Web, Memory, sql.Db, std.sys.Clock, std.sys.Random } fails { Refused, sql.Error, std.os.Errno } {
+    if !(r.method is .Get) { return .None }
+    match r.path {
+        "/api/auth/anilist/config" => .Some(Reply.json(Enabled { enabled: site.oauth.is_some() })),
+        "/api/auth/anilist/start" => .Some(start_link(signed_in(r)?, site)?),
+        "/api/auth/anilist/callback" => .Some(finish_link(r, site)?),
+        _ => .None,
+    }
+}
+
+priv const ENTRY_FIELDS: str = "id mediaId status progress score(format: POINT_10)"
+
+priv fn list_entry(token: str, media: i64) -> std.json.Value needs { Web, Memory, std.sys.Clock } fails { SiteDown } {
+    let data = ask_anilist("query ($$mediaId: Int!) { Media(id: $$mediaId, type: ANIME) { mediaListEntry { $ENTRY_FIELDS } } }", "{\"mediaId\":$media}", token)?
+    let found = data.get_view("Media") ?? return .Null
+    let entry = found.get_view("mediaListEntry") ?? return .Null
+    entry.to_owned()
+}
+
+priv struct ListChange { status: Option<str>, progress: Option<i64>, raw_score: Option<i64> }
+
+priv fn save_entry(token: str, media: i64, c: ListChange) -> std.json.Value needs { Web, Memory, std.sys.Clock } fails { SiteDown } {
+    let kinds = "$$mediaId: Int!"
+    let given = "mediaId: $$mediaId"
+    let values = "\"mediaId\":$media"
+    if c.status is .Some(s) { kinds.push(", $$status: MediaListStatus"); given.push(", status: $$status"); values.push(",\"status\":${std.json.encode(s)}") }
+    if c.progress is .Some(n) { kinds.push(", $$progress: Int"); given.push(", progress: $$progress"); values.push(",\"progress\":$n") }
+    if c.raw_score is .Some(n) { kinds.push(", $$scoreRaw: Int"); given.push(", scoreRaw: $$scoreRaw"); values.push(",\"scoreRaw\":$n") }
+    let data = ask_anilist("mutation ($kinds) { SaveMediaListEntry($given) { $ENTRY_FIELDS } }", "{$values}", token)?
+    let entry = data.get_view("SaveMediaListEntry") ?? fail anilist_down("AniList response did not include data", 502, .None)
+    entry.to_owned()
+}
+
+priv fn synced_of(entry: std.json.Value) -> Option<Synced> {
+    let progress = entry.get_view("progress") ?? return .None
+    let status = entry.get_view("status") ?? return .None
+    .Some(Synced { progress: progress.as_i64() ?? return .None, status: status.as_str() ?? return .None })
+}
+
+priv fn keep_synced(user: i64, media: i64, entry: std.json.Value) needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let s = synced_of(entry) ?? return
+    let _ = sql"INSERT INTO anilist_sync_progress (user_id, media_id, progress, status, updated_at) VALUES ($user, $media, ${s.progress}, ${s.status}, ${now_ms()}) ON CONFLICT(user_id, media_id) DO UPDATE SET progress = excluded.progress, status = excluded.status, updated_at = excluded.updated_at".exec()?
+}
+
+/// What a list update asks for. Leaving everything out, or a value AniList can't hold, is refused.
+priv fn read_change(v: std.json.Value) -> Option<ListChange> {
+    if !v.is_object() { return .None }
+    let out = ListChange { status: .None, progress: .None, raw_score: .None }
+    let known: Vec<str> = ["NONE", "CURRENT", "PLANNING", "COMPLETED", "DROPPED", "PAUSED", "REPEATING"]
+    if v.get_view("status") is .Some(s) { let name = s.as_str() ?? return .None; if !known.contains(name) { return .None }; out.status = .Some(name) }
+    if v.get_view("progress") is .Some(p) { let n = p.as_i64() ?? return .None; if n < 0 { return .None }; out.progress = .Some(n) }
+    if v.get_view("score") is .Some(s) { let n = s.as_f64() ?? return .None; if !(n >= 0.0 && n <= 10.0) { return .None }; out.raw_score = .Some(std.f64.floor(n * 10.0 + 0.5).to_i64()) }
+    if out.status.is_none() && out.progress.is_none() && out.raw_score.is_none() { .None } else { .Some(out) }
+}
+
+priv fn entry_reply(r: Request, user: User, site: Site) -> Reply needs { Web, Memory, sql.Db, std.sys.Clock } fails { Refused, SiteDown, sql.Error } {
+    let media = path_id(r.path, "/api/anilist/list/") ?? fail refused(400, "Invalid AniList media ID")
+    let token = token_for(user.id, site)? ?? fail refused(409, "Connect AniList first")
+    if r.method is .Get { return Reply.json(list_entry(token, media)?) }
+    if !(r.method is .Put) { fail refused(405, "Method not allowed") }
+    let sent = (try std.json.Value.parse_bytes(r.body)).ok() ?? .Null
+    let change = read_change(sent) ?? fail refused(400, "Invalid AniList list update")
+    if change.status == .Some("NONE") {
+        let now = list_entry(token, media)?
+        if now.get_view("id") is .Some(v) && v.as_i64() is .Some(id) {
+            let data = ask_anilist("mutation ($$id: Int!) { DeleteMediaListEntry(id: $$id) { deleted } }", "{\"id\":$id}", token)?
+            let gone = match data.get_view("DeleteMediaListEntry") { .Some(d) => match d.get_view("deleted") { .Some(b) => b.as_bool() ?? false, .None => false }, .None => false }
+            if !gone { fail refused(500, "Server error") }
+        }
+        let _ = sql"DELETE FROM anilist_sync_progress WHERE user_id = ${user.id} AND media_id = $media".exec()?
+        return Reply.json(std.json.Value.Null)
+    }
+    let saved = save_entry(token, media, change)?
+    keep_synced(user.id, media, saved)?
+    Reply.json(saved)
+}
+
+pub fn anilist_user_reply(r: Request, user: User, site: Site) -> Reply needs { Web, Memory, sql.Db, std.sys.Clock } fails { Refused, SiteDown, sql.Error } {
+    if r.path != "/api/anilist/account" { return entry_reply(r, user, site)? }
+    let id = user.id
+    if r.method is .Delete {
+        sql.tx_write({ tx => provide { sql.InTx(tx.id()) } {
+            let _ = sql"DELETE FROM anilist_accounts WHERE user_id = $id".exec()?
+            let _ = sql"DELETE FROM anilist_sync_progress WHERE user_id = $id".exec()?
+        } })?
+        return Reply.empty(204)
+    }
+    if !(r.method is .Get) { fail refused(405, "Method not allowed") }
+    let found = linked_by("user_id", id)?
+    let account: Option<AccountView> = match found { .Some(a) => .Some(AccountView { id: a.anilist_id, name: a.anilist_name.clone(), avatar: a.avatar_url.clone(), expires_at: a.token_expires_at }), .None => .None }
+    Reply.json(AccountState { configured: site.oauth.is_some(), connected: account is .Some(a) && a.expires_at > now_ms(), account })
+}
+
+/// What to tell AniList, or None when its list is already right.
+pub fn next_sync(w: Watch, before: Option<Synced>) -> Option<Synced> {
+    let wanted = if w.completed { w.episode.number } else { w.episode.number - 1 }
+    if w.lower && !w.completed { return if before is .Some(b) && b.progress == w.episode.number { .Some(Synced { progress: wanted, status: "CURRENT" }) } else { .None } }
+    let status = if w.completed && w.episode.total is .Some(t) && w.episode.number >= t { "COMPLETED" } else { "CURRENT" }
+    let .Some(b) = before else { return .Some(Synced { progress: wanted, status }) }
+    if b.progress >= wanted && (b.status == "COMPLETED" || b.status == status) { return .None }
+    .Some(Synced { progress: std.num.max(b.progress, wanted), status: if b.status == "COMPLETED" { "COMPLETED" } else { status } })
+}
+
+test "AniList only moves forward, unless the last episode is marked unwatched" {
+    let e = Episode { media: 1, number: 5, total: .Some(12) }
+    let at = Synced { progress: 5, status: "CURRENT" }
+    assert next_sync(Watch { episode: e, completed: true, lower: false }, .Some(at.clone())).is_none()
+    assert next_sync(Watch { episode: e, completed: false, lower: true }, .Some(at.clone())) == .Some(Synced { progress: 4, status: "CURRENT" })
+    assert next_sync(Watch { episode: Episode { media: 1, number: 3, total: .None }, completed: false, lower: true }, .Some(at.clone())).is_none()
+    assert next_sync(Watch { episode: Episode { media: 1, number: 12, total: .Some(12) }, completed: true, lower: false }, .Some(at)) == .Some(Synced { progress: 12, status: "COMPLETED" })
+    assert next_sync(Watch { episode: e, completed: false, lower: false }, .None) == .Some(Synced { progress: 4, status: "CURRENT" })
+}
+
+priv fn sync_now(user: i64, w: Watch, site: Site) needs { Web, Memory, sql.Db, std.sys.Clock } fails { SiteDown, sql.Error } {
+    let token = token_for(user, site)? ?? return
+    let media = w.episode.media
+    let before = sql"SELECT progress, status FROM anilist_sync_progress WHERE user_id = $user AND media_id = $media".query_opt<Synced>()?
+    if before.is_none() { let entry = list_entry(token, media)?; keep_synced(user, media, entry)?; before = synced_of(entry) }
+    let next = next_sync(w, before) ?? return
+    keep_synced(user, media, save_entry(token, media, ListChange { status: .Some(next.status.clone()), progress: .Some(next.progress), raw_score: .None })?)?
+}
+
+/// Progress is already saved here, so a failure at AniList isn't one for the viewer.
+pub fn sync_watch(user: i64, w: Watch, site: Site) needs { Web, Memory, sql.Db, std.sys.Clock } { let _: Option<()> = try sync_now(user, w, site) }
+
+test "tokens the old server sealed still open, and only with their key" {
+    let key: Vec<u8> = Vec.filled(32, 7)
+    let old = "v1:AAECAwQFBgcICQoL:CtuqDn8shclGgFOBkPGH8g:d-2NUG5sujsSxg"
+    assert open_token(old, key) == .Some("old secret")
+    let sealed = seal_token("secret", key, Vec.filled(12, 1)) ?? ""
+    assert open_token(sealed, key) == .Some("secret") && open_token(sealed, Vec.filled(32, 8)).is_none()
+}
+
+test "the AniList settings go together and match the site" {
+    let raw: Vec<u8> = Vec.filled(32, 1)
+    let key = std.enc.base64_str(raw, .Standard)
+    let back = "https://tv.example/api/auth/anilist/callback"
+    assert oauth_from("", "", "", "", "", true)?.is_none()
+    assert oauth_from("1", "s", back, key, "https://tv.example", true)? is .Some(o) && o.origin == "https://tv.example"
+    assert (try oauth_from("1", "", back, key, "", true)).is_err() && (try oauth_from("1", "s", back, key, "https://other.example", true)).is_err()
+    assert (try oauth_from("1", "s", back, "short", "", true)).is_err() && (try oauth_from("1", "s", "http://tv.example/api/auth/anilist/callback", key, "", true)).is_err()
+}

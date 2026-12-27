@@ -56,6 +56,14 @@ pub struct Change {
 }
 
 pub struct Changed { pub progress: Option<Progress>, pub repeated: bool }
+/// A saved change, and what AniList should hear about it once the path is free again.
+priv struct Outcome { reply: Reply, watch: Option<Watch> }
+
+priv fn outcome(done: Changed, episode: Option<Episode>, lower: bool) -> Outcome {
+    let completed = done.progress is .Some(p) && p.completed
+    let watch: Option<Watch> = if done.repeated { .None } else if episode is .Some(e) { .Some(Watch { episode: e, completed, lower }) } else { .None }
+    Outcome { reply: Reply.json(done.progress), watch }
+}
 
 pub fn is_complete(position: f64, duration: f64, ended: bool) -> bool {
     let near_end = duration > 0.0 && position >= std.num.max(duration * 0.9, duration - 120.0)
@@ -201,7 +209,7 @@ priv fn claim_for(rel: str, also: Option<str>, departed: Vec<Option<str>>) -> u6
     claim_paths(paths, true)?
 }
 
-priv fn mark_watched(r: Request, user: User, site: Site) -> Reply needs { Gate, sql.Db, std.sys.Fs, std.sys.Clock } fails { Refused, sql.Error } {
+priv fn mark_watched(r: Request, user: User, site: Site) -> Outcome needs { Gate, sql.Db, std.sys.Fs, std.sys.Clock } fails { Refused, sql.Error } {
     let b = body_as<WatchedBody>(r)?
     if b.rel == "" { fail invalid() }
     let origin = b.origin ?? "episode-menu"
@@ -212,10 +220,10 @@ priv fn mark_watched(r: Request, user: User, site: Site) -> Reply needs { Gate, 
     defer Gate.release(claim)
     let rel = current_path(site, b.rel, b.identity, departed)?
     let done = change_progress(Change { user: user.id, actor: user.id, actor_name: user.username.clone(), rel, action: if b.watched { "watched" } else { "unwatched" }, origin, episode, next: .Watched(b.watched) })?
-    Reply.json(done.progress)
+    outcome(done, episode, true)
 }
 
-priv fn save_progress(r: Request, user: User, site: Site) -> Reply needs { Gate, sql.Db, std.sys.Fs, std.sys.Clock } fails { Refused, sql.Error } {
+priv fn save_progress(r: Request, user: User, site: Site) -> Outcome needs { Gate, sql.Db, std.sys.Fs, std.sys.Clock } fails { Refused, sql.Error } {
     let b = body_as<SaveBody>(r)?
     if b.rel == "" || b.position < 0.0 || b.duration < 0.0 || (b.seconds ?? 0.0) < 0.0 { fail invalid() }
     let event = b.event ?? "heartbeat"
@@ -234,7 +242,7 @@ priv fn save_progress(r: Request, user: User, site: Site) -> Reply needs { Gate,
         action: if event == "started" { "playback-started" } else if event == "completed" { "completed" } else { "playback-stopped" }
         noted: event == "started" || event == "completed" || (event == "stopped" && b.seconds.is_some())
     })?
-    Reply.json(done.progress)
+    outcome(done, episode, false)
 }
 
 priv fn dismiss(r: Request, user: User) -> Reply needs { sql.Db, std.sys.Clock } fails { Refused, sql.Error } {
@@ -246,7 +254,7 @@ priv fn dismiss(r: Request, user: User) -> Reply needs { sql.Db, std.sys.Clock }
 }
 
 /// Puts back what was there before an entry, on that media wherever it is now.
-priv fn restore(id: i64, user: User, site: Site) -> Reply needs { Gate, sql.Db, std.sys.Fs, std.sys.Clock } fails { Refused, sql.Error } {
+priv fn restore(id: i64, user: User, site: Site) -> Outcome needs { Gate, sql.Db, std.sys.Fs, std.sys.Clock } fails { Refused, sql.Error } {
     let found = sql"SELECT ${sql.frag(ENTRY)} FROM playback_audit_log WHERE id = $id AND user_id = ${user.id}".query_opt<EntryRow>()?
     let .Some(e) = found else { fail refused(404, "Playback history event not found") }
     let gone = refused(404, "Media no longer exists")
@@ -260,20 +268,25 @@ priv fn restore(id: i64, user: User, site: Site) -> Reply needs { Gate, sql.Db, 
     let next: Next = match before { .Some(p) => .Save(Progress { rel: rel.clone(), updated_at: now_ms(), ..p.clone() }), .None => .Clear }
     let episode: Option<Episode> = if e.anilist_media_id is .Some(media) && e.episode is .Some(number) { .Some(Episode { media, number, total: e.total_episodes }) } else { .None }
     let done = change_progress(Change { user: user.id, actor: user.id, actor_name: user.username.clone(), rel, action: "restored", origin: "history", reverts: .Some(e.id), episode, next })?
-    Reply.json(done.progress)
+    outcome(done, episode, true)
 }
 
-pub fn progress_reply(r: Request, user: User, site: Site) -> Reply needs { Gate, sql.Db, std.sys.Fs, std.sys.Clock } fails { Refused, sql.Error } {
+priv fn told(o: Outcome, user: User, site: Site) -> Reply needs { Web, Memory, sql.Db, std.sys.Clock } {
+    if o.watch is .Some(w) { sync_watch(user.id, w, site) }
+    o.reply.clone()
+}
+
+pub fn progress_reply(r: Request, user: User, site: Site) -> Reply needs { Web, Memory, Gate, sql.Db, std.sys.Fs, std.sys.Clock } fails { Refused, sql.Error } {
     match (r.method, r.path) {
         (.Get, "/api/progress") => return Reply.json(progress_of(user.id)?),
-        (.Put, "/api/progress") => return save_progress(r, user, site)?,
+        (.Put, "/api/progress") => return told(save_progress(r, user, site)?, user, site),
         (.Post, "/api/progress/dismiss") => return dismiss(r, user)?,
-        (.Post, "/api/progress/watched") => return mark_watched(r, user, site)?,
+        (.Post, "/api/progress/watched") => return told(mark_watched(r, user, site)?, user, site),
         (.Get, "/api/progress/history") => return history(r, user)?,
         _ => {}
     }
     if r.method is .Post && r.path.ends_with("/restore") {
-        if path_id(r.path[..r.path.len() - 8].clone(), "/api/progress/history/") is .Some(id) { return restore(id, user, site)? }
+        if path_id(r.path[..r.path.len() - 8].clone(), "/api/progress/history/") is .Some(id) { return told(restore(id, user, site)?, user, site) }
     }
     fail refused(404, "Not found")
 }

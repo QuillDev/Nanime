@@ -1,0 +1,87 @@
+/// Changes an admin makes to the videos themselves.
+namespace nanime.server
+
+@derive(std.Json)
+priv struct Space { @std.Json(rename: "totalBytes") total: u64, @std.Json(rename: "availableBytes") free: u64 }
+@derive(std.Json)
+priv struct PathsBody { paths: Vec<str> }
+@derive(sql.Row)
+priv struct OwnerRow { user_id: i64 }
+@derive(std.Json)
+priv struct Deleted { deleted: u64 }
+
+priv fn storage_reply(site: Site) -> Reply needs { C } fails { Refused } {
+    let gone = refused(503, "Storage status unavailable")
+    // Linux's `struct statfs`: type, block size, blocks, free blocks, blocks free to users, all 64-bit.
+    let out = Vec.zeroed_u8(256)
+    provide { std.mem.Arena } {
+        let path = std.ffi.CStr.from_str(site.media_root) ?? fail gone
+        let _ = C.statfs(path, mut out) ?? fail gone
+    }
+    let unit = std.bytes.load_u64_le(out, 8)
+    Reply.json(Space { total: std.bytes.load_u64_le(out, 16) * unit, free: std.bytes.load_u64_le(out, 32) * unit })
+}
+
+/// Takes these paths for a change. Refused while a job reads them or they wait for recovery.
+/// `siblings` takes the folders instead, for work that also writes beside a video.
+pub fn admit_writer(paths: Vec<str>, siblings: bool) -> u64 needs { Gate, sql.Db } fails { Refused, sql.Error } {
+    let locks = local_locks()?
+    let scopes: Vec<str> = []
+    for p in paths { let _ = path_segments(p)?; scopes.push(if siblings { parent_path(p) ?? "" } else { p.clone() }) }
+    for s in scopes { for l in locks { if overlaps(s, l.path) { fail refused(423, l.lock.reason) } } }
+    claim_paths(scopes, true)?
+}
+
+/// Removes the torrents that hold any of `files` from qBittorrent, leaving the files. False when that can't be sure to have worked.
+pub fn detach_torrents(q: Qbit, files: Vec<str>) -> bool needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup } {
+    let .Available(list) = torrents_owned(q) else { return false }
+    let hashes: Vec<str> = []
+    for t in list { if files.any({ f => same_or_inside(f, t.path) }) { hashes.push(t.hash.clone()) } }
+    if hashes.is_empty() { return true }
+    let form = form_text([("hashes", std.text.join(hashes, "|")), ("deleteFiles", "false")])
+    ask_qbit(q, "/api/v2/torrents/delete", .Some(form)) is .Some(r) && r.is_ok()
+}
+
+/// Where the seek previews of a video are kept.
+pub fn preview_folder(site: Site, abs: str) -> str { "${site.cache}/trickplay/${token_hash(abs)}" }
+
+priv fn delete_media(r: Request, user: User, site: Site) -> Reply
+    needs { Gate, Scans, sql.Db, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup } fails { Refused, sql.Error }
+{
+    let b = std.json.decode_bytes<PathsBody>(r.body) ?? fail refused(400, "Choose media to delete")
+    let rels: Vec<str> = []
+    for p in b.paths { if p == "" { fail refused(400, "Invalid media selection") }; if !rels.contains(p) { rels.push(p.clone()) } }
+    if rels.is_empty() || rels.len() > 5000 { fail refused(400, "Invalid media selection") }
+    let claim = admit_writer(rels, false)?
+    defer Gate.release(claim)
+    let files: Vec<str> = []
+    for rel in rels {
+        let found = resolve_existing(site.media_root, rel)?
+        if !(found.stat.kind is .File) || !is_video(rel) { fail refused(404, "One or more media files no longer exist") }
+        files.push(found.abs.clone())
+    }
+    if !detach_torrents(site.qbit, files) { fail refused(502, "Could not safely remove the associated qBittorrent task") }
+    Scans.begin_change()
+    defer Scans.end_change()
+    for i in 0..rels.len() {
+        std.sys.Fs.remove(files[i]) ?? fail refused(500, "“${rels[i]}” couldn't be deleted")
+        std.sys.Fs.remove_tree(preview_folder(site, files[i])) ?? ()
+        let _ = sql"DELETE FROM media_library WHERE rel = ${rels[i]}".exec()?
+        for owner in sql"SELECT user_id FROM playback_progress WHERE rel = ${rels[i]}".query_as<OwnerRow>()? {
+            let _ = change_progress(Change { user: owner.user_id, actor: user.id, actor_name: user.username.clone(), rel: rels[i].clone(), action: "playback-stopped", origin: "media-library", noted: false, next: .Clear })?
+        }
+    }
+    Reply.json(Deleted { deleted: rels.len() })
+}
+
+/// Everything under `/api/media/`, and `/api/storage`. The caller has checked for an admin.
+pub fn admin_reply(r: Request, user: User, site: Site) -> Reply
+    needs { C, Uploads, Memory, Gate, Scans, sql.Db, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup } fails { Refused, sql.Error, std.os.Errno }
+{
+    if under(r.path, "/api/media/uploads") { return uploads_reply(r, user, site)? }
+    match (r.method, r.path) {
+        (.Get, "/api/storage") => storage_reply(site)?,
+        (.Post, "/api/media/delete") => delete_media(r, user, site)?,
+        _ => fail refused(405, "Method not allowed"),
+    }
+}
