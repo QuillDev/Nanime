@@ -32,6 +32,7 @@
     },
   },
   "patchedDependencies": {
+    "jassub@2.5.39": "patches/jassub@2.5.39.patch",
     "domutils@4.1.2": "patches/domutils@4.1.2.patch",
   },
   "overrides": {
