@@ -1,0 +1,138 @@
+/// The menus that mark episodes as watched, and sending those marks.
+namespace nanime
+
+/// `episode` is an index into the show's episodes, or `.None` for the whole season. `at` is its button, once the host has looked it up.
+@derive(Copy)
+pub struct Menu { pub button: ui.Id, episode: Option<u64>, status: bool = false, pub at: Option<ui.Rect> = .None }
+
+@derive(std.Json) @std.Json(rename_all: "camelCase")
+struct Tick {
+    rel: str
+    watched: bool
+    origin: str
+    @std.Json(omit_empty) media_identity: Option<str> = .None
+    @std.Json(omit_empty) anilist_media_id: Option<i64> = .None
+    @std.Json(omit_empty) episode: Option<i64> = .None
+    @std.Json(omit_empty) total_episodes: Option<i64> = .None
+}
+
+/// Marks still to send, one at a time.
+struct Batch { title: str = "", left: Vec<Tick> = [], sending: Option<u32> = .None, failed: bool = false }
+
+@derive(std.Json)
+struct Visit { op: str = "visit", url: str }
+
+fn App.mark(mut s: App, episode: Option<u64>, watched: bool) {
+    let .Some(index) = s.lib.selected else { return }
+    if s.lib.batch.sending is .Some(_) || s.saves.pending.len() > 0 { return }
+    let show = s.lib.shows[index]
+    let picked = s.lib.current(show)
+    let season = show.seasons[picked]
+    let from = episode ?? season.from
+    let to = if episode is .Some(i) { i + 1 } else { season.to }
+    let left: Vec<Tick> = []
+    for i in from..to {
+        // AniList can only go back one episode at a time, so those go last to first.
+        let e = show.episodes[if watched { i } else { from + to - 1 - i }]
+        let one = Tick { rel: e.rel.clone(), watched, origin: if episode is .Some(_) { "episode-menu" } else { "season-menu" }, media_identity: e.identity.clone() }
+        if e.place is .Some(at) { one.anilist_media_id = .Some(at.media); one.episode = .Some(at.episode); one.total_episodes = at.total }
+        left.push(one)
+    }
+    s.lib.season = .Some(picked)
+    s.lib.batch = Batch { title: season.media_title.clone(), left }
+    s.send_mark()
+}
+
+fn App.send_mark(mut s: App) {
+    if s.lib.batch.sending is .Some(_) || s.lib.batch.left.len() == 0 { return }
+    s.lib.batch.failed = false
+    let body = std.json.encode<Tick>(s.lib.batch.left[0])
+    s.ask("POST", "/api/progress/watched", .Some(body), .Watched { ticket: s.next_id + 1 })
+    s.lib.batch.sending = .Some(s.next_id)
+}
+
+fn App.mark_in(mut s: App, ticket: u32, status: u32, body: [u8]) {
+    if s.lib.batch.sending != .Some(ticket) { return }
+    s.lib.batch.sending = .None
+    let saved: Option<Progress> = if status == 200 { try std.json.decode_bytes<Progress>(body) } else { .None }
+    let .Some(p) = saved else { s.lib.batch.failed = true; s.refresh_list(); return }
+    s.lib.apply(p)
+    let last = s.lib.batch.left[0].clone()
+    let title = s.lib.batch.title.clone()
+    let _ = try s.lib.batch.left.remove(0)
+    if s.lib.batch.left.len() > 0 { s.send_mark(); return }
+    if !last.watched || !s.finished(last.anilist_media_id, last.episode, last.total_episodes, title) { s.refresh_list() }
+}
+
+/// The button that opens a menu.
+fn dots(mut v: ui.View<Msg>, key: str, label: str, episode: Option<u64>) {
+    // The press lands on what is inside, so that is what the menu opens beside.
+    let button = v.scope_id().child(key).child("hit")
+    area(mut v, key, label, ui.Box { w: .Fixed(40.0), h: .Fixed(40.0), align: .Center, justify: .Center }, 20.0, .None, .Menu { button, episode }) { mut v =>
+        dots_mark(mut v, white(1.0))
+    }
+}
+
+fn dots_mark(mut v: ui.View<Msg>, ink: ui.Color) {
+    v.canvas_static("dots", ui.Size { w: 20.0, h: 20.0 }) { mut c =>
+        for x in [3.333f32, 10.0f32, 16.667f32] { c.line(ui.canvas.Pt.new(x, 10.0), ui.canvas.Pt.new(x + 0.01, 10.0), ui.canvas.StrokeStyle { width: 3.0, ink, caps: ui.CAP_ROUND }) }
+    }
+}
+
+/// What a season's match is saved under.
+fn App.match_key(s: App, rel: str) -> str {
+    let n = Names.new() catch { regex.Refused { .. } => return "" }
+    for e in s.lib.entries { if e.rel == rel { let (show, season) = n.folder(e.folder); return if season == "Episodes" { "show:$show" } else { "season:$show / $season" } } }
+    ""
+}
+
+fn menu_row(mut v: ui.View<Msg>, key: str, label: str, off: bool, msg: Msg) {
+    let look = v.style(ui.Style { focus_ink: .Some(rgb(PINK)), radius: 8.0, hover_bg: .Some(white(0.1)), pressed_bg: .Some(white(0.16)), pad: ui.Insets.xy(12.0, 0.0), opacity: if off { 0.45 } else { 1.0 } })
+    v.row(key, ui.Box { h: .Fixed(36.0), align: .Center, style: look }) { mut v =>
+        if off { v.describe(ui.DISABLED, "") } else { v.on_click(msg.clone()) }
+        words(mut v, "label", label, 14.0, 1, white(1.0))
+    }
+}
+
+fn App.menu_panel(s: App, mut v: ui.View<Msg>) {
+    let .Some(menu) = s.lib.menu else { return }
+    let .Some(at) = menu.at else { return }
+    if menu.status { s.status_menu(mut v, at); return }
+    let .Some(index) = s.lib.selected else { return }
+    let show = s.lib.shows[index]
+    let season = show.seasons[s.lib.current(show)]
+    let one = menu.episode is .Some(_)
+    let done = if menu.episode is .Some(i) { s.lib.is_done(show.episodes[i].rel) } else { s.lib.all_done(show, season.from, season.to) }
+    let label = if one { if done { "Mark as unwatched" } else { "Mark as watched" } } else if done { "Mark season as unwatched" } else { "Mark season as watched" }
+    let site: Option<str> = if !one && season.site_url is .Some(url) && url.starts_with("https://") { .Some(url.clone()) } else { .None }
+    let edits = s.is_admin()
+    let h: f32 = (if site is .Some(_) { 84.0 } else { 48.0 }) + (if edits { if one { 36.0 } else { 72.0 } } else { 0.0 })
+    let below = at.y + at.h + 4.0
+    let y = if below + h > s.h - 8.0 - s.safe.bottom { std.num.max(at.y - h - 4.0, 8.0) } else { below }
+    let look = ui.Style { bg: .Some(rgb(0x18181b)), radius: 14.0, border_w: 1.0, border: .Some(white(0.1)), pad: ui.Insets.all(6.0), shadow_blur: 18.0, shadow_dy: 6.0, shadow_alpha: 0.5 }
+    nako.ui.popup(mut v, "menu", at.x + at.w - 240.0, y, 240.0, true, .None, look, Msg.CloseMenu) { mut v =>
+        menu_row(mut v, "mark", label, s.lib.batch.sending is .Some(_) || s.saves.pending.len() > 0, .Mark { episode: menu.episode, watched: !done })
+        if site is .Some(url) { menu_row(mut v, "site", if season.provider == "tvmaze" { "View on TVmaze" } else { "View on AniList" }, false, .Visit { url: url.clone() }) }
+        if edits && !one { menu_row(mut v, "match", "Change metadata match", false, .Match { key: s.match_key(show.episodes[season.from].rel), title: season.media_title.clone() }) }
+        if edits {
+            let paths: Vec<str> = if menu.episode is .Some(i) { [show.episodes[i].rel.clone()] } else { [show.episodes[i].rel.clone() for i in season.from..season.to] }
+            menu_row(mut v, "rename", if one { "Rename episode" } else { "Rename episodes" }, false, .RenameVideos { paths, single: one })
+        }
+    }
+}
+
+/// What is happening to this season's marks, when anything is.
+fn App.mark_status(s: App, mut v: ui.View<Msg>, show: Show, season: Season) {
+    let b = s.lib.batch
+    if b.sending is .Some(_) { words(mut v, "status", "Updating watched status…", 14.0, 1, rgb(MUTED_INK)) }
+    else if s.saves.pending.len() > 0 { words(mut v, "status", "Syncing playback progress…", 14.0, 1, rgb(MUTED_INK)) }
+    else if b.failed && b.left.len() > 0 {
+        let here = false
+        for i in season.from..season.to { if show.episodes[i].rel == b.left[0].rel { here = true } }
+        if !here { return }
+        v.row("status", ui.Box { align: .Center, gap: 10.0 }) { mut v =>
+            words(mut v, "why", "Could not update watched status.", 14.0, 1, rgb(AMBER))
+            area(mut v, "retry", "Retry", ui.Box { w: .Hug, h: .Fixed(36.0), align: .Center, pad: ui.Insets.xy(12.0, 0.0) }, 8.0, .None, .RetryMarks) { mut v => words(mut v, "label", "Retry", 14.0, 1, white(1.0)) }
+        }
+    }
+}

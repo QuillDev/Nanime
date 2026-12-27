@@ -1,0 +1,179 @@
+/// The address bar, and keeping the library up to date.
+namespace nanime
+
+@derive(Eq)
+enum Page { Home, Search { q: str }, Show { name: str }, Episode { rel: str }, Login, Profile, Admin { tab: Desktab }, Device { code: str } }
+
+@derive(std.Json)
+pub struct Address { pub pathname: str = "", pub search: str = "" }
+@derive(std.Json)
+struct Moved { routeChange: Address }
+@derive(std.Json)
+struct Sight { hidden: bool }
+@derive(std.Json)
+struct RouteTo { op: str = "route", path: str, replace: bool }
+
+@derive(std.Json) @std.Json(rename_all: "camelCase")
+struct Snapshot { user_id: Option<u64> = .None, revision: str, entries: Option<Vec<Entry>> = .None, metadata: Option<Map<str, Media>> = .None, progress: Option<Vec<Progress>> = .None }
+
+fn param(query: str, name: str) -> Option<str> {
+    let bare = if query.starts_with("?") { query[1..query.len()].clone() } else { query.clone() }
+    for part in bare.split("&") {
+        let at = part.find("=") ?? part.len()
+        if part[0..at] != name { continue }
+        let out = ""
+        if at < part.len() { std.enc.push_percent_decode_form_lossy(mut out, part[at + 1..part.len()]) }
+        return .Some(out)
+    }
+    .None
+}
+
+fn read_page(at: Address) -> Page {
+    if at.pathname == "/login" { return .Login }
+    if at.pathname == "/profile" { return .Profile }
+    if at.pathname == "/admin" { return .Admin { tab: read_tab(param(at.search, "tab")) } }
+    if at.pathname == "/link" { return .Device { code: param(at.search, "code") ?? "" } }
+    if param(at.search, "episode") is .Some(rel) { return .Episode { rel } }
+    if at.pathname.starts_with("/shows/") {
+        let name = ""
+        std.enc.push_percent_decode_lossy(mut name, at.pathname[7..at.pathname.len()])
+        return .Show { name }
+    }
+    if param(at.search, "q") is .Some(q) { return .Search { q } }
+    .Home
+}
+
+fn Page.path(p: Page) -> str {
+    match p { .Home => "/", .Search { q } => "/?q=${escaped(q)}", .Show { name } => "/shows/${escaped(name)}", .Episode { rel } => "/?episode=${escaped(rel)}", .Login => "/login", .Profile => "/profile", .Admin { tab } => if tab is .Downloads { "/admin" } else { "/admin?tab=${std.text.lower(tab.name())}" }, .Device { code } => if code.is_empty() { "/link" } else { "/link?code=${escaped(code)}" } }
+}
+
+fn App.visible(s: App) -> Page {
+    if s.linking is .Some(code) && s.player is .None { return .Device { code: code.clone() } }
+    if s.forbidden { return .Admin { tab: .Downloads } }
+    if s.player is .Some(p) { return .Episode { rel: p.rel.clone() } }
+    if s.profile { return .Profile }
+    if s.admin.open { return .Admin { tab: s.admin.tab } }
+    if s.lib.selected is .Some(i) { return .Show { name: s.lib.shows[i].episodes[0].show.clone() } }
+    if s.lib.search && !s.lib.query.value.is_empty() { return .Search { q: s.lib.query.value.clone() } }
+    .Home
+}
+
+pub fn App.arrive(mut s: App, at: Address) {
+    s.arrival = .Some(read_page(at))
+    // An invite opened in a tab that is already signed in.
+    if param(at.search, "watch") is .Some(_) { s.recall_party() }
+}
+
+fn App.close_player(mut s: App) {
+    s.stop_watching()
+    if s.player is .Some(p) { p.tell(.Close(p.id), mut s.orders) }
+    s.player = .None
+}
+
+fn App.go(mut s: App, to: Page) {
+    if s.player is .Some(_) && s.party.following() { s.open_party(); return }
+    if s.player is .Some(_) { s.close_player() }
+    // An episode opens over whatever page is there, and closing it goes back to that page.
+    if to is .Episode { rel } { s.choose(rel); return }
+    s.profile = false
+    s.forbidden = false
+    if s.admin.open { s.leave_admin() }
+    if s.linking is .Some(_) { s.close_link() }
+    s.lib.selected = .None
+    s.lib.season = .None
+    s.lib.expanded = false
+    s.lib.menu = .None
+    s.lib.leave_search()
+    match to {
+        .Home | .Login => {}
+        .Profile => s.open_profile()
+        .Admin { tab } => if s.is_admin() { s.open_tab(tab) } else { s.forbidden = true }
+        .Device { code } => s.open_link(code)
+        .Search { q } => { s.lib.search = true; s.lib.query.set(q) }
+        .Show { name } => {
+            for i in 0..s.lib.shows.len() { if s.lib.selected is .None && s.lib.shows[i].media.name() == name { s.lib.selected = .Some(i) } }
+            // The folder is what the address names, so it wins over a title.
+            for i in 0..s.lib.shows.len() { for e in s.lib.shows[i].episodes { if e.show == name { s.lib.selected = .Some(i) } } }
+        }
+        .Episode { .. } => {}
+    }
+}
+
+/// Runs before and after every turn: follows the address when it changed, or changes it to match what is on show. True when the page moved and has to be drawn again.
+pub fn App.settle(mut s: App) -> bool {
+    let fraction: f64 = if s.player is .Some(p) && (p.panel is .Some(_) || s.party.open) { (sheet_width(s.w) / s.w).to_f64() } else { 0.0 }
+    if fraction != s.frosted { s.frosted = fraction; put(Frost { fraction }, mut s.out) }
+    if s.user is .None { return false }
+    s.follow_season()
+    let ready = !s.lib.pending && s.lib.error.is_empty()
+    // Only a show or an episode has to wait for the library.
+    if !ready && (s.arrival is .Some(.Show { .. }) || s.arrival is .Some(.Episode { .. }) || (s.arrival is .None && s.lib.pending)) { return false }
+    let moved = s.arrival is .Some(_)
+    if s.arrival is .Some(to) {
+        let page = to.clone()
+        s.arrival = .None
+        s.go(page)
+        let now = s.visible()
+        if now != page { put(RouteTo { path: now.path(), replace: true }, mut s.out) }
+        s.shown = now
+    } else {
+        let now = s.visible()
+        if now != s.shown {
+            let typing = (s.shown is .Home || s.shown is .Search { .. }) && (now is .Home || now is .Search { .. })
+            put(RouteTo { path: now.path(), replace: typing || s.shown is .Episode { .. } || s.shown is .Device { .. } }, mut s.out)
+            s.shown = now
+        }
+    }
+    if s.player is .Some(_) { s.lib.stale = true; return moved }
+    if !ready || !s.lib.stale || s.hidden || s.lib.refreshing is .Some(_) { return moved }
+    s.lib.stale = false
+    s.ask("GET", "/api/library/catalog?since=${s.lib.revision}", .None, .Catalog { ticket: s.next_id + 1 })
+    s.lib.refreshing = .Some(s.next_id)
+    moved
+}
+
+/// Whether the library should be checked again every so often.
+pub fn App.browsing(s: App) -> bool { s.user is .Some(_) && s.player is .None && !s.hidden }
+
+fn App.catalog_in(mut s: App, ticket: u32, status: u32, body: [u8]) {
+    if s.lib.refreshing != .Some(ticket) { return }
+    s.lib.refreshing = .None
+    if s.player is .Some(_) || s.hidden || s.lib.stale { s.lib.stale = true; return }
+    let .Some(user) = s.user else { return }
+    // A failed check, or one that found nothing new, leaves the page alone.
+    if status != 200 { return }
+    let got = std.json.decode_bytes<Snapshot>(body) catch { std.json.Bad { .. } => return }
+    if got.user_id != .Some(user.id) { return }
+    let .Some(entries) = got.entries else { return }
+    let .Some(metadata) = got.metadata else { return }
+    let shows = catalog(entries, metadata)
+    let (selected, season) = s.lib.same_place(shows)
+    s.lib.selected = selected
+    s.lib.season = season
+    if selected is .None { s.lib.expanded = false }
+    s.lib.menu = .None
+    s.lib.shows = shows
+    s.lib.entries = entries.clone()
+    s.count_unmatched()
+    if got.progress is .Some(all) { for p in all { s.lib.apply(p) } }
+    s.lib.revision = got.revision.clone()
+}
+
+fn Episode.same(e: Episode, other: Episode) -> bool { e.rel == other.rel || (e.identity is .Some(_) && e.identity == other.identity) }
+
+/// Where the open show and season are in `shows`, even if their files moved.
+fn Library.same_place(l: Library, shows: [Show]) -> (Option<u64>, Option<u64>) {
+    let .Some(index) = l.selected else { return (.None, .None) }
+    let old = l.shows[index]
+    let season = old.seasons[l.current(old)]
+    let anchor = old.episodes[season.from]
+    let found: Option<u64> = .None
+    for i in 0..shows.len { for e in shows[i].episodes { if found is .None && e.same(anchor) { found = .Some(i) } } }
+    for i in 0..shows.len { if shows[i].key == old.key { found = .Some(i) } }
+    let .Some(at) = found else { return (.None, .None) }
+    let show = shows[at]
+    let picked: Option<u64> = .None
+    for i in 0..show.seasons.len() { for j in show.seasons[i].from..show.seasons[i].to { if picked is .None && show.episodes[j].same(anchor) { picked = .Some(i) } } }
+    for i in 0..show.seasons.len() { if show.seasons[i].key == season.key { picked = .Some(i) } }
+    (.Some(at), picked)
+}

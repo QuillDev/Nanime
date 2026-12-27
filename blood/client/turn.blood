@@ -1,0 +1,79 @@
+/// One turn of the window, the same for every host.
+namespace nanime
+
+fn App.timers(s: App, mut sh: ui.app.Shell<ui.app.Main, Msg>) {
+    sh.window(ui.app.MAIN, "Nanime", s.w, s.h)
+    if s.player is .Some(_) { sh.every("rest", std.time.millis(250), .Tick) }
+    if s.waits() { sh.every("poll", std.time.millis(500), .Poll) }
+    if s.holds() { sh.every("resend", std.time.millis(1000), .Resend) }
+    if s.partying() { sh.every("party", std.time.millis(250), .PartyTick) }
+    if s.tending() { sh.every("admin", std.time.millis(500), .AdminTick) }
+    if s.browsing() { sh.every("refresh", std.time.millis(30000), .Refresh) }
+}
+
+/// Handles what is waiting and draws. False once the window is gone. The host sends off `App.out` and the player's orders next.
+pub fn App.turn(mut s: App, mut r: ui.app.Runner<ui.app.Main, Msg>) -> bool needs { ui.WindowHost } {
+    // Before drawing, since nothing wakes the host for another frame.
+    if s.settle() { r.invalidate_all() }
+    s.look_at_focus(mut r)
+    let running = r.next(mut s,
+        { s, mut sh => s.timers(mut sh) },
+        { _, s, mut v => s.draw(mut v) },
+        { _, mut s, move msg, mut cmds =>
+            // A host may have waited a while for this.
+            s.now = ui.WindowHost.now_ns().to_f64() / 1000000.0
+            let before = s.landing
+            s.on(msg)
+            if s.landing != before { s.land_by = 0.0 }
+            if s.focus is .Some(id) { cmds.focus(id); s.focus = .None }
+        })
+    // A menu opens beside the button that asked for it.
+    if s.placing() is .Some(button) && r.find_slot(ui.app.MAIN) is .Some(slot) {
+        if r.take_slot(slot) is .Some(w) {
+            let at = w.session.scene.rect_of(button)
+            r.restore_slot(slot, move w)
+            s.placed(at)
+            r.invalidate_all()
+        }
+    }
+    if s.landing is .Some(_) { r.wake_now() }
+    // What was pressed this turn may have changed the page, and so the address.
+    let _ = s.settle()
+    let wanted = s.wants()
+    let freed = s.art.settle(wanted, mut s.out)
+    if freed.len() > 0 { let _ = r.with_window(ui.app.MAIN) { mut w => for one in freed { w.release_image(one) } } }
+    running
+}
+
+/// Notes what the keyboard is on, and moves it to where the last message asked once that is drawn.
+fn App.look_at_focus(mut s: App, mut r: ui.app.Runner<ui.app.Main, Msg>) {
+    let .Some(slot) = r.find_slot(ui.app.MAIN) else { return }
+    let unseen = false
+    if r.take_slot(slot) is .Some(w) {
+        w.session.scene.arrow_focus = true
+        if s.landing is .Some(id) {
+            // A timer may run before the control is drawn, and some never are.
+            if s.land_by == 0.0 { s.land_by = s.now + 1000.0 }
+            if w.session.scene.focus_into_view(id) || s.now > s.land_by { s.landing = .None; s.land_by = 0.0 }
+        }
+        let strip = s.season_strip()
+        if strip is .Some(it) { if !s.season_shown { s.season_shown = w.session.scene.scroll_into_view(it.0, it.1) } } else { s.season_shown = false }
+        unseen = strip is .Some(_) && !s.season_shown
+        let at = if w.session.scene.focus_visible() { w.session.scene.focused() } else { ui.Id.none() }
+        r.restore_slot(slot, move w)
+        if s.at != at { s.at = at; r.invalidate_all() }
+    }
+    if s.landing is .Some(_) || unseen { r.wake_now() }
+}
+
+/// A picture the app asked for, as RGBA. An empty one could not be loaded.
+pub fn App.painted(mut s: App, mut r: ui.app.Runner<ui.app.Main, Msg>, key: str, w: u32, h: u32, rgba: [u8]) needs { ui.WindowHost } {
+    let at: Option<u64> = .None
+    for i in 0..s.art.pieces.len() { if s.art.pieces[i].key == key { at = .Some(i) } }
+    let .Some(i) = at else { return }
+    if rgba.len == 0 { return }
+    let image = ui.ImageId.none()
+    let _ = r.with_window(ui.app.MAIN) { mut win => image = win.upload_image(rgba, w.to_u64(), h.to_u64()) }
+    s.art.pieces[i].image = image
+    r.invalidate_all()
+}

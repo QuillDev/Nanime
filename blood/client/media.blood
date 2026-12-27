@@ -1,0 +1,230 @@
+/// The downloads page, adding to it, and the library's history.
+namespace nanime
+
+@derive(std.Json)
+struct Movement { to: str }
+@derive(std.Json)
+struct Altered { kind: str, size: Option<u64> = .None, title: Option<str> = .None, entries: Vec<Movement> = [] }
+@derive(std.Json) @std.Json(rename_all: "camelCase")
+struct Deed { actor_username: str, action: str, subject: str, next: Altered, created_at: i64 }
+
+@derive(std.Json)
+struct Torrent { kind: str = "torrent", magnet: str }
+@derive(std.Json) @std.Json(rename_all: "camelCase")
+struct AddTorrent { show_folder: str, items: Vec<Torrent> }
+@derive(std.Json) @std.Json(rename_all: "camelCase")
+struct Drop { delete_files: bool }
+@derive(std.Json)
+struct PickUpload { op: str = "pickUpload", kind: str, folder: str }
+@derive(std.Json)
+struct Uploaded { kind: str, state: str, file: str = "", fraction: f64 = 0.0, message: str = "" }
+@derive(std.Json)
+struct UploadNews { uploadEvent: Uploaded }
+
+struct Removal { id: str, name: str, torrent: bool, files: bool = false }
+
+pub struct MediaDesk {
+    magnet: ui.TextField = ui.TextField {}
+    folder: str = ""
+    removal: Option<Removal> = .None
+    pending: bool = false
+    said: str = ""
+    failed: bool = false
+    upload: str = ""
+    upload_failed: bool = false
+    fraction: Option<f32> = .None
+}
+
+const CLIP: str = "m16 6-8.414 8.586a2 2 0 0 0 2.829 2.829l8.414-8.586a4 4 0 1 0-5.657-5.657l-8.379 8.551a6 6 0 1 0 8.485 8.485l8.379-8.551"
+
+fn App.media_post(mut s: App, path: str, body: str, magnet: str) {
+    if s.admin.media.pending || !s.is_admin() { return }
+    s.admin.media.pending = true
+    s.admin.media.said = ""
+    s.admin.media.failed = false
+    s.ask("POST", path, .Some(body.clone()), .MediaDone { visit: s.admin.visit, magnet: magnet.clone() })
+}
+
+fn App.media_done(mut s: App, visit: u32, magnet: str, status: u32, body: [u8]) {
+    if !s.is_admin() || s.admin.visit != visit { return }
+    s.admin.media.pending = false
+    s.admin.slide = 0.0
+    if status < 200 || status >= 300 { s.admin.media.failed = true; s.admin.media.said = refusal(status, body); return }
+    s.admin.media.removal = .None
+    if !magnet.is_empty() {
+        // Whatever was pasted since stays.
+        if s.admin.media.magnet.value.trim() == magnet { s.admin.media.magnet = ui.TextField {} }
+        s.admin.media.said = "Sent to qBittorrent."
+    }
+    s.read_downloads()
+}
+
+fn App.add_magnet(mut s: App) {
+    let magnet = s.admin.media.magnet.value.trim().clone()
+    if magnet.is_empty() { return }
+    if !std.text.lower(magnet).starts_with("magnet:?") { s.admin.media.failed = true; s.admin.media.said = "Paste a magnet link starting with “magnet:?”"; return }
+    s.media_post("/api/downloads", std.json.encode<AddTorrent>(AddTorrent { show_folder: s.admin.media.folder.clone(), items: [Torrent { magnet: magnet.clone() }] }), magnet)
+}
+
+fn App.steer(mut s: App, id: str, action: str) { s.media_post("/api/downloads/${escaped(id)}/$action", "{}", "") }
+
+fn App.ask_removal(mut s: App, id: str) {
+    let found: Option<Removal> = .None
+    if s.admin.downloads is .Ready(d) { for one in d.downloads { if one.id == id { found = .Some(Removal { id: id.clone(), name: one.name.clone(), torrent: one.kind == "torrent" }) } } }
+    s.admin.slide = 0.0
+    s.admin.media.said = ""
+    s.admin.media.failed = false
+    s.admin.media.removal = found
+}
+
+fn App.keep_download(mut s: App) { if !s.admin.media.pending { s.admin.media.removal = .None; s.admin.media.said = ""; s.admin.media.failed = false; s.admin.slide = 0.0 } }
+
+fn App.remove_download(mut s: App) {
+    let .Some(r) = s.admin.media.removal.clone() else { return }
+    s.media_post("/api/downloads/${escaped(r.id)}/cancel", std.json.encode<Drop>(Drop { delete_files: r.torrent && r.files }), "")
+}
+
+fn App.pick_files(mut s: App) {
+    if s.admin.media.fraction is .Some(_) { return }
+    s.admin.media.upload = ""
+    put(PickUpload { kind: "media", folder: s.admin.media.folder.clone() }, mut s.out)
+}
+
+fn App.uploaded(mut s: App, got: Uploaded) {
+    if !s.is_admin() || !s.admin.open { return }
+    if got.kind == "subtitle" { s.subtitle_uploaded(got); return }
+    s.admin.media.fraction = .None
+    s.admin.media.upload_failed = got.state == "error"
+    match got.state {
+        "progress" => {
+            let part = std.num.clamp(got.fraction, 0.0, 1.0)
+            s.admin.media.fraction = .Some(part.to_f32())
+            s.admin.media.upload = "Uploading ${got.file} · ${nako.ui.digits(part * 100.0, 0, false)}%"
+        }
+        "error" => s.admin.media.upload = if got.message.is_empty() { "Upload failed." } else { got.message.clone() }
+        _ => { s.admin.media.upload = if got.message.is_empty() { "Upload complete." } else { got.message.clone() }; s.read_downloads() }
+    }
+}
+
+/// A round button with an edge and no fill.
+fn edged(mut v: ui.View<Msg>, key: str, name: str, label: str, icon: str, off: bool, msg: Msg) {
+    v.stack(key, ui.Box { w: .Hug, h: .Fixed(34.0), style: v.style(ui.Style { opacity: if off { 0.45 } else { 1.0 } }) }) { mut v =>
+        v.row("face", ui.Box { w: .Hug, h: .Fixed(34.0), align: .Center, gap: 8.0, style: v.style(ui.Style { radius: 17.0, border_w: 1.0, border: .Some(rgb(LINE)), pad: ui.Insets.xy(16.0, 0.0) }) }) { mut v => if !icon.is_empty() { glyph(mut v, icon, 15.0, white(1.0)) }; words(mut v, "label", label, 13.0, 1, white(1.0)) }
+        if !off { hit(mut v, name, 17.0, white(0.08), white(0.14), msg) }
+    }
+}
+
+fn App.add_bar(s: App, mut v: ui.View<Msg>, b: Bench) {
+    let m = s.admin.media
+    let line = b.w >= 680.0
+    let off = m.pending || m.magnet.value.trim().is_empty()
+    let add = tool_width(mut v, "Add", true)
+    let shown = lines(mut v, if m.folder.is_empty() { "New show" } else { m.folder.clone() }, sized_font(13.0, 0), 200.0, 1)
+    let rest = v.measure_text(shown[0], sized_font(13.0, 0)) + 44.0 + v.measure_text("Upload files", sized_font(13.0, 1)) + 58.0
+    let room = b.w - add - 10.0 - (if line { rest + 20.0 } else { 0.0 })
+    v.col("add", ui.Box { w: .Fixed(b.w), gap: 10.0, pad: pads(0.0, 0.0, 0.0, 18.0) }) { mut v =>
+        v.row("line", ui.Box { w: .Fixed(b.w), align: .Center, gap: 10.0 }) { mut v =>
+            typing(mut v, "magnet", "Magnet link", "Paste a magnet link", m.magnet, room, false, false, .AddMagnet) { move change => Msg.MagnetTyped(change) }
+            tool(mut v, "go", "Add", PLUS, .Some(white(1.0)), black(1.0), off, .AddMagnet)
+            if line { s.picker_button(mut v, "folder", "Destination", .MediaFolder, false); if !s.phone { edged(mut v, "files", "Upload files", "Upload files", CLIP, m.fraction is .Some(_), .PickFiles) } }
+        }
+        if !line { v.row("more", ui.Box { align: .Center, gap: 10.0 }) { mut v => s.picker_button(mut v, "folder", "Destination", .MediaFolder, false); if !s.phone { edged(mut v, "files", "Upload files", "Upload files", CLIP, m.fraction is .Some(_), .PickFiles) } } }
+        if !m.upload.is_empty() { note(mut v, "upload", m.upload, b.w, if m.upload_failed { AMBER } else { MUTED_INK }) }
+        if m.fraction is .Some(part) { meter(mut v, "meter", b.w, part, 3.0, rgb(PINK)) }
+        if !m.said.is_empty() && m.removal is .None { note(mut v, "said", m.said, b.w, if m.failed { AMBER } else { MUTED_INK }) }
+    }
+}
+
+fn Download.about(d: Download) -> str {
+    let out = sized(d.completed)
+    if d.size > 0 { out.push(" of ${sized(d.size)}") }
+    if d.download_speed > 0.0 { out.push(" · ${sized(d.download_speed.to_u64())}/s") }
+    if d.eta > 0.0 { out.push(" · ${clock(d.eta)} left") }
+    out
+}
+
+fn App.download_actions(s: App, mut v: ui.View<Msg>, d: Download, title: str) {
+    let busy = s.admin.media.pending
+    v.row("actions", ui.Box { w: .Hug, align: .Center, gap: 4.0 }) { mut v =>
+        let label = if d.stopped() { "Resume" } else { "Pause" }
+        edged(mut v, "steer", "$label $title", label, "", busy, .Steer { id: d.id.clone(), action: std.text.lower(label) })
+        v.stack("remove", ui.Box { w: .Hug, h: .Fixed(34.0), style: v.style(ui.Style { opacity: if busy { 0.45 } else { 1.0 } }) }) { mut v =>
+            v.row("face", ui.Box { w: .Hug, h: .Fixed(34.0), align: .Center, pad: ui.Insets.xy(16.0, 0.0) }) { mut v => words(mut v, "label", "Remove", 13.0, 1, quiet()) }
+            if !busy { hit(mut v, "Remove $title", 17.0, white(0.08), white(0.14), .AskRemoval(d.id.clone())) }
+        }
+    }
+}
+
+fn App.download_row(s: App, mut v: ui.View<Msg>, b: Bench, d: Download) {
+    let folder = d.show_folder.clone() ?? ""
+    let title = if folder.is_empty() { d.name.clone() } else { folder }
+    let (state, ink) = d.said()
+    let compact = b.w < 600.0
+    let side = v.measure_text(if d.stopped() { "Resume" } else { "Pause" }, sized_font(13.0, 1)) + v.measure_text("Remove", sized_font(13.0, 1)) + 84.0
+    let room = if compact { b.w } else { b.w - side - 24.0 }
+    v.row("job ${d.id}", ui.Box { w: .Fixed(b.w), align: .Center, gap: 24.0, pad: ui.Insets.xy(0.0, if compact { 14.0 } else { 18.0 }) }) { mut v =>
+        v.col("words", ui.Box { w: .Fixed(room), gap: 6.0 }) { mut v =>
+            label(mut v, "title", title, room)
+            if title != d.name { small(mut v, "name", d.name, room) }
+            if compact { small(mut v, "about", d.about(), room) } else {
+                v.row("line", ui.Box { gap: 12.0 }) { mut v => words(mut v, "state", state, 14.0, 0, ink); words(mut v, "about", d.about(), 14.0, 0, rgb(MUTED_INK)) }
+            }
+            if d.size > 0 || d.progress > 0.0 { meter(mut v, "meter", room, d.progress.to_f32(), 3.0, ink) }
+            if d.error is .Some(why) { note(mut v, "error", why, room, AMBER) }
+            if compact { v.row("foot", ui.Box { w: .Fixed(room), align: .Center, pad: pads(0.0, 4.0, 0.0, 0.0) }) { mut v => words(mut v, "state", state, 14.0, 0, ink); v.spacer("gap", .Fill, .Fixed(1.0)); s.download_actions(mut v, d, title) } }
+        }
+        if !compact { s.download_actions(mut v, d, title) }
+    }
+}
+
+fn App.downloads_tab(s: App, mut v: ui.View<Msg>, b: Bench) {
+    s.add_bar(mut v, b)
+    let .Ready(all) = s.admin.downloads else { waiting(mut v, s.admin.downloads, b.w); return }
+    let n = all.downloads.len()
+    if all.torrent_error is .Some(why) { note(mut v, "trouble", "$why. Torrents aren’t shown.", b.w, AMBER) } else if n == 0 { note(mut v, "none", "Nothing downloading.", b.w, MUTED_INK) }
+    let (from, to) = s.admin.rows(n)
+    for i in from..to { s.download_row(mut v, b, all.downloads[i]); rule(mut v, "rule$i", b.w) }
+    s.admin.pager(mut v, n, b.w)
+}
+
+fn App.removal_dialog(s: App, mut v: ui.View<Msg>, r: Removal) {
+    let m = s.admin.media
+    let w = s.inside(460.0)
+    s.dialog(mut v, "removal", "Remove download?", "", 460.0, .KeepDownload, { mut v =>
+        label(mut v, "name", r.name, w)
+        note(mut v, "about", if r.torrent { "This stops the download and removes it from qBittorrent." } else { "This stops the download and deletes the unfinished file." }, w, MUTED_INK)
+        if r.torrent { tick_box(mut v, "files", "Also delete downloaded files", r.files, false, m.pending, w, .RemovalFiles) }
+        if !m.said.is_empty() { note(mut v, "said", m.said, w, AMBER) }
+    }, { mut v =>
+        if s.w < 640.0 { s.slider(mut v, "Slide to remove", w, m.pending, .RemoveDownload); return }
+        tool(mut v, "cancel", "Cancel", "", .None, quiet(), m.pending, .KeepDownload)
+        tool(mut v, "go", if m.pending { "Removing…" } else { "Remove download" }, "", .Some(rgb(0xdc2626)), white(1.0), m.pending, .RemoveDownload)
+    })
+}
+
+fn Deed.said(d: Deed) -> str {
+    match d.action { "mapping-updated" => "Updated metadata match", "media-uploaded" => "Uploaded media", "folder-created" => "Created folder", "files-trashed" => "Moved to trash", "files-reverted" => "Reverted change", "files-renamed" => "Renamed", "files-moved" => "Moved", _ => "Changed library" }
+}
+fn Deed.about(d: Deed) -> str {
+    match d.next.kind {
+        "mapping" => "${d.next.title ?? ""} · ${d.subject}"
+        "upload" => "${d.subject} · ${sized(d.next.size ?? 0)}"
+        _ => if d.next.entries.len() == 1 && (d.action == "files-moved" || d.action == "files-renamed") { "${d.subject} → ${d.next.entries[0].to}" } else { d.subject.clone() }
+    }
+}
+
+fn App.history_tab(s: App, mut v: ui.View<Msg>, b: Bench) {
+    let .Ready(all) = s.admin.history else { waiting(mut v, s.admin.history, b.w); return }
+    if all.len() == 0 { note(mut v, "none", "No library activity yet.", b.w, MUTED_INK) }
+    let (from, to) = s.admin.rows(all.len())
+    for i in from..to {
+        let d = all[i]
+        v.col("deed$i", ui.Box { w: .Fixed(b.w), gap: 4.0, pad: ui.Insets.xy(0.0, 13.0) }) { mut v =>
+            label(mut v, "what", d.said(), b.w)
+            note(mut v, "about", d.about(), b.w, MUTED_INK)
+            small(mut v, "who", "${d.actor_username} · ${s.said_at(d.created_at)}", b.w)
+        }
+        rule(mut v, "rule$i", b.w)
+    }
+    s.admin.pager(mut v, all.len(), b.w)
+}

@@ -1,0 +1,186 @@
+/// QR codes for links: bytes at error level M, up to version 10.
+namespace nanime
+
+@derive(Copy)
+priv struct Shape { check: u64, blocks: u64, data: u64, longer: u64, marks: [u64; 2] }
+
+/// Check bytes a block, blocks, data bytes in the short ones, how many hold one more, and where the small squares go after 6.
+priv const SHAPES: [Shape; 10] = [
+    Shape { check: 10, blocks: 1, data: 16, longer: 0, marks: [0, 0] }, Shape { check: 16, blocks: 1, data: 28, longer: 0, marks: [18, 0] },
+    Shape { check: 26, blocks: 1, data: 44, longer: 0, marks: [22, 0] }, Shape { check: 18, blocks: 2, data: 32, longer: 0, marks: [26, 0] },
+    Shape { check: 24, blocks: 2, data: 43, longer: 0, marks: [30, 0] }, Shape { check: 16, blocks: 4, data: 27, longer: 0, marks: [34, 0] },
+    Shape { check: 18, blocks: 4, data: 31, longer: 0, marks: [22, 38] }, Shape { check: 22, blocks: 4, data: 38, longer: 2, marks: [24, 42] },
+    Shape { check: 22, blocks: 5, data: 36, longer: 2, marks: [26, 46] }, Shape { check: 26, blocks: 5, data: 43, longer: 1, marks: [28, 50] },
+]
+
+pub struct Qr { pub side: u64, pub dark: Vec<bool>, fixed: Vec<bool> }
+
+pub fn Qr.at(q: Qr, x: u64, y: u64) -> bool { q.dark[y * q.side + x] }
+priv fn Qr.set(mut q: Qr, x: u64, y: u64, dark: bool) { q.dark[y * q.side + x] = dark; q.fixed[y * q.side + x] = true }
+
+priv fn times(a: u32, b: u32) -> u32 {
+    let out: u32 = 0
+    for i in 0..8u32 {
+        out = (out << 1) ^ (if (out & 128) != 0 { 0x11d } else { 0 })
+        if ((b >> (7 - i)) & 1) != 0 { out = out ^ a }
+    }
+    out & 255
+}
+
+priv fn check_bytes(data: [u32], n: u64) -> Vec<u32> {
+    let by: Vec<u32> = Vec.filled(n, 0u32)
+    by[n - 1] = 1
+    let root: u32 = 1
+    for _ in 0..n {
+        for j in 0..n { by[j] = times(by[j], root) ^ (if j + 1 < n { by[j + 1] } else { 0 }) }
+        root = times(root, 2)
+    }
+    let left: Vec<u32> = Vec.filled(n, 0u32)
+    for b in data {
+        let lead = b ^ left[0]
+        for j in 0..n { left[j] = (if j + 1 < n { left[j + 1] } else { 0 }) ^ times(by[j], lead) }
+    }
+    left
+}
+
+priv fn push_bits(mut out: Vec<bool>, value: u64, n: u64) { for i in 0..n { out.push(((value >> (n - 1 - i)) & 1) != 0) } }
+
+/// The message with its check bytes, in the order they are drawn.
+priv fn codewords(text: [u8], version: u64, s: Shape) -> Vec<u32> {
+    let room = s.blocks * s.data + s.longer
+    let bits: Vec<bool> = []
+    push_bits(mut bits, 4, 4)
+    push_bits(mut bits, text.len, if version < 10 { 8 } else { 16 })
+    for b in text { push_bits(mut bits, b.to_u64(), 8) }
+    push_bits(mut bits, 0, std.num.min(4u64, room * 8 - bits.len()))
+    while bits.len() % 8 != 0 { bits.push(false) }
+    let all: Vec<u32> = []
+    for i in 0..bits.len() / 8 {
+        let b: u32 = 0
+        for j in 0..8u64 { b = b * 2 + (if bits[i * 8 + j] { 1 } else { 0 }) }
+        all.push(b)
+    }
+    let pad = true
+    while all.len() < room { all.push(if pad { 236 } else { 17 }); pad = !pad }
+    let parts: Vec<Vec<u32>> = []
+    let checks: Vec<Vec<u32>> = []
+    let from: u64 = 0
+    for i in 0..s.blocks {
+        let n = if i + s.longer >= s.blocks { s.data + 1 } else { s.data }
+        let part: Vec<u32> = [all[j] for j in from..from + n]
+        checks.push(check_bytes(part.view_of(), s.check))
+        parts.push(part)
+        from += n
+    }
+    let out: Vec<u32> = []
+    for i in 0..s.data + 1 { for part in parts { if i < part.len() { out.push(part[i]) } } }
+    for i in 0..s.check { for part in checks { out.push(part[i]) } }
+    out
+}
+
+priv fn far(a: u64, b: u64) -> u64 { if a > b { a - b } else { b - a } }
+
+priv fn Qr.eye(mut q: Qr, cx: u64, cy: u64) {
+    for y in 0..q.side { for x in 0..q.side {
+        let d = std.num.max(far(x, cx), far(y, cy))
+        if d <= 4 { q.set(x, y, d != 2 && d != 4) }
+    } }
+}
+
+/// Which mask was used, and the version when the code is large, each written twice.
+priv fn Qr.label(mut q: Qr, version: u64, mask: u64) {
+    let left = mask
+    for _ in 0..10 { left = (left << 1) ^ ((left >> 9) * 0x537) }
+    let bits = ((mask << 10) | left) ^ 0x5412
+    let n = q.side
+    for i in 0..15u64 {
+        let on = ((bits >> i) & 1) != 0
+        if i < 6 { q.set(8, i, on) } else if i < 8 { q.set(8, i + 1, on) } else if i == 8 { q.set(7, 8, on) } else { q.set(14 - i, 8, on) }
+        if i < 8 { q.set(n - 1 - i, 8, on) } else { q.set(8, n - 15 + i, on) }
+    }
+    q.set(8, n - 8, true)
+    if version < 7 { return }
+    let rest = version
+    for _ in 0..12 { rest = (rest << 1) ^ ((rest >> 11) * 0x1f25) }
+    let about = (version << 12) | rest
+    for i in 0..18u64 {
+        let on = ((about >> i) & 1) != 0
+        q.set(n - 11 + i % 3, i / 3, on)
+        q.set(i / 3, n - 11 + i % 3, on)
+    }
+}
+
+priv fn flips(mask: u64, x: u64, y: u64) -> bool {
+    match mask {
+        0 => (x + y) % 2 == 0, 1 => y % 2 == 0, 2 => x % 3 == 0, 3 => (x + y) % 3 == 0
+        4 => (x / 3 + y / 2) % 2 == 0, 5 => x * y % 2 + x * y % 3 == 0, 6 => (x * y % 2 + x * y % 3) % 2 == 0
+        _ => ((x + y) % 2 + x * y % 3) % 2 == 0
+    }
+}
+
+/// How hard the pattern is to read: long runs and solid squares.
+priv fn Qr.clutter(q: Qr) -> u64 {
+    let n = q.side
+    let bad: u64 = 0
+    for a in 0..n {
+        let (across, down) = (1u64, 1u64)
+        for b in 1..n {
+            across = if q.at(b, a) == q.at(b - 1, a) { across + 1 } else { 1 }
+            down = if q.at(a, b) == q.at(a, b - 1) { down + 1 } else { 1 }
+            for run in [across, down] { if run == 5 { bad += 3 } else if run > 5 { bad += 1 } }
+            if a > 0 && q.at(b, a) == q.at(b - 1, a) && q.at(b, a) == q.at(b, a - 1) && q.at(b, a) == q.at(b - 1, a - 1) { bad += 3 }
+        }
+    }
+    bad
+}
+
+/// `.None` when the text is too long.
+pub fn qr(text: str) -> Option<Qr> {
+    let bytes = std.bytes.of_str(text)
+    let version: u64 = 1
+    loop {
+        if version > 10 { return .None }
+        let s = SHAPES[version - 1]
+        if bytes.len() + (if version < 10 { 2 } else { 3 }) <= s.blocks * s.data + s.longer { break }
+        version += 1
+    }
+    let s = SHAPES[version - 1]
+    let n = version * 4 + 17
+    let q = Qr { side: n, dark: Vec.filled(n * n, false), fixed: Vec.filled(n * n, false) }
+    for i in 0..n { q.set(6, i, i % 2 == 0); q.set(i, 6, i % 2 == 0) }
+    q.eye(3, 3); q.eye(n - 4, 3); q.eye(3, n - 4)
+    let spots: Vec<u64> = [6]
+    for m in s.marks { if m > 0 { spots.push(m) } }
+    for cy in spots { for cx in spots {
+        if version == 1 || (cx == 6 && (cy == 6 || cy == n - 7)) || (cy == 6 && cx == n - 7) { continue }
+        for y in cy - 2..cy + 3 { for x in cx - 2..cx + 3 { q.set(x, y, std.num.max(far(x, cx), far(y, cy)) != 1) } }
+    } }
+    q.label(version, 0)
+    let words = codewords(bytes.view_of(), version, s)
+    let i: u64 = 0
+    let right = n - 1
+    let up = true
+    loop {
+        for k in 0..n {
+            let y = if up { n - 1 - k } else { k }
+            for x in [right, right - 1] {
+                if q.fixed[y * n + x] || i >= words.len() * 8 { continue }
+                q.dark[y * n + x] = ((words[i / 8] >> (7 - (i % 8).to_u32())) & 1) != 0
+                i += 1
+            }
+        }
+        up = !up
+        if right == 1 { break }
+        right -= if right == 8 { 3 } else { 2 }
+    }
+    let best = q.clone()
+    let least = std.u64.MAX
+    for mask in 0..8u64 {
+        let one = q.clone()
+        for y in 0..n { for x in 0..n { if !q.fixed[y * n + x] && flips(mask, x, y) { one.dark[y * n + x] = !one.dark[y * n + x] } } }
+        one.label(version, mask)
+        let bad = one.clutter()
+        if bad < least { least = bad; best = one }
+    }
+    .Some(best)
+}

@@ -1,0 +1,334 @@
+/// The users and agents pages, and the dialogs that change them.
+namespace nanime
+
+@derive(std.Json) @std.Json(rename_all: "camelCase")
+struct UserRow { id: u64, username: str, is_admin: bool, password_set: bool, deactivated: bool }
+@derive(std.Json) @std.Json(rename_all: "camelCase")
+struct AgentKey { id: u64, name: str, created_by: str, last_used_at: Option<i64> = .None }
+@derive(std.Json)
+struct Mcp { command: str, args: Vec<str> }
+@derive(std.Json)
+struct Agents { keys: Vec<AgentKey>, mcp: Mcp }
+
+@derive(std.Json) @std.Json(rename_all: "camelCase")
+struct NewUser { username: str, is_admin: bool }
+@derive(std.Json)
+struct NewKey { name: str }
+@derive(std.Json)
+struct Change { action: str, @std.Json(omit_empty) password: Option<str> = .None }
+@derive(std.Json) @std.Json(rename_all: "camelCase")
+struct Made { setup_token: Option<str> = .None, key: Option<str> = .None }
+@derive(std.Json)
+struct CopyText { op: str = "copyText", tag: str, text: str }
+@derive(std.Json)
+struct CopiedText { copiedText: str, ok: bool }
+
+// In this order, so the command reads the same as the one the server's docs show.
+@derive(std.Json)
+struct McpEnv { NANIME_KEY: str, NANIME_URL: str }
+@derive(std.Json)
+struct McpServer { args: Vec<str>, command: str, env: McpEnv }
+
+@derive(Copy, Eq)
+pub enum Step { Invite, Replace, Cancel, Manage, Password, Reset, Deactivate, Reactivate, Delete, NewKey, Revoke, Link, Prompt }
+
+pub struct Editor {
+    step: Option<Step> = .None
+    id: u64 = 0
+    name: str = ""
+    off: bool = false
+    input: ui.TextField = ui.TextField {}
+    admin: bool = false
+    busy: bool = false
+    error: str = ""
+    reset: bool = false
+    key: str = ""
+    mcp: Option<Mcp> = .None
+    agent: u64 = 0
+    copied: Option<bool> = .None
+}
+
+priv const AGENTS: [str; 3] = ["Nako", "Codex", "Claude Code"]
+
+fn Step.title(t: Step) -> str {
+    match t {
+        .Invite => "Invite user", .Replace => "Replace link", .Cancel => "Cancel invite", .Manage => "Manage account", .Password => "Change password", .Reset => "Password reset link"
+        .Deactivate => "Deactivate account", .Reactivate => "Reactivate account", .Delete => "Delete account", .NewKey => "New agent key", .Revoke => "Revoke key", .Link => "Setup link", .Prompt => "Agent setup"
+    }
+}
+
+fn Step.about(t: Step) -> str {
+    match t {
+        .Invite => "Create a one-time link so they can set their password."
+        .Replace => "The previous setup link or code will stop working immediately."
+        .Cancel => "This removes the pending account and invalidates the setup link or code."
+        .Password => "This signs them out on all devices and cancels any reset link."
+        .Reset => "The new link replaces any previous reset link. Their password stays the same until they use it."
+        .Deactivate => "This signs them out and blocks access. You can reactivate them without losing history or settings."
+        .Reactivate => "They can sign in again with their existing password, history and settings."
+        .Delete => "This permanently deletes their account, watch history and settings. Shared media stays in the library. This can’t be undone."
+        .NewKey => "An agent with this key can search sources and manage downloads as you."
+        .Revoke => "The agent using this key loses access right away."
+        .Link => "Share this link privately. It works once and won’t be shown again."
+        .Prompt => "Paste this prompt into your agent. You won’t see the key again after closing this window."
+        .Manage => ""
+    }
+}
+
+/// How long text is to a browser, which counts some characters twice.
+fn units(text: str) -> u64 { let n: u64 = 0; for c in std.text.chars(text) { n += if c > 0xffff { 2 } else { 1 } }; n }
+
+fn Editor.valid(e: Editor) -> bool {
+    let name = e.input.value.trim()
+    match e.step {
+        .Some(.Invite) => {
+            let n: u64 = 0
+            for c in std.text.chars(name) { n += 1; if !std.text.is_alphanumeric(c) && c != '_' && c != '-' { return false } }
+            n >= 2 && n <= 32
+        }
+        .Some(.NewKey) => units(name) >= 1 && units(name) <= 60
+        .Some(.Password) => units(e.input.value) >= 15 && units(e.input.value) <= 256
+        _ => true
+    }
+}
+
+fn App.edit_account(mut s: App, step: Step, id: u64, name: str, off: bool) {
+    s.admin.slide = 0.0
+    s.admin.editor = Editor { step: .Some(step), id, name: name.clone(), off }
+}
+
+fn App.close_editor(mut s: App) { if !s.admin.editor.busy { s.admin.editor = Editor {}; s.admin.slide = 0.0 } }
+
+fn App.submit_account(mut s: App) {
+    let e = s.admin.editor.clone()
+    let .Some(step) = e.step else { return }
+    s.admin.slide = 0.0
+    if !s.is_admin() || !s.admin.open || e.busy || !e.valid() { return }
+    let user = "/api/users/${e.id}"
+    let name = e.input.value.trim().clone()
+    let (method, path, body): (str, str, Option<str>) = match step {
+        .Invite => ("POST", "/api/users", .Some(std.json.encode<NewUser>(NewUser { username: name.clone(), is_admin: e.admin })))
+        .NewKey => ("POST", "/api/agent-keys", .Some(std.json.encode<NewKey>(NewKey { name: name.clone() })))
+        .Revoke => ("DELETE", "/api/agent-keys/${e.id}", .None)
+        .Replace => ("POST", user, .None)
+        .Cancel => ("DELETE", user, .None)
+        .Password => ("PUT", user, .Some(std.json.encode<Change>(Change { action: "password", password: .Some(e.input.value.clone()) })))
+        .Reset => ("PUT", user, .Some("{\"action\":\"reset\"}"))
+        .Deactivate => ("PUT", user, .Some("{\"action\":\"deactivate\"}"))
+        .Reactivate => ("PUT", user, .Some("{\"action\":\"reactivate\"}"))
+        .Delete => ("PUT", user, .Some("{\"action\":\"delete\"}"))
+        _ => return
+    }
+    if step is .Invite || step is .NewKey { s.admin.editor.name = name }
+    // A password never stays around longer than it takes to send.
+    if step is .Password { s.admin.editor.input = ui.TextField {} }
+    s.admin.editor.busy = true
+    s.admin.editor.error = ""
+    s.ask(method, path, body, .Account { visit: s.admin.visit, step })
+}
+
+fn App.account_done(mut s: App, visit: u32, step: Step, status: u32, body: [u8]) {
+    if !s.is_admin() || s.admin.visit != visit { return }
+    s.admin.editor.busy = false
+    if status < 200 || status >= 300 { s.admin.editor.error = refusal(status, body); return }
+    let got: Option<Made> = try std.json.decode_bytes<Made>(body)
+    let made = got ?? Made {}
+    match step {
+        .Invite | .Replace | .Reset => if made.setup_token is .Some(token) && !token.is_empty() {
+            let link = "${s.origin}/login#setup=${escaped(token)}&user=${escaped(s.admin.editor.name)}"
+            s.admin.editor.reset = step is .Reset
+            if step is .Reset { link.push("&reset=1") }
+            s.admin.editor.step = .Some(.Link)
+            s.admin.editor.input.set(link)
+        } else { s.admin.editor.error = "Link unavailable. Close and request a new link." }
+        .NewKey => if made.key is .Some(key) && s.admin.agents is .Ready(all) {
+            s.admin.editor.key = key.clone()
+            s.admin.editor.mcp = .Some(all.mcp.clone())
+            s.admin.editor.step = .Some(.Prompt)
+            s.pick_agent(0)
+        } else { s.admin.editor.error = "Key unavailable. Revoke it and try again." }
+        _ => s.admin.editor = Editor {}
+    }
+    if step is .NewKey || step is .Revoke { s.admin.agents = .Loading; s.look_up("/api/agent-keys", .Agents) } else { s.admin.users = .Loading; s.look_up("/api/users", .Users) }
+}
+
+/// Quotes a word for a shell when it needs it.
+fn quoted(word: str) -> str {
+    let plain = !word.is_empty()
+    for b in std.bytes.of_str(word) { if !(b >= 'a' && b <= 'z' || b >= 'A' && b <= 'Z' || b >= '0' && b <= '9' || b == '_' || b == '.' || b == '/' || b == ':' || b == '=' || b == '@' || b == '-') { plain = false } }
+    if plain { word.clone() } else { "'${word.replace("'", "'\\''")}'" }
+}
+
+fn Editor.prompt(e: Editor, origin: str) -> str {
+    let .Some(mcp) = e.mcp else { return "" }
+    let cmd = quoted(mcp.command)
+    for one in mcp.args { cmd.push(" "); cmd.push(quoted(one)) }
+    let url = quoted("NANIME_URL=$origin")
+    let key = quoted("NANIME_KEY=${e.key}")
+    let how = match e.agent {
+        1 => "Add it with:\n\ncodex mcp add nanime --env $url --env $key -- $cmd\n\nThen run `codex mcp list`"
+        2 => "Add it with:\n\nclaude mcp add nanime --scope user -e $url -e $key -- $cmd\n\nThen run `claude mcp get nanime`"
+        _ => {
+            let config = std.json.encode<McpServer>(McpServer { args: mcp.args.clone(), command: mcp.command.clone(), env: McpEnv { NANIME_KEY: "$${NANIME_KEY}", NANIME_URL: origin.clone() } })
+            "Save NANIME_KEY=${e.key} privately in the active Nako profile’s environment. Add this server to the same profile:\n\nnako config set mcp_servers.nanime ${quoted(config)}\n\nCheck the connection"
+        }
+    }
+    "Set up Nanime's MCP server so you can search Nanime's sources (like Nyaa) and queue and manage its downloads.\n\n$how and tell me whether it connected and which tools it has. The tools show up in a new session.\nNANIME_KEY is a secret: don't repeat it back, log it or commit it anywhere."
+}
+
+fn App.pick_agent(mut s: App, i: u64) {
+    s.admin.editor.agent = i
+    s.admin.editor.copied = .None
+    let text = s.admin.editor.prompt(s.origin)
+    s.admin.editor.input.set(text)
+}
+
+fn Editor.tag(e: Editor) -> str { if e.step is .Some(.Prompt) { "agent-prompt" } else { "setup-link" } }
+fn Editor.text(e: Editor, origin: str) -> str { if e.step is .Some(.Prompt) { e.prompt(origin) } else { e.input.value.clone() } }
+
+fn App.copy_out(mut s: App) {
+    s.admin.editor.copied = .None
+    put(CopyText { tag: s.admin.editor.tag(), text: s.admin.editor.text(s.origin) }, mut s.out)
+}
+
+fn App.copied_out(mut s: App, got: CopiedText) {
+    let e = s.admin.editor
+    if (e.step is .Some(.Link) || e.step is .Some(.Prompt)) && e.tag() == got.copiedText { s.admin.editor.copied = .Some(got.ok) }
+}
+
+fn App.user_row(s: App, mut v: ui.View<Msg>, b: Bench, u: UserRow) {
+    let tones: [u32; 6] = [0xf472b6, 0xa78bfa, 0x38bdf8, 0x34d399, 0xfcd34d, 0xfda4af]
+    let state = if u.deactivated { "Deactivated" } else if u.password_set { "Active" } else { "Invite pending" }
+    let first = if u.username.is_empty() { "?" } else { std.text.upper(u.username[0..u.username.next_grapheme(0)]) }
+    let own = if s.user is .Some(me) { me.id == u.id } else { false }
+    let can = u.password_set && !own && std.text.lower(u.username) != "admin"
+    let side: f32 = if u.password_set { if can { 40.0 } else { 0.0 } } else if b.narrow { 100.0 } else { 180.0 }
+    let room = b.w - 48.0 - side - 12.0
+    let tag: f32 = if u.is_admin { 50.0 } else { 0.0 }
+    let name = lines(mut v, u.username, sized_font(15.0, 2), room - tag, 1)
+    v.row_at("user", u.id, ui.Box { w: .Fixed(b.w), align: .Center, gap: 12.0, pad: ui.Insets.xy(0.0, 12.0) }) { mut v =>
+        v.row("face", ui.Box { w: .Fixed(36.0), h: .Fixed(36.0), align: .Center, justify: .Center, style: v.style(ui.Style { radius: 18.0, bg: .Some(rgb(if u.password_set { tones[u.id % 6] } else { LINE })) }) }) { mut v => words(mut v, "one", first, 15.0, HEADING, if u.password_set { black(1.0) } else { rgb(MUTED_INK) }) }
+        v.col("words", ui.Box { w: .Fixed(room), gap: 3.0 }) { mut v =>
+            v.row("line", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
+                words(mut v, "name", if name.len() > 0 { name[0].clone() } else { "" }, 15.0, 2, white(1.0))
+                if u.is_admin { words(mut v, "admin", "Admin", 12.0, 1, rgb(MUTED_INK)) }
+            }
+            words(mut v, "state", state, 14.0, 0, rgb(MUTED_INK))
+        }
+        if !u.password_set {
+            let at = ui.Box { w: .Hug, align: .Center }
+            if b.narrow { v.col("pending", at) { mut v => pending_actions(mut v, u, 30.0) } } else { v.row("pending", at) { mut v => pending_actions(mut v, u, 40.0) } }
+        } else if can {
+            let open = Msg.EditAccount { step: .Manage, id: u.id, name: u.username.clone(), off: u.deactivated }
+            area(mut v, "manage", "Manage ${u.username}", ui.Box { w: .Fixed(40.0), h: .Fixed(40.0), align: .Center, justify: .Center }, 8.0, .None, open) { mut v => dots_mark(mut v, rgb(MUTED_INK)) }
+        }
+    }
+}
+
+fn pending_actions(mut v: ui.View<Msg>, u: UserRow, h: f32) {
+    for (step, title, ink) in [(Step.Replace, "New link", white(1.0)), (Step.Cancel, "Cancel", quiet())] {
+        press(mut v, title, "$title for ${u.username}", .Hug, h, 14.0, .None, .EditAccount { step, id: u.id, name: u.username.clone(), off: false }) { mut v => words(mut v, "label", title, 13.0, 1, ink) }
+    }
+}
+
+fn App.users_tab(s: App, mut v: ui.View<Msg>, b: Bench) {
+    let .Ready(got) = s.admin.users else { waiting(mut v, s.admin.users, b.w); return }
+    let all = got.clone()
+    all.sort_by { a, c => a.password_set.cmp(c.password_set).reverse().then(a.is_admin.cmp(c.is_admin).reverse()).then(std.text.lower(a.username).cmp(std.text.lower(c.username))) }
+    if all.len() == 0 { note(mut v, "none", "No users.", b.w, MUTED_INK) }
+    let (from, to) = s.admin.rows(all.len())
+    for i in from..to { s.user_row(mut v, b, all[i]); rule(mut v, "rule$i", b.w) }
+    s.admin.pager(mut v, all.len(), b.w)
+}
+
+fn App.agents_tab(s: App, mut v: ui.View<Msg>, b: Bench) {
+    let .Ready(all) = s.admin.agents else { waiting(mut v, s.admin.agents, b.w); return }
+    let n = all.keys.len()
+    if n == 0 { note(mut v, "none", "No agent keys yet.", b.w, MUTED_INK) }
+    let (from, to) = s.admin.rows(n)
+    let room = b.w - 90.0
+    for i in from..to {
+        let k = all.keys[i]
+        let used = if k.last_used_at is .Some(at) { "Last used ${s.said_at(at)}" } else { "Never used" }
+        v.row_at("key", k.id, ui.Box { w: .Fixed(b.w), align: .Center, gap: 10.0, pad: ui.Insets.xy(0.0, 14.0) }) { mut v =>
+            v.col("words", ui.Box { w: .Fixed(room), gap: 4.0 }) { mut v =>
+                label(mut v, "name", k.name, room)
+                note(mut v, "used", "$used · acts as ${k.created_by}", room, MUTED_INK)
+            }
+            press(mut v, "revoke", "Revoke ${k.name}", .Hug, 36.0, 14.0, .None, .EditAccount { step: .Revoke, id: k.id, name: k.name.clone(), off: false }) { mut v => words(mut v, "label", "Revoke", 13.0, 1, quiet()) }
+        }
+        rule(mut v, "rule$i", b.w)
+    }
+    s.admin.pager(mut v, n, b.w)
+}
+
+/// Text to copy, broken wherever it has to be.
+fn copy_box(mut v: ui.View<Msg>, text: str, w: f32) {
+    v.col("copy", ui.Box { w: .Fixed(w), style: v.style(ui.Style { bg: .Some(rgb(0x050506)), radius: 16.0, border_w: 0.5, border: .Some(white(0.08)), pad: ui.Insets.all(12.0) }) }) { mut v =>
+        let i: u64 = 0
+        for line in text.split("\n") { if line.is_empty() { v.spacer("gap$i", .Fixed(1.0), .Fixed(17.5)) } else { paragraph(mut v, "line$i", line, 13.0, 0, white(1.0), w - 24.0, 17.5, 0) }; i += 1 }
+    }
+}
+
+fn App.output_dialog(s: App, mut v: ui.View<Msg>) {
+    let e = s.admin.editor
+    let prompt = e.step is .Some(.Prompt)
+    let w = s.inside(570.0)
+    let title = if prompt { "Agent setup" } else if e.reset { "Password reset link" } else { "Setup link" }
+    let about = if prompt { Step.Prompt.about() } else if e.reset { "Share this link privately. It works once and expires in an hour." } else { Step.Link.about() }
+    s.dialog(mut v, "output", title, about, 570.0, .CloseEditor, { mut v =>
+        label(mut v, "name", e.name, w)
+        if prompt { v.row("agents", ui.Box { gap: 22.0 }) { mut v => for i in 0..AGENTS.len() { tab_choice(mut v, AGENTS[i], e.agent == i, .PickAgent(i)) } } }
+        copy_box(mut v, e.text(s.origin), w)
+        if e.copied == .Some(false) {
+            note(mut v, "failed", "Copy failed. Select the text and copy it manually.", w, AMBER)
+            typing(mut v, "manual", title, "", e.input, w, false, true, .CopyOut) { move change => Msg.AccountTyped(change) }
+        }
+    }, { mut v =>
+        tool(mut v, "done", "Done", "", .None, white(1.0), false, .CloseEditor)
+        tool(mut v, "copy", if e.copied == .Some(true) { "Copied" } else if prompt { "Copy prompt" } else { "Copy link" }, COPY, pink(), black(1.0), false, .CopyOut)
+    })
+}
+
+fn App.account_dialog(s: App, mut v: ui.View<Msg>) {
+    let e = s.admin.editor
+    let .Some(step) = e.step else { return }
+    if step is .Link || step is .Prompt { s.output_dialog(mut v); return }
+    let w = s.inside(420.0)
+    let final = step is .Delete || step is .Revoke || step is .Cancel
+    let go = match step { .Invite => "Create link", .NewKey => "Create key", .Reset => "Create reset link", _ => step.title() }
+    s.dialog(mut v, "account", step.title(), step.about(), 420.0, .CloseEditor, { mut v =>
+        if !(step is .Invite) && !(step is .NewKey) { label(mut v, "name", e.name, w) }
+        if step is .Manage {
+            for one in [Step.Password, Step.Reset, Step.Deactivate, Step.Reactivate, Step.Delete] {
+                if e.off && !(one is .Reactivate || one is .Delete) || !e.off && one is .Reactivate { continue }
+                let ink = if one is .Delete { rgb(0xf87171) } else { white(1.0) }
+                area(mut v, one.title(), one.title(), ui.Box { w: .Fixed(w), h: .Fixed(42.0), align: .Center, justify: .SpaceBetween }, 8.0, .None, .AccountStep(one)) { mut v => words(mut v, "label", one.title(), 14.0, 0, ink); glyph(mut v, RIGHT, 16.0, ink) }
+            }
+        }
+        if step is .Invite || step is .NewKey || step is .Password {
+            let (name, hint) = match step { .Invite => ("Username", "2–32 letters, numbers, _ or -"), .NewKey => ("Name", "1–60 characters"), _ => ("New password", "15–256 characters") }
+            label(mut v, "field", name, w)
+            typing(mut v, "input", name, hint, e.input, w, step is .Password, e.busy, .SubmitAccount) { move change => Msg.AccountTyped(change) }
+        }
+        if step is .Invite { switch_row(mut v, "Admin access", e.admin, w, .AccountAdmin) }
+        if !e.error.is_empty() { note(mut v, "error", e.error, w, AMBER) }
+    }, { mut v =>
+        if step is .Manage { return }
+        if final && s.w < 640.0 { s.slider(mut v, match step { .Delete => "Slide to delete account", .Cancel => "Slide to cancel invite", _ => "Slide to revoke key" }, w, e.busy, .SubmitAccount); return }
+        tool(mut v, "cancel", if step is .Cancel { "Keep invite" } else { "Cancel" }, "", .None, quiet(), e.busy, .CloseEditor)
+        tool(mut v, "go", if e.busy { "Saving…" } else { go }, "", if final { .Some(rgb(0xdc2626)) } else { pink() }, if final { white(1.0) } else { black(1.0) }, e.busy || !e.valid(), .SubmitAccount)
+    })
+}
+
+fn switch_row(mut v: ui.View<Msg>, name: str, on: bool, w: f32, msg: Msg) {
+    v.stack(name, ui.Box.fixed(w, 40.0)) { mut v =>
+        v.row("face", ui.Box { w: .Fixed(w), h: .Fixed(40.0), align: .Center, justify: .SpaceBetween }) { mut v =>
+            v.decorative()
+            words(mut v, "label", name, 14.0, 0, white(1.0))
+            v.row("track", ui.Box { w: .Fixed(36.0), h: .Fixed(22.0), align: .Center, justify: if on { .End } else { .Start }, pad: ui.Insets.xy(2.0, 0.0), style: v.style(ui.Style { radius: 11.0, bg: .Some(rgb(if on { PINK } else { 0x3f3f46 })) }) }) { mut v => v.rect("thumb", ui.Box { w: .Fixed(18.0), h: .Fixed(18.0), style: v.style(ui.Style { radius: 9.0, bg: .Some(white(1.0)) }) }) }
+        }
+        hit(mut v, name, 8.0, white(0.04), white(0.08), msg)
+        v.describe_switch(on)
+    }
+}

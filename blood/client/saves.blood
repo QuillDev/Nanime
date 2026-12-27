@@ -1,0 +1,167 @@
+/// Saving where an episode is. Unsent saves stay in the browser, in the same form the Rune client keeps them.
+namespace nanime
+
+/// One save as the server takes it.
+@derive(std.Json) @std.Json(rename_all: "camelCase")
+struct Mark {
+    rel: str
+    position: f64
+    duration: f64
+    completed: bool
+    @std.Json(omit_empty) event: Option<str> = .None
+    @std.Json(omit_empty) media_identity: Option<str> = .None
+    @std.Json(omit_empty) anilist_media_id: Option<i64> = .None
+    @std.Json(omit_empty) episode: Option<i64> = .None
+    @std.Json(omit_empty) total_episodes: Option<i64> = .None
+    @std.Json(omit_empty) session_seconds: Option<f64> = .None
+    @std.Json(omit_empty) playback_event_id: Option<str> = .None
+}
+
+@derive(std.Json)
+struct Pending { body: Mark, title: str = "" }
+/// How an older client kept them.
+@derive(std.Json)
+struct Older { id: Option<str> = .None, update: Mark }
+
+/// Asks the host for what `user` left unsent. It answers with `Kept`.
+@derive(std.Json)
+struct Recall { op: str = "recall", user: u64 }
+@derive(std.Json)
+struct Kept { recalled: u64, items: Option<str> = .None, older: Option<str> = .None }
+/// Replaces what the host keeps for `user`. No items removes it. `retire` drops the older form once these are stored.
+@derive(std.Json)
+struct Keep { op: str = "keep", user: u64, items: Option<str>, retire: bool }
+
+priv const WAITS: [f64; 5] = [2000.0, 5000.0, 10000.0, 30000.0, 60000.0]
+priv const HEARTBEAT_MS: f64 = 10000.0
+
+pub struct Saves {
+    pending: Vec<Pending> = []
+    /// Whether the host has said what was left from before.
+    ready: bool = false
+    sending: Option<u32> = .None
+    pub retry_at: Option<f64> = .None
+    attempt: u64 = 0
+    pub failed: bool = false
+    /// The last finished episode, so its score is only asked for once.
+    prompted: str = ""
+}
+
+fn Mark.intermediate(m: Mark) -> bool { (m.event == .Some("heartbeat") || m.event == .Some("seeked")) && !m.completed && m.session_seconds is .None }
+
+fn App.event_id(mut s: App) -> str { s.next_id += 1; "${s.seed}-${s.next_id}" }
+
+fn App.persist(mut s: App, retire: bool) {
+    let .Some(user) = s.user else { return }
+    let items: Option<str> = if s.saves.pending.len() == 0 { .None } else { .Some(std.json.encode<Vec<Pending>>(s.saves.pending)) }
+    put(Keep { user: user.id, items, retire }, mut s.out)
+}
+
+fn App.recall(mut s: App) {
+    s.saves = Saves {}
+    if s.user is .Some(user) { put(Recall { user: user.id }, mut s.out) }
+}
+
+/// Reads a stored list, leaving out items that make no sense.
+fn stored(text: Option<str>) -> Vec<std.json.Value> {
+    let .Some(raw) = text else { return [] }
+    std.json.decode<Vec<std.json.Value>>(raw) catch { std.json.Bad { .. } => [] }
+}
+
+/// Puts what was left from before ahead of anything saved since.
+fn App.recalled(mut s: App, kept: Kept) {
+    let .Some(user) = s.user else { return }
+    if user.id != kept.recalled || s.saves.ready { return }
+    let all: Vec<Pending> = []
+    for one in stored(kept.older) {
+        let old = std.json.decode<Older>(one.encode()) catch { std.json.Bad { .. } => continue }
+        if old.update.rel.is_empty() { continue }
+        let mark = old.update.clone()
+        if mark.playback_event_id is .None {
+            let id = old.id ?? ""
+            mark.playback_event_id = .Some(if id.is_empty() || id.len() > 128 { s.event_id() } else { id.clone() })
+        }
+        all.push(Pending { body: mark })
+    }
+    for one in stored(kept.items) { let p = std.json.decode<Pending>(one.encode()) catch { std.json.Bad { .. } => continue }; all.push(p) }
+    for p in s.saves.pending { all.push(p.clone()) }
+    s.saves.pending = all
+    s.saves.ready = true
+    if kept.older is .Some(_) { s.persist(true) }
+    s.resend()
+}
+
+/// Sends the oldest save. The next one waits for its answer.
+fn App.resend(mut s: App) {
+    if !s.saves.ready || s.saves.sending is .Some(_) || s.saves.retry_at is .Some(_) || s.saves.pending.len() == 0 { return }
+    let body = std.json.encode<Mark>(s.saves.pending[0].body)
+    s.ask("PUT", "/api/progress", .Some(body), .Marked)
+    s.saves.sending = .Some(s.next_id)
+}
+
+fn App.retry_saves(mut s: App) {
+    if s.saves.retry_at is .Some(at) && s.now >= at { s.saves.retry_at = .None; s.resend() }
+}
+
+fn App.marked(mut s: App, status: u32, body: [u8]) {
+    if s.saves.sending is .None || s.saves.pending.len() == 0 { return }
+    s.saves.sending = .None
+    s.saves.failed = status != 200
+    // A refused save would be refused again. Anything else is worth another try.
+    if status != 200 && status != 400 && status != 404 {
+        s.saves.retry_at = .Some(s.now + WAITS[s.saves.attempt])
+        s.saves.attempt = std.num.min(s.saves.attempt + 1, 4u64)
+        return
+    }
+    s.saves.attempt = 0
+    let item = s.saves.pending[0].clone()
+    let _ = try s.saves.pending.remove(0)
+    s.persist(false)
+    if status == 200 { let p: Option<Progress> = try std.json.decode_bytes<Progress>(body); if p is .Some(own) {
+        s.lib.apply(own)
+        let fresh = own.completed && s.saves.prompted != own.rel
+        if fresh { s.saves.prompted = own.rel.clone() } else if !own.completed && s.saves.prompted == own.rel { s.saves.prompted = "" }
+        if fresh && !item.title.is_empty() { let _ = s.finished(item.body.anilist_media_id, item.body.episode, item.body.total_episodes, item.title) }
+    } }
+    s.resend()
+}
+
+fn App.save(mut s: App, event: str) {
+    let .Some(p) = s.player.clone() else { return }
+    if p.sample || ((event == "seeked" || event == "heartbeat") && p.position <= 30.0) { return }
+    let mark = Mark { rel: p.rel.clone(), position: p.position, duration: p.duration, completed: event == "completed", event: .Some(event.clone()), media_identity: p.identity.clone(), playback_event_id: .Some(s.event_id()) }
+    if p.place is .Some(at) { mark.anilist_media_id = .Some(at.media); mark.episode = .Some(at.episode); mark.total_episodes = at.total }
+    p.saved_at = .Some(s.now)
+    if event == "started" { p.started = .Some(s.now) }
+    if event == "stopped" || event == "completed" {
+        if p.started is .Some(from) { mark.session_seconds = .Some((s.now - from) / 1000.0) }
+        p.started = .None
+    }
+    let n = s.saves.pending.len()
+    // A newer position replaces the last one, unless that one is already on its way.
+    if n > 0 && mark.intermediate() && (n > 1 || (s.saves.sending is .None && !s.saves.failed)) {
+        let last = s.saves.pending[n - 1].body
+        if last.intermediate() && last.rel == mark.rel && last.media_identity == mark.media_identity { let _ = try s.saves.pending.pop() }
+    }
+    s.saves.pending.push(Pending { body: mark, title: p.media_title.clone() })
+    s.player = .Some(move p)
+    if s.saves.ready { s.persist(false) }
+    s.resend()
+}
+
+/// Decides what a report from the host is worth saving as.
+fn App.watch(mut s: App, was_ended: bool, landed: bool) {
+    let .Some(p) = s.player else { return }
+    let active = p.started is .Some(_)
+    let steady = p.playing && !p.buffering && p.seeking is .None
+    let due = if p.saved_at is .Some(at) { s.now - at >= HEARTBEAT_MS } else { false }
+    let event = if !was_ended && p.ended { "completed" }
+        else if !p.playing && active && (!p.buffering || !p.error.is_empty()) { "stopped" }
+        else if steady && !active { "started" }
+        else if landed && !p.ended && !p.buffering { "seeked" }
+        else if steady && due { "heartbeat" }
+        else { "" }
+    if !event.is_empty() { s.save(event) }
+}
+
+fn App.stop_watching(mut s: App) { if s.player is .Some(p) && p.started is .Some(_) { s.save("stopped") } }

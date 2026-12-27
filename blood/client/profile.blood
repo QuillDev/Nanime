@@ -1,0 +1,485 @@
+/// The profile page: recent episodes, settings, history and signing out.
+namespace nanime
+
+@derive(Copy, Eq)
+pub enum Section { Playback, AniList, History, Device }
+
+@derive(std.Json) @std.Json(rename_all: "camelCase")
+struct Linked { name: str, avatar_url: Option<str> = .None }
+@derive(std.Json)
+struct LinkState { configured: bool, connected: bool, account: Option<Linked> = .None }
+
+@derive(std.Json) @std.Json(rename_all: "camelCase")
+struct Happened { id: u64, rel: str, action: str, next: Option<Progress> = .None, created_at: i64 }
+
+/// A moment in the reader's own time zone, which only the host knows.
+@derive(std.Json)
+struct Moment { at: i64, day: str, time: str }
+@derive(std.Json)
+struct Moments { when: Vec<Moment> }
+@derive(std.Json)
+struct AskMoments { op: str = "when", times: Vec<i64> }
+
+@derive(std.Json) @std.Json(rename_all: "camelCase")
+struct LanguagePick { audio_language: Option<str> }
+
+pub struct Account {
+    open: Option<Section> = .None
+    picking: Option<u64> = .None
+    pick_failed: bool = false
+    link: Option<LinkState> = .None
+    link_busy: bool = false
+    link_error: str = ""
+    events: Vec<Happened> = []
+    limit: u64 = 8
+    reading: bool = false
+    undoing: Option<u64> = .None
+    /// An undo went through, but what it changed is not here yet.
+    behind: bool = false
+    before: Map<str, i64> = Map.new<str, i64>()
+    history_error: str = ""
+    device: DeviceForm = DeviceForm {}
+}
+
+priv const LANGUAGES: [(str, str); 3] = [("", "Auto"), ("ja", "Japanese"), ("en", "English")]
+const LINE: u32 = 0x27272a
+const RED: u32 = 0xfb7185
+
+fn App.open_profile(mut s: App) {
+    s.profile = true
+    s.account.open = .None
+    if !s.account.device.pending { s.account.device = DeviceForm {} }
+    s.auth.error = ""
+    // The link can change here, so shows ask about it again.
+    s.tracker.connected = .None
+    s.load_link()
+}
+
+fn App.load_link(mut s: App) {
+    if s.account.link_busy { return }
+    s.account.link_busy = true
+    s.account.link_error = ""
+    s.ask("GET", "/api/anilist/account", .None, .Link)
+}
+
+fn App.unlink(mut s: App) {
+    if s.account.link_busy || s.auth.pending { return }
+    s.account.link_busy = true
+    s.account.link_error = ""
+    s.ask("DELETE", "/api/anilist/account", .None, .Unlinked)
+}
+
+fn App.pick_language(mut s: App, index: u64) {
+    if s.account.picking is .Some(_) || s.auth.pending { return }
+    s.account.picking = .Some(index)
+    s.account.pick_failed = false
+    let code = LANGUAGES[index].0.clone()
+    s.ask("PUT", "/api/auth/preferences", .Some(std.json.encode<LanguagePick>(LanguagePick { audio_language: if code.is_empty() { .None } else { .Some(code) } })), .Language)
+}
+
+fn App.toggle_section(mut s: App, one: Section) {
+    if s.account.open == .Some(one) { s.account.open = .None; return }
+    s.account.open = .Some(one)
+    if one is .History { s.read_history() }
+}
+
+fn App.read_history(mut s: App) {
+    s.account.limit = 8
+    if s.account.reading || s.account.undoing is .Some(_) { return }
+    if s.account.behind { s.reread() } else { s.fetch_history() }
+}
+
+fn App.fetch_history(mut s: App) {
+    s.account.reading = true
+    s.account.history_error = ""
+    s.ask("GET", "/api/progress/history?limit=100", .None, .Events)
+}
+
+fn App.reread(mut s: App) {
+    s.account.reading = true
+    s.account.history_error = ""
+    s.account.before = Map.new<str, i64>()
+    for rel in s.lib.progress.keys() { if s.lib.saved(rel) is .Some(p) { s.account.before.insert(rel.clone(), p.updated_at) } }
+    s.ask("GET", "/api/progress", .None, .Reread)
+}
+
+fn App.undo(mut s: App, id: u64) {
+    if s.account.undoing is .Some(_) || s.account.reading || s.account.behind || s.auth.pending { return }
+    s.account.undoing = .Some(id)
+    s.account.history_error = ""
+    s.ask("POST", "/api/progress/history/$id/restore", .None, .Undone)
+}
+
+fn App.account_in(mut s: App, want: Want, status: u32, body: [u8]) {
+    let ok = status == 200
+    match want {
+        .Language => {
+            s.account.picking = .None
+            let got: Option<User> = if ok { read_user(body) } else { .None }
+            if got is .Some(user) && s.user is .Some(old) && old.id == user.id {
+                s.language = user.preferred_audio_language.clone() ?? ""
+                s.user = .Some(user.clone())
+            } else { s.account.pick_failed = true }
+        }
+        .Link => {
+            s.account.link_busy = false
+            let got: Option<LinkState> = if ok { try std.json.decode_bytes<LinkState>(body) } else { .None }
+            if got is .None { s.account.link_error = "Could not load your AniList account." } else { s.account.link = got }
+        }
+        .Unlinked => {
+            s.account.link_busy = false
+            if status == 204 { s.account.link = .Some(LinkState { configured: true, connected: false }) } else { s.account.link_error = "Could not disconnect AniList." }
+        }
+        .Events => {
+            s.account.reading = false
+            let got: Option<Vec<Happened>> = if ok { try std.json.decode_bytes<Vec<Happened>>(body) } else { .None }
+            let .Some(all) = got else { s.account.history_error = "Could not load history."; return }
+            s.account.events = all.clone()
+            put(AskMoments { times: [e.created_at for e in all] }, mut s.out)
+        }
+        .Undone => {
+            s.account.undoing = .None
+            if !ok { s.account.history_error = if status == 404 { "This episode is no longer available." } else { "Could not restore this change." }; return }
+            // A moved file changes which episode this is, so ask for everything instead of guessing.
+            s.reread()
+        }
+        .Reread => {
+            let got: Option<Vec<Progress>> = if ok { try std.json.decode_bytes<Vec<Progress>>(body) } else { .None }
+            let .Some(all) = got else {
+                s.account.reading = false
+                s.account.behind = true
+                s.account.history_error = "Restored, but could not refresh progress."
+                return
+            }
+            let next = Map.new<str, Progress>()
+            for p in all { next.insert(p.rel.clone(), p.clone()) }
+            // Anything the player saved while this was on its way is newer.
+            for rel in s.lib.progress.keys() {
+                if s.lib.saved(rel) is .Some(p) && s.account.before.get_cloned(rel) != .Some(p.updated_at) { next.insert(rel.clone(), p.to_owned()) }
+            }
+            s.lib.progress = next
+            s.account.behind = false
+            s.fetch_history()
+        }
+        .LoggedOut => {
+            s.auth.pending = false
+            if status == 401 || (status >= 200 && status < 300) { s.logged_out() } else { s.auth.error = "Could not sign out. Try again." }
+        }
+        _ => {}
+    }
+}
+
+fn App.sign_out(mut s: App) {
+    if s.auth.pending { return }
+    if s.party.active() { s.leave_party() }
+    s.auth.pending = true
+    s.auth.error = ""
+    s.ask("POST", "/api/auth/logout", .None, .LoggedOut)
+}
+
+/// Forgets everything about whoever was signed in. Pictures stay, since the window still holds them.
+fn App.logged_out(mut s: App) {
+    let art = std.mem.replace(mut s.art, Art {})
+    let out = std.mem.replace(mut s.out, [])
+    s = App { w: s.w, h: s.h, now: s.now, next_id: s.next_id, origin: s.origin.clone(), seed: s.seed.clone(), hidden: s.hidden, is_android: s.is_android, phone: s.phone, television: s.television, safe: s.safe, art: move art, out: move out }
+    if s.phone { let origin = s.origin.clone(); s.set_origin(origin); s.plain("clearSession"); s.offer_code(); return }
+    s.arrival = .Some(.Login)
+    s.shown = .Login
+    put(RouteTo { path: "/login", replace: true }, mut s.out)
+    s.restore()
+}
+
+/// The last few shows watched, each with its latest episode.
+fn Library.recent(l: Library) -> Vec<(u64, u64)> {
+    let all: Vec<(u64, u64, i64)> = []
+    for i in 0..l.shows.len() {
+        let best: Option<(u64, i64)> = .None
+        for j in 0..l.shows[i].episodes.len() {
+            let .Some(p) = l.saved(l.shows[i].episodes[j].rel) else { continue }
+            if !p.completed && p.position <= 30.0 { continue }
+            if best is .None { best = .Some((j, p.updated_at)) } else if best is .Some(old) && p.updated_at > old.1 { best = .Some((j, p.updated_at)) }
+        }
+        if best is .Some(one) { all.push((i, one.0, one.1)) }
+    }
+    all.sort_by { a, b => b.2.cmp(a.2) }
+    all.truncate(4)
+    [(one.0, one.1) for one in all]
+}
+
+@derive(Copy)
+struct Desk { w: f32, edge: f32, narrow: bool, columns: u64, tile: f32 }
+fn App.desk(s: App) -> Desk {
+    let narrow = s.w < 640.0
+    let edge = std.num.max(if narrow { 16.0f32 } else { 32.0f32 }, std.num.max(s.safe.left, s.safe.right))
+    let w = std.num.clamp(s.w - 2.0 * edge, 1.0, 960.0)
+    let columns: u64 = if w < 620.0 { 2 } else { 4 }
+    Desk { w, edge, narrow, columns, tile: (w - 16.0 * (columns - 1).to_f32()) / columns.to_f32() }
+}
+fn Desk.top(d: Desk) -> f32 { if d.narrow { 172.0 } else { 244.0 } }
+fn Desk.face(d: Desk) -> f32 { if d.narrow { 72.0 } else { 96.0 } }
+fn Desk.thumb(d: Desk) -> f32 { if d.narrow { 68.0 } else { 96.0 } }
+
+fn App.linked(s: App) -> Option<Linked> { if s.account.link is .Some(l) { l.account.clone() } else { .None } }
+
+fn App.banner(s: App) -> Option<str> {
+    for one in s.lib.recent() {
+        let m = s.lib.shows[one.0].media
+        if m.banner_image is .Some(src) { return .Some(src.clone()) }
+        if m.cover() is .Some(src) { return .Some(src) }
+    }
+    .None
+}
+
+fn App.thumb_art(s: App, rel: str, w: f32) -> Wanted {
+    let still: Option<str> = if s.lib.locate(rel) is .Some(at) { s.lib.shows[at.0].episodes[at.1].still.clone() } else { .None }
+    wanted(still, 320, rel, w, w * 0.5625)
+}
+
+fn App.profile_wants(s: App) -> Vec<Wanted> {
+    let d = s.desk()
+    let out: Vec<Wanted> = []
+    if s.banner() is .Some(src) { out.push(wanted(.Some(src), 1280, "", s.w, d.top() + s.safe.top)) }
+    if s.linked() is .Some(l) && l.avatar_url is .Some(_) { out.push(wanted(l.avatar_url, 160, "", d.face(), d.face())) }
+    for one in s.lib.recent() { let e = s.lib.shows[one.0].episodes[one.1]; out.push(wanted(e.still, 480, e.rel, d.tile, d.tile * 0.5625)) }
+    if s.account.open is .Some(.History) { for i in 0..std.num.min(s.account.limit, s.account.events.len()) { out.push(s.thumb_art(s.account.events[i].rel, d.thumb())) } }
+    out
+}
+
+/// A round button that can be off.
+fn pill(mut v: ui.View<Msg>, key: str, label: str, fill: Option<ui.Color>, ink: ui.Color, off: bool, msg: Msg) {
+    if !off { press(mut v, key, label, .Hug, 40.0, 20.0, fill, msg) { mut v => words(mut v, "label", label, 13.0, 1, ink) }; return }
+    v.row(key, ui.Box { w: .Hug, h: .Fixed(40.0), align: .Center, style: v.style(ui.Style { radius: 20.0, bg: fill, pad: ui.Insets.xy(20.0, 0.0), opacity: 0.45 }) }) { mut v =>
+        v.describe(ui.DISABLED, "")
+        words(mut v, "label", label, 13.0, 1, ink)
+    }
+}
+fn quiet() -> ui.Color { rgb(0x8e8e99) }
+fn plain() -> Option<ui.Color> { .Some(white(0.08)) }
+
+fn note(mut v: ui.View<Msg>, key: str, text: str, room: f32, ink: u32) { paragraph(mut v, key, text, 14.0, 0, rgb(ink), room, 19.0, 0) }
+
+fn rule(mut v: ui.View<Msg>, key: str, w: f32) { v.rect(key, ui.Box { w: .Fixed(w), h: .Fixed(1.0), style: v.style(ui.Style { bg: .Some(rgb(LINE)) }) }) }
+
+fn App.section(s: App, mut v: ui.View<Msg>, d: Desk, one: Section, title: str, summary: str, body: |mut ui.View<Msg>| -> ()) {
+    let open = s.account.open == .Some(one)
+    v.col(title, ui.Box { w: .Fixed(d.w) }) { mut v =>
+        area(mut v, "head", title, ui.Box { w: .Fixed(d.w), h: .Fixed(58.0), gap: 12.0, align: .Center, pad: pads(0.0, 0.0, 12.0, 0.0) }, 0.0, .None, .Section(one)) { mut v =>
+            glyph(mut v, if open { "m6 9 6 6 6-6" } else { "m9 18 6-6-6-6" }, 16.0, rgb(MUTED_INK))
+            words(mut v, "title", title, 19.0, HEADING, white(1.0))
+            v.spacer("gap", .Fill, .Fixed(1.0))
+            words(mut v, "summary", summary, 14.0, 0, rgb(MUTED_INK))
+        }
+        if open {
+            v.describe(ui.EXPANDED, "")
+            v.col("body", ui.Box { w: .Fixed(d.w), gap: 12.0, pad: pads(28.0, 0.0, 0.0, 20.0) }) { mut v => body(mut v) }
+        }
+        rule(mut v, "rule", d.w)
+    }
+}
+
+fn App.identity(s: App, mut v: ui.View<Msg>, d: Desk) {
+    let .Some(user) = s.user else { return }
+    let name = user.username.trim()
+    let first = if name.is_empty() { "?" } else { std.text.upper(name[0..name.next_grapheme(0)]) }
+    let size = d.face()
+    let leaving = if s.auth.pending { "Signing out…" } else { "Sign out" }
+    let out_w = v.measure_text(leaving, sized_font(13.0, 1)) + 42.0
+    let gap: f32 = if d.narrow { 12.0 } else { 20.0 }
+    let room = d.w - size - out_w - gap * 2.0
+    let linked = s.linked()
+    let about: Vec<str> = []
+    if user.is_admin { about.push("Admin") }
+    if linked is .Some(l) { about.push("AniList ${l.name}") }
+    v.row("identity", ui.Box { w: .Fixed(d.w), align: .Center, gap }) { mut v =>
+        v.stack("face", ui.Box.fixed(size, size)) { mut v =>
+            v.row("edge", ui.Box { w: .Fixed(size), h: .Fixed(size), align: .Center, justify: .Center, style: v.style(ui.Style { bg: .Some(black(1.0)), radius: size / 2.0 }) }) { mut v =>
+                v.row("letter", ui.Box { w: .Fixed(size - 8.0), h: .Fixed(size - 8.0), align: .Center, justify: .Center, style: v.style(ui.Style { bg: .Some(rgb(PINK)), radius: size / 2.0 - 4.0 }) }) { mut v => words(mut v, "one", first, 32.0, HEADING, white(1.0)) }
+            }
+            if linked is .Some(l) && l.avatar_url is .Some(_) { s.picture(mut v, wanted(l.avatar_url, 160, "", size, size), size, size, size / 2.0) }
+        }
+        v.col("name", ui.Box { w: .Fixed(room) }) { mut v =>
+            heading_text(mut v, "user", user.username, if d.narrow { 30.0 } else { 48.0 }, room, 1)
+            if about.len() > 0 { paragraph(mut v, "about", std.text.join(about, " · "), 14.0, 0, rgb(MUTED_INK), room, 19.0, 1) }
+        }
+        pill(mut v, "out", leaving, .None, quiet(), s.auth.pending, .SignOut)
+    }
+}
+
+fn short_code(code: str) -> str { let at = code.find("E") ?? 0; code[at..code.len()].clone() }
+
+fn App.recent_tiles(s: App, mut v: ui.View<Msg>, d: Desk) {
+    let all = s.lib.recent()
+    if all.len() == 0 { return }
+    let tall = d.tile * 0.5625
+    v.col("recent", ui.Box { w: .Fixed(d.w), gap: 16.0, pad: pads(0.0, 0.0, 0.0, 38.0) }) { mut v =>
+        words(mut v, "title", "Recently watched", 21.0, HEADING, white(1.0))
+        for r in 0..(all.len() + d.columns - 1) / d.columns {
+            v.row_at("line", r, ui.Box { gap: 16.0 }) { mut v =>
+                for i in r * d.columns..std.num.min(all.len(), (r + 1) * d.columns) {
+                    let show = s.lib.shows[all[i].0]
+                    let e = show.episodes[all[i].1]
+                    let .Some(p) = s.lib.saved(e.rel) else { continue }
+                    let state = if p.completed { "Watched" } else { "${clock(p.duration - p.position)} left" }
+                    let detail = if e.code.is_empty() { state.clone() } else { "${short_code(e.code)} · $state" }
+                    area(mut v, e.rel, "Play ${show.media.name()} $detail", ui.Box { w: .Fixed(d.tile) }, 8.0, .None, .Play { rel: e.rel.clone() }) { mut v =>
+                        v.col("tile", ui.Box { w: .Fixed(d.tile) }) { mut v =>
+                            v.stack("still", ui.Box.fixed(d.tile, tall)) { mut v =>
+                                s.picture(mut v, wanted(e.still, 480, e.rel, d.tile, tall), d.tile, tall, 8.0)
+                                if !p.completed && p.duration > 0.0 {
+                                    v.col("part", ui.Box { pad: pads(0.0, tall - 4.0, 0.0, 0.0) }) { mut v => v.rect("done", ui.Box { w: .Fixed(d.tile * std.num.clamp((p.position / p.duration).to_f32(), 0.0, 1.0)), h: .Fixed(4.0), style: v.style(ui.Style { bg: .Some(rgb(PINK)) }) }) }
+                                }
+                            }
+                            v.col("words", ui.Box { pad: pads(0.0, 8.0, 0.0, 0.0) }) { mut v =>
+                                paragraph(mut v, "name", show.media.name(), 14.0, 1, white(1.0), d.tile, 18.0, 1)
+                                paragraph(mut v, "detail", detail, 13.0, 0, rgb(MUTED_INK), d.tile, 17.0, 1)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn App.playback_section(s: App, mut v: ui.View<Msg>, d: Desk) {
+    let now: u64 = 0
+    for i in 0..LANGUAGES.len() { if LANGUAGES[i].0 == s.language { now = i } }
+    let index = s.account.picking ?? now
+    let one: f32 = if d.narrow { (d.w - 40.0) / 3.0 } else { 84.0 }
+    let open = s.account.open is .Some(.Playback)
+    s.section(mut v, d, .Playback, "Playback", if open { "" } else { "${LANGUAGES[index].1} audio" }) { mut v =>
+        if d.narrow { words(mut v, "label", "Audio language", 14.0, 1, white(1.0)) }
+        v.row("language", ui.Box { w: .Fixed(d.w - 40.0), align: .Center }) { mut v =>
+            if !d.narrow { words(mut v, "label", "Audio language", 14.0, 1, white(1.0)); v.spacer("gap", .Fill, .Fixed(1.0)) }
+            v.row("picker", ui.Box { w: .Hug, h: .Fixed(37.0), style: v.style(ui.Style { bg: .Some(rgb(0x111114)), radius: 18.5, opacity: if s.account.picking is .Some(_) { 0.6 } else { 1.0 } }) }) { mut v =>
+                for i in 0..LANGUAGES.len() {
+                    let on = i == index
+                    let look = v.style(ui.Style { radius: 18.5, bg: .Some(if on { rgb(0x09090b) } else { ui.Color.clear() }), border_w: if on { 0.5 } else { 0.0 }, border: .Some(rgb(0x353535)) })
+                    v.stack(LANGUAGES[i].1, ui.Box.fixed(one, 37.0)) { mut v =>
+                        v.row("face", ui.Box { w: .Fixed(one), h: .Fixed(37.0), align: .Center, justify: .Center, style: look }) { mut v => words(mut v, "label", LANGUAGES[i].1, 13.0, 1, if on { rgb(0xececef) } else { quiet() }) }
+                        hit(mut v, LANGUAGES[i].1, 18.5, white(0.04), white(0.08), .Language(i))
+                        v.describe(ui.SELECTABLE | (if on { ui.SELECTED } else { 0 }), "")
+                    }
+                }
+            }
+        }
+        if s.account.pick_failed { note(mut v, "failed", "Could not save audio language. Try again.", d.w - 40.0, RED) }
+    }
+}
+
+fn App.anilist_section(s: App, mut v: ui.View<Msg>, d: Desk) {
+    let a = s.account
+    let off = false
+    let summary = ""
+    if a.link is .Some(l) { if l.configured { if l.connected && l.account is .Some(own) { summary = own.name.clone() } else { summary = "Not connected"; off = true } } }
+    s.section(mut v, d, .AniList, "AniList", summary) { mut v =>
+        if a.link is .Some(l) {
+            if !l.configured { note(mut v, "none", "AniList is not configured.", d.w - 40.0, MUTED_INK) }
+            else if off && s.phone { note(mut v, "where", "Connect AniList from your profile in a browser, then refresh here.", d.w - 40.0, MUTED_INK) }
+            else if off { pill(mut v, "connect", "Connect AniList", .Some(rgb(0xdb2777)), white(1.0), s.auth.pending, .AniList) }
+            else if l.account is .Some(own) {
+                v.row("linked", ui.Box { gap: 12.0 }) { mut v =>
+                    pill(mut v, "view", "View profile", plain(), white(1.0), false, .Visit { url: "https://anilist.co/user/${escaped(own.name)}" })
+                    pill(mut v, "unlink", "Disconnect", plain(), rgb(RED), a.link_busy, .Unlink)
+                }
+            }
+        }
+        if !a.link_error.is_empty() { note(mut v, "error", a.link_error, d.w - 40.0, RED) }
+        if a.link_busy { note(mut v, "busy", "Please wait…", d.w - 40.0, MUTED_INK) }
+        else if !a.link_error.is_empty() || off { pill(mut v, "refresh", "Refresh", .None, quiet(), false, .ReloadLink) }
+    }
+}
+
+fn Happened.said(e: Happened) -> str {
+    match e.action {
+        "completed" => "Finished"
+        "playback-started" => "Started"
+        "playback-stopped" => if e.next is .Some(p) { "Stopped at ${clock(p.position)}" } else { "Stopped" }
+        "restored" => "Restored an earlier state"
+        "watched" => "Marked watched"
+        "unwatched" => "Marked unwatched"
+        _ => "Recorded existing state"
+    }
+}
+
+fn App.event_row(s: App, mut v: ui.View<Msg>, d: Desk, e: Happened, time: str) {
+    let name = if e.rel.contains("/") { e.rel[0..(e.rel.find("/") ?? 0)].clone() } else { stem(e.rel) }
+    if s.lib.locate(e.rel) is .Some(at) { let show = s.lib.shows[at.0]; name = "${show.media.name()} ${short_code(show.episodes[at.1].code)}" }
+    let thumb = d.thumb()
+    let gap: f32 = if d.narrow { 8.0 } else { 14.0 }
+    let can = e.action == "watched" || e.action == "unwatched" || e.action == "completed"
+    let label = if s.account.undoing == .Some(e.id) { "Undoing…" } else { "Undo" }
+    let own = if can { v.measure_text(label, sized_font(13.0, 1)) + 42.0 } else { 0.0 }
+    let room = d.w - 28.0 - thumb - gap * 2.0 - own
+    v.row_at("event", e.id, ui.Box { w: .Fixed(d.w - 28.0), align: .Center, gap, style: resting(mut v) }) { mut v =>
+        if s.television && !can { v.on_click(.Tick) }
+        s.picture(mut v, s.thumb_art(e.rel, thumb), thumb, thumb * 0.5625, 6.0)
+        v.col("words", ui.Box { w: .Fixed(room), gap: 2.0 }) { mut v =>
+            paragraph(mut v, "name", name, 14.0, 0, white(1.0), room, 19.0, 1)
+            paragraph(mut v, "what", if time.is_empty() { e.said() } else { "${e.said()} · $time" }, 13.0, 0, rgb(MUTED_INK), room, 17.0, 2)
+        }
+        if can { pill(mut v, "undo", label, .None, quiet(), s.account.undoing is .Some(_) || s.account.reading || s.account.behind, .Undo(e.id)) }
+    }
+}
+
+fn App.history_section(s: App, mut v: ui.View<Msg>, d: Desk) {
+    let a = s.account
+    s.section(mut v, d, .History, "History", "") { mut v =>
+        if !a.history_error.is_empty() {
+            note(mut v, "error", a.history_error, d.w - 40.0, RED)
+            pill(mut v, "refresh", "Refresh", plain(), white(1.0), false, .ReadHistory)
+        } else if a.reading { note(mut v, "busy", "Loading…", d.w - 40.0, MUTED_INK) }
+        else if a.events.len() == 0 { note(mut v, "none", "No playback changes yet.", d.w - 40.0, MUTED_INK) }
+        let last = ""
+        for i in 0..std.num.min(a.limit, a.events.len()) {
+            let e = a.events[i]
+            let (day, time) = ("", "")
+            if s.moments.get_view(e.created_at) is .Some(m) { day = m.day.clone(); time = m.time.clone() }
+            if day != last { words(mut v, "day$i", day, 13.0, 2, rgb(MUTED_INK)); last = day }
+            s.event_row(mut v, d, e, time)
+        }
+        if a.limit < a.events.len() { pill(mut v, "older", "Show older", .None, quiet(), false, .Older) }
+    }
+}
+
+fn App.profile_page(s: App, mut v: ui.View<Msg>) {
+    let d = s.desk()
+    v.stack("account", ui.Box { w: .Fill, h: .Fill, style: v.style(ui.Style { bg: .Some(black(1.0)) }) }) { mut v =>
+        v.key(.Escape, ui.Mods {}, .ProfileBack)
+        v.scroll("profile", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+            v.stack("page", ui.Box {}) { mut v =>
+                if s.banner() is .Some(src) {
+                    s.picture(mut v, wanted(.Some(src), 1280, "", s.w, d.top() + s.safe.top), s.w, d.top() + s.safe.top, 0.0)
+                    v.col("shade", ui.Box {}) { mut v => fade(mut v, "a", (d.top() + s.safe.top) * 0.42, 0.55, 0.28); fade(mut v, "b", (d.top() + s.safe.top) * 0.54, 0.28, 1.0); fade(mut v, "c", (d.top() + s.safe.top) * 0.04, 1.0, 1.0) }
+                }
+                v.col("body", ui.Box { pad: pads(d.edge, s.safe.top, d.edge, 48.0 + s.safe.bottom) }) { mut v =>
+                    v.row("bar", ui.Box { h: .Fixed(68.0), align: .Center }) { mut v =>
+                        area(mut v, "library", "Back to library", ui.Box { w: .Hug, h: .Fixed(40.0), align: .Center, gap: 10.0, pad: ui.Insets.xy(8.0, 0.0) }, 8.0, .None, .LeaveProfile) { mut v =>
+                            glyph(mut v, LEFT, 20.0, white(1.0))
+                            v.row("mark", ui.Box { w: .Hug, align: .Center }) { mut v => words(mut v, "na", "ナ", 26.0, 17, rgb(PINK)); words(mut v, "nime", "ニメ", 26.0, 17, white(1.0)) }
+                        }
+                        v.spacer("gap", .Fill, .Fixed(1.0))
+                        s.bell(mut v)
+                        s.party_button(mut v, false)
+                    }
+                    v.col("middle", ui.Box { align: .Center, pad: pads(0.0, if d.narrow { 32.0 } else { 80.0 }, 0.0, 0.0) }) { mut v =>
+                        s.identity(mut v, d)
+                        if !s.auth.error.is_empty() { note(mut v, "error", s.auth.error, d.w, RED) }
+                        v.spacer("space", .Fixed(1.0), .Fixed(36.0))
+                        s.recent_tiles(mut v, d)
+                        rule(mut v, "first", d.w)
+                        s.playback_section(mut v, d)
+                        s.anilist_section(mut v, d)
+                        s.history_section(mut v, d)
+                        s.section(mut v, d, .Device, "Sign in a device", "") { mut v => s.device_controls(mut v, std.num.min(d.w - 28.0, 410.0)) }
+                        if s.is_admin() {
+                            area(mut v, "activity", "Library activity", ui.Box { w: .Fixed(d.w), h: .Fixed(58.0), gap: 12.0, align: .Center }, 0.0, .None, .Activity) { mut v => glyph(mut v, RIGHT, 16.0, rgb(MUTED_INK)); words(mut v, "title", "Library activity", 19.0, HEADING, white(1.0)) }
+                            rule(mut v, "last", d.w)
+                        }
+                    }
+                }
+            }
+        }
+        s.overlays(mut v)
+    }
+}

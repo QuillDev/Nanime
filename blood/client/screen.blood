@@ -1,0 +1,313 @@
+/// The player's controls. The host shows the video behind the window.
+namespace nanime
+
+const RATES: [f64; 6] = [0.5, 0.75, 1.0, 1.25, 1.5, 2.0]
+priv const FILL: ui.Box = ui.Box { w: .Fill, h: .Fill }
+
+fn two(n: u64) -> str { if n < 10 { "0$n" } else { "$n" } }
+
+fn clock(value: f64) -> str {
+    let t = std.num.max(value, 0.0).to_u64()
+    if t >= 3600 { "${t / 3600}:${two(t / 60 % 60)}:${two(t % 60)}" } else { "${t / 60}:${two(t % 60)}" }
+}
+
+fn rate_name(rate: f64) -> str { "${nako.ui.digits(rate, if rate == 0.75 || rate == 1.25 { 2 } else if rate == 1.0 || rate == 2.0 { 0 } else { 1 }, false)}×" }
+
+pub fn App.draw(s: App, mut v: ui.View<Msg>) {
+    if s.player is .Some(p) { p.draw(mut v, s, s.w, s.h) } else if s.user is .None { s.sign_in_page(mut v) } else if s.linking is .Some(_) { s.link_page(mut v) } else if s.forbidden { s.forbidden_page(mut v) } else if s.profile { s.profile_page(mut v) } else if s.admin.open { s.admin_page(mut v) } else { s.browse(mut v) }
+}
+
+fn fade(mut v: ui.View<Msg>, key: str, h: f32, from: f32, to: f32) {
+    v.rect(key, ui.Box { h: .Fixed(h), style: v.style(ui.Style { gradient: .Some(ui.Gradient { from: black(from), to: black(to), vertical: true }) }) })
+}
+
+fn sheet_width(w: f32) -> f32 { if w < 640.0 { w } else if w < 1024.0 { 328.0 } else { 400.0 } }
+
+fn Player.draw(p: Player, mut v: ui.View<Msg>, s: App, w: f32, h: f32) {
+    v.stack("player", FILL) { mut v =>
+        v.key(.Escape, ui.Mods {}, .Back)
+        // A control with the keyboard takes these itself.
+        if s.at.is_none() { v.key(.Space, ui.Mods {}, .Press); v.key(.Enter, ui.Mods {}, .Press) }
+        if p.panel is .None {
+            for key in [ui.KeyIn.Left, ui.KeyIn.Right, ui.KeyIn.Up, ui.KeyIn.Down] { v.key(key, ui.Mods {}, .Arrow(key)) }
+        } else if p.panel is .Some(.Episodes) && s.lib.locate(p.rel) is .Some(at) {
+            v.key(.Left, ui.Mods {}, .Tab(if p.tab > 0 { p.tab - 1 } else { 0 }))
+            v.key(.Right, ui.Mods {}, .Tab(std.num.min(p.tab + 1, s.lib.shows[at.0].seasons.len() - 1)))
+        }
+        v.key(.Char { ch: 'f' }, ui.Mods {}, .Fullscreen)
+        v.key(.Char { ch: 'm' }, ui.Mods {}, .Mute)
+        v.rect("scrim", ui.Box { w: .Fill, h: .Fill, style: v.style(ui.Style { bg: .Some(ui.Color.clear()), hover_bg: .Some(ui.Color.clear()), pressed_bg: .Some(ui.Color.clear()), tab_stop: .Skip }) })
+        v.on_click(.Scrim)
+        v.decorative()
+        let open = p.panel is .Some(_) || s.party.open
+        let guest = s.party.following()
+        let room = if open { w - sheet_width(w) } else { w }
+        let shows = p.visible || open
+        if shows && room >= 310.0 {
+            v.col("shade", ui.Box { w: .Fixed(room), h: .Fill }) { mut v =>
+                if open {
+                    fade(mut v, "top", h * 0.35, 0.65, 0.08)
+                    fade(mut v, "middle", h * 0.3, 0.08, 0.08)
+                    fade(mut v, "bottom", h * 0.35, 0.08, 0.72)
+                } else {
+                    fade(mut v, "top", h * 0.32, 0.78, 0.22)
+                    fade(mut v, "middle", h * 0.26, 0.22, 0.22)
+                    fade(mut v, "bottom", h * 0.42, 0.22, 0.9)
+                }
+            }
+        }
+        if !open && !p.caption.is_empty() { p.subtitles(mut v, w, h - s.safe.bottom) }
+        if shows && room >= 310.0 {
+            p.top(mut v, s, room)
+            if open { v.describe(ui.DISABLED, "") }
+            if p.error.is_empty() { if !guest { p.center(mut v, room, h); if open { v.describe(ui.DISABLED, "") } } else if !open && p.follow_play && !p.playing && !p.buffering { start_here(mut v) }; p.bottom(mut v, s, room); if open { v.describe(ui.DISABLED, "") } } else { p.failed(mut v) }
+        } else if !open && !p.playing && !guest { p.center(mut v, w, h) } else if !open && p.buffering {
+            v.col("wait", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v => spinner(mut v, 44.0) }
+        }
+        if p.panel is .Some(panel) && !s.party.open { p.sheet(mut v, s, panel, w) }
+        s.overlays(mut v)
+    }
+}
+
+/// For a follower whose browser would not start the video by itself.
+fn start_here(mut v: ui.View<Msg>) {
+    v.col("here", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v =>
+        press(mut v, "enable", "Start playback", .Hug, 44.0, 22.0, .Some(white(1.0)), .StartFollowing) { mut v => words(mut v, "label", "Start playback", 15.0, 1, black(1.0)) }
+    }
+}
+
+fn Player.top(p: Player, mut v: ui.View<Msg>, s: App, w: f32) {
+    let wide = w >= 640.0
+    v.row("top", ui.Box { w: .Fixed(w), align: .Center, gap: 8.0, pad: ui.Insets { left: s.safe.left + (if wide { 22.0 } else { 6.0 }), top: s.safe.top + (if wide { 24.0 } else { 14.0 }), right: 16.0 + (if w == s.w { s.safe.right } else { 0.0 }), bottom: 0.0 } }) { mut v =>
+        press(mut v, "back", "Back", .Fixed(44.0), 44.0, 0.0, .None, .Back) { mut v => glyph(mut v, LEFT, 22.0, white(1.0)) }
+        v.col("title", ui.Box { gap: 2.0 }) { mut v =>
+            words(mut v, "name", p.title, if w >= 940.0 { 22.0 } else { 18.0 }, HEADING, white(1.0))
+            if !p.detail.is_empty() { words(mut v, "detail", p.detail, 14.0, 1, white(0.86)) }
+            if s.saves.failed { words(mut v, "unsaved", "Progress couldn’t be saved", 13.0, 1, rgb(AMBER)) }
+        }
+        if !p.sample { v.spacer("gap", .Fill, .Fixed(1.0)); s.party_button(mut v, w >= 840.0) }
+    }
+}
+
+fn jump(mut v: ui.View<Msg>, seconds: f64, size: f32) {
+    let back = seconds < 0.0
+    let d: f32 = if size < 60.0 { 36.0 } else { 44.0 }
+    press(mut v, if back { "rewind" } else { "forward" }, if back { "Back 10 seconds" } else { "Forward 10 seconds" }, .Fixed(size), size, 0.0, .None, .Skip(seconds)) { mut v =>
+        v.stack("mark", ui.Box.fixed(d, d)) { mut v =>
+            glyph(mut v, if back { REWIND } else { FORWARD }, d, white(1.0))
+            v.col("middle", ui.Box { h: .Fill, justify: .Center, pad: ui.Insets { left: 0.0, top: 2.0, right: 0.0, bottom: 0.0 } }) { mut v =>
+                v.text_box("ten", "10", .Fixed(d), .Fixed(20.0), v.style(ui.Style { font: aligned_font(if size < 60.0 { 12.0 } else { 14.0 }, 3, .Center), color: .Some(white(1.0)) }))
+            }
+        }
+    }
+}
+
+fn Player.center(p: Player, mut v: ui.View<Msg>, w: f32, h: f32) {
+    let small = w < 700.0 || h < 450.0
+    let size: f32 = if small { 54.0 } else { 66.0 }
+    v.row("center", ui.Box { w: .Fixed(w), h: .Fill, align: .Center, justify: .Center, gap: if small { 32.0 } else { 62.0 } }) { mut v =>
+        jump(mut v, -10.0, size)
+        press(mut v, "play", if p.playing { "Pause" } else { "Play" }, .Fixed(size + 10.0), size + 10.0, 0.0, .None, .Toggle) { mut v =>
+            if p.buffering { spinner(mut v, size * 0.65) } else { play_mark(mut v, size * 0.79, p.playing) }
+        }
+        jump(mut v, 10.0, size)
+    }
+}
+
+fn action(mut v: ui.View<Msg>, key: str, label: str, path: str, wide: bool, msg: Msg) {
+    press(mut v, key, label, if wide { .Hug } else { .Fixed(44.0) }, 44.0, if wide { 13.0 } else { 0.0 }, .None, msg) { mut v =>
+        glyph(mut v, path, 22.0, white(1.0))
+        if wide { words(mut v, "label", label, 15.0, 1, white(1.0)) }
+    }
+}
+
+/// Lets the keyboard stop on a slider. The slider lies over it and keeps the pointer.
+fn under_slider(mut v: ui.View<Msg>, w: f32, less: Msg, more: Msg) {
+    v.rect("focus", ui.Box { w: .Fixed(w), h: .Fixed(24.0), style: v.style(ui.Style { radius: 12.0, focus_ink: .Some(rgb(PINK)) }) })
+    v.on_click(.Tick)
+    v.on_key(.Left, ui.Mods {}, less.clone())
+    v.on_key(.Right, ui.Mods {}, more.clone())
+    v.decorative()
+}
+
+fn Player.bottom(p: Player, mut v: ui.View<Msg>, s: App, w: f32) {
+    let pad: f32 = if w >= 640.0 { 32.0 } else { 16.0 }
+    let right = if w == s.w { s.safe.right } else { 0.0 }
+    let inner = w - pad * 2.0 - s.safe.left - right
+    let time = p.scrub ?? p.position
+    let guest = s.party.following()
+    let loud = !p.muted && p.volume > 0.0
+    let look = nako.ui.Slider { track: .Some(white(0.32)), fill: .Some(rgb(PINK)), knob: .Some(white(1.0)), edge: .Some(ui.Color.clear()) }
+    v.col("bottom", ui.Box { w: .Fixed(w), h: .Fill, justify: .End, pad: ui.Insets { left: pad + s.safe.left, top: 0.0, right: pad + right, bottom: s.safe.bottom + (if w >= 640.0 { 20.0 } else { 10.0 }) } }) { mut v =>
+        if !p.sample && p.panel is .None && !s.party.open && !guest {
+            v.row("skip", ui.Box { justify: .End, pad: ui.Insets { left: 0.0, top: 0.0, right: 0.0, bottom: 6.0 } }) { mut v =>
+                press(mut v, "intro", "Skip intro", .Hug, 36.0, 16.0, .Some(white(1.0)), .Skip(85.0)) { mut v => words(mut v, "label", "Skip intro", 14.0, 2, black(1.0)) }
+            }
+        }
+        let long = p.duration >= 3600.0
+        let side: f32 = if long { 58.0 } else { 42.0 }
+        v.row("timeline", ui.Box { h: .Fixed(36.0), align: .Center, gap: 13.0 }) { mut v =>
+            let room = std.num.max(20.0, inner - side * 2.0 - 26.0)
+            let digits = v.style(ui.Style { font: sized_font(14.0, 1), color: .Some(white(0.86)) })
+            v.text_box("now", clock(time), .Fixed(side), .Fixed(20.0), digits)
+            v.stack("track", ui.Box { w: .Hug, h: .Fixed(24.0) }) { mut v =>
+            under_slider(mut v, room, .Skip(-10.0), .Skip(10.0))
+            nako.ui.slider(mut v, "seek", "Playback position", room, (time / p.length()).to_f32(), look) { part, done => Msg.Scrub { part, done } }
+            }
+            v.text_box("all", clock(p.duration), .Fixed(side), .Fixed(20.0), digits)
+        }
+        v.row("controls", ui.Box { align: .Center }) { mut v =>
+            if !p.sample && !guest { action(mut v, "episodes", "Episodes", EPISODES, w >= 660.0, .Show(.Episodes)) }
+            action(mut v, "tracks", "Audio & subtitles", CC, w >= 660.0, .Show(.Tracks))
+            v.spacer("gap", .Fill, .Fixed(1.0))
+            if !guest { press(mut v, "speed", "Playback speed", .Hug, 44.0, 10.0, .None, .Show(.Speed)) { mut v => words(mut v, "label", rate_name(p.rate), 15.0, 1, white(1.0)) } }
+            action(mut v, "volume", if loud { "Mute" } else { "Unmute" }, if loud { VOLUME } else { MUTED }, false, .Mute)
+            if w >= 840.0 {
+                let level = if loud { p.volume.to_f32() } else { 0.0 }
+                v.stack("loudness", ui.Box { w: .Hug, h: .Fixed(24.0) }) { mut v =>
+                    under_slider(mut v, 96.0, .Loud(std.num.max(level - 0.05, 0.0)), .Loud(std.num.min(level + 0.05, 1.0)))
+                    nako.ui.slider(mut v, "level", "Volume", 96.0, level, look) { part, _ => Msg.Loud(part) }
+                }
+            }
+            if !guest && s.lib.locate(p.rel) is .Some(at) && at.1 + 1 < s.lib.shows[at.0].episodes.len() { action(mut v, "next", "Next episode", NEXT, w >= 840.0, .Play { rel: s.lib.shows[at.0].episodes[at.1 + 1].rel.clone() }) }
+            action(mut v, "fullscreen", if p.fullscreen { "Exit fullscreen" } else { "Fullscreen" }, if p.fullscreen { EXIT } else { FULL }, false, .Fullscreen)
+        }
+    }
+}
+
+/// Breaks a caption into lines that fit, keeping the ones it came with.
+fn caption_lines(text: str, wide: (str) -> f32, room: f32) -> Vec<str> {
+    let out: Vec<str> = []
+    for given in text.split("\n") {
+        let line = ""
+        for whole in given.split(" ") {
+            let word = whole.clone()
+            // A word too long for a line, such as a link, breaks wherever it has to.
+            while wide(word) > room && word.next_grapheme(0) < word.len() {
+                if !line.is_empty() { out.push(line); line = "" }
+                let at = word.next_grapheme(0)
+                while word.next_grapheme(at) <= word.len() && at < word.len() && wide(word[0..word.next_grapheme(at)].clone()) <= room { at = word.next_grapheme(at) }
+                out.push(word[0..at].clone())
+                word = word[at..word.len()].clone()
+            }
+            let longer = if line.is_empty() { word.clone() } else { "$line $word" }
+            if !line.is_empty() && wide(longer) > room { out.push(line); line = word.clone() } else { line = longer }
+        }
+        if !line.is_empty() { out.push(line) }
+    }
+    out
+}
+
+fn Player.subtitles(p: Player, mut v: ui.View<Msg>, w: f32, h: f32) {
+    let size = std.num.clamp(w * 0.025, 17.0, 38.0)
+    let low: f32 = if p.visible { if h < 455.0 { 90.0 } else { 153.0 } } else { std.num.max(h * 0.065, 20.0) }
+    let font = aligned_font(size, 2, .Center)
+    let lines = caption_lines(p.caption, { line => v.measure_text(line, font) }, w * 0.88)
+    let tall = size * 1.3
+    let top = h - low - tall * lines.len().to_f32()
+    v.stack("captions", FILL) { mut v =>
+        for i in 0..lines.len() {
+            let y = top + tall * i.to_f32()
+            for (dx, dy, a) in [(-1.0f32, -1.0f32, 0.8f32), (1.0f32, -1.0f32, 0.8f32), (-1.0f32, 1.0f32, 0.8f32), (1.0f32, 1.0f32, 0.8f32), (0.0f32, 2.5f32, 0.45f32)] {
+                let _ = v.paint_text(lines[i], ui.PaintText { at: ui.Rect.new(dx, y + dy, w, tall), color: black(a), font })
+            }
+            let _ = v.paint_text(lines[i], ui.PaintText { at: ui.Rect.new(0.0, y, w, tall), color: white(1.0), font })
+        }
+    }
+}
+
+fn Player.failed(p: Player, mut v: ui.View<Msg>) {
+    v.col("failed", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center, gap: 16.0, pad: ui.Insets.xy(24.0, 0.0) }) { mut v =>
+        words(mut v, "why", p.error, 16.0, 1, white(1.0))
+        press(mut v, "retry", "Try again", .Hug, 44.0, 22.0, .Some(rgb(PINK)), .Retry) { mut v => words(mut v, "label", "Try again", 15.0, 1, white(1.0)) }
+    }
+}
+
+fn choice(mut v: ui.View<Msg>, i: u64, label: str, picked: bool, msg: Msg) {
+    let look = v.style(ui.Style { focus_ink: .Some(rgb(PINK)), radius: 7.0, hover_bg: .Some(white(0.12)), pressed_bg: .Some(white(0.22)), pad: ui.Insets.xy(10.0, 0.0) })
+    v.row_at("choice", i, ui.Box { h: .Fixed(44.0), align: .Center, gap: 10.0, style: look }) { mut v =>
+        // First, so they land on the row and not on what is in it.
+        v.on_click(msg.clone())
+        v.describe(ui.SELECTABLE | (if picked { ui.SELECTED } else { 0 }), label)
+        words(mut v, "label", label, 15.0, 1, white(1.0))
+        v.spacer("gap", .Fill, .Fixed(1.0))
+        if picked { glyph(mut v, CHECK, 18.0, rgb(PINK)) }
+    }
+}
+
+fn heading(mut v: ui.View<Msg>, key: str, text: str) {
+    v.row(key, ui.Box { pad: ui.Insets.all(10.0) }) { mut v => words(mut v, "text", text, 18.0, HEADING, white(1.0)) }
+}
+
+fn Player.sheet(p: Player, mut v: ui.View<Msg>, s: App, panel: Panel, w: f32) {
+    let wide = sheet_width(w)
+    let left = if wide == w { s.safe.left } else { 0.0 }
+    let inner = wide - left - s.safe.right
+    v.row("side", ui.Box { w: .Fill, h: .Fill, justify: .End }) { mut v =>
+        let look = v.style(ui.Style { bg: .Some(black(if s.phone { 0.92 } else { 0.5 })), pad: pads(14.0 + left, 12.0 + s.safe.top, 14.0 + s.safe.right, 12.0 + s.safe.bottom) })
+        v.col("sheet", ui.Box { w: .Fixed(wide), h: .Fill, style: look }) { mut v =>
+            v.row("head", ui.Box { align: .Center, pad: ui.Insets { left: 10.0, top: 0.0, right: 0.0, bottom: 12.0 } }) { mut v =>
+                words(mut v, "title", match panel { .Episodes => "Episodes", .Tracks => "Audio & subtitles", .Speed => "Playback speed" }, 22.0, HEADING, white(1.0))
+                v.spacer("gap", .Fill, .Fixed(1.0))
+                press(mut v, "close", "Close", .Fixed(44.0), 44.0, 0.0, .None, .Close) { mut v => glyph(mut v, CROSS, 22.0, white(1.0)) }
+            }
+            if panel is .Episodes { s.season_tabs(mut v, p, inner - 28.0) }
+            // Each season keeps its own place in the list.
+            v.scroll(if panel is .Episodes { "season${p.tab}" } else { "choices" }, ui.Box { h: .Fill, pad: ui.Insets.all(4.0) }) { mut v =>
+                if panel is .Speed { for i in 0..RATES.len() { choice(mut v, i, rate_name(RATES[i]), p.rate == RATES[i], .Rate(RATES[i])) } } else if panel is .Episodes { s.panel_episodes(mut v, p, w, inner - 36.0) } else {
+                    heading(mut v, "audio", "Audio")
+                    let voice = p.tracks.voice()
+                    let n = p.tracks.voices.len()
+                    if n == 0 { v.row("default", ui.Box { pad: ui.Insets.all(10.0) }) { mut v => words(mut v, "label", "Default", 15.0, 1, white(1.0)) } }
+                    for i in 0..n { let t = p.tracks.voices[i]; choice(mut v, i, t.label, voice == .Some(t.index), .Voice(t.index)) }
+                    heading(mut v, "subs", "Subtitles")
+                    choice(mut v, n, "Off", p.tracks.subtitle is .None, .Caption(.None))
+                    for i in 0..p.tracks.captions.len() { let t = p.tracks.captions[i]; choice(mut v, n + i + 1, t.label, p.tracks.subtitle == .Some(t.index), .Caption(.Some(t.index))) }
+                    if p.tracks.failed { v.col("trouble", ui.Box { pad: ui.Insets.all(10.0) }) { mut v => paragraph(mut v, "text", "Some track settings are unavailable.", 14.0, 1, white(1.0), inner - 56.0, 20.0, 0) } }
+                }
+            }
+        }
+    }
+}
+
+fn App.season_tabs(s: App, mut v: ui.View<Msg>, p: Player, w: f32) {
+    let .Some(at) = s.lib.locate(p.rel) else { return }
+    let show = s.lib.shows[at.0]
+    if show.seasons.len() < 2 { return }
+    v.scroll("tabs", ui.Box { w: .Fixed(w), h: .Fixed(44.0), style: v.style(ui.Style { scroll_x: true }) }) { mut v =>
+        v.row("items", ui.Box { w: .Hug, h: .Fixed(44.0), gap: 8.0, align: .Center, pad: ui.Insets.xy(6.0, 0.0) }) { mut v =>
+            for i in 0..show.seasons.len() {
+                let font = sized_font(14.0, 1)
+                let name = lines(mut v, show.seasons[i].title, font, 190.0, 1)
+                let wide = v.measure_text(name[0], font) + 2.0
+                area(mut v, show.seasons[i].key, show.seasons[i].title, ui.Box { w: .Hug, h: .Fixed(36.0), align: .Center, pad: ui.Insets.xy(10.0, 0.0) }, 8.0, .None, .Tab(i)) { mut v =>
+                    v.col("tab", ui.Box { w: .Fixed(wide), gap: 6.0 }) { mut v =>
+                        words(mut v, "label", name[0], 14.0, 1, white(1.0))
+                        v.rect("line", ui.Box { w: .Fixed(wide), h: .Fixed(2.0), style: v.style(ui.Style { bg: .Some(if i == p.tab { rgb(PINK) } else { ui.Color.clear() }), radius: 1.0 }) })
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// The picked season's episodes. The one playing only closes the panel.
+fn App.panel_episodes(s: App, mut v: ui.View<Msg>, p: Player, window: f32, w: f32) {
+    let .Some(at) = s.lib.locate(p.rel) else { return }
+    let show = s.lib.shows[at.0]
+    let still = panel_still(window)
+    let tall = still * 0.5625
+    let room = w - still - 28.0
+    for i in show.seasons[p.tab].from..show.seasons[p.tab].to {
+        let e = show.episodes[i]
+        let name = if e.code.is_empty() { e.name.clone() } else { "${e.code} · ${e.name}" }
+        let here = i == at.1
+        area(mut v, e.rel, name, ui.Box { w: .Fixed(w), h: .Fixed(tall + 16.0), align: .Center, gap: 12.0, pad: ui.Insets.all(8.0) }, 10.0, if here { .Some(white(0.15)) } else { .None }, if here { Msg.Close } else { Msg.Play { rel: e.rel.clone() } }) { mut v =>
+            v.stack("still", ui.Box.fixed(still, tall)) { mut v => s.picture(mut v, panel_art(e, window), still, tall, 6.0) }
+            v.col("info", ui.Box { w: .Fixed(room), gap: 6.0 }) { mut v =>
+                paragraph(mut v, "name", name, 15.0, 1, white(1.0), room, 19.0, 2)
+                if s.lib.saved(e.rel) is .Some(own) && own.duration > 0.0 { bar(mut v, "seen", 90.0, (own.position / own.duration).to_f32()) }
+            }
+        }
+    }
+}

@@ -1,0 +1,126 @@
+/// The player's own rules for arrows, which a TV remote and a keyboard share. Other pages go to the nearest control.
+namespace nanime
+
+fn spot_id(name: str) -> ui.Id {
+    let at = ui.key("player")
+    match name {
+        "back" | "party" => at.child("top").child(name).child("hit")
+        "rewind" | "play" | "forward" => at.child("center").child(name).child("hit")
+        "intro" => at.child("bottom").child("skip").child(name).child("hit")
+        "timeline" => at.child("bottom").child("timeline").child("track").child("focus")
+        "level" => at.child("bottom").child("controls").child("loudness").child("focus")
+        "retry" => at.child("failed").child(name).child("hit")
+        "enable" => at.child("here").child(name).child("hit")
+        "close" => at.child("side").child("sheet").child("head").child(name).child("hit")
+        _ => at.child("bottom").child("controls").child(name).child("hit")
+    }
+}
+
+const SPOTS: [str; 17] = ["back", "party", "rewind", "play", "forward", "intro", "timeline", "level", "retry", "enable", "close", "episodes", "tracks", "speed", "volume", "next", "fullscreen"]
+
+fn spot_named(id: ui.Id) -> str {
+    if id.is_none() { return "" }
+    for name in SPOTS { if spot_id(name) == id { return name.clone() } }
+    ""
+}
+
+/// What changes where an arrow goes.
+@derive(Copy)
+struct Reach { guest: bool = false, sample: bool = false, waiting: bool = false, more: bool = false }
+
+/// Where an arrow goes from `here`.
+fn arrow_spot(here: str, key: ui.KeyIn, r: Reach) -> str {
+    let middle = here == "rewind" || here == "play" || here == "forward"
+    match key {
+        .Up => {
+            if here == "party" || r.guest { return "party" }
+            if here == "back" || middle { return "back" }
+            if here == "intro" || (here == "timeline" && r.sample) { return "play" }
+            if here == "timeline" { "intro" } else { "timeline" }
+        }
+        .Down => {
+            let top = here == "party" || here == "back"
+            if r.guest { return if top && r.waiting { "enable" } else { "tracks" } }
+            if top { return "play" }
+            if middle { return if r.sample { "timeline" } else { "intro" } }
+            if here == "intro" { "timeline" } else if r.sample { "tracks" } else { "episodes" }
+        }
+        _ => {
+            let row: Vec<str> = if here == "back" || here == "party" { if r.sample { ["back"] } else { ["back", "party"] } }
+                else if r.guest { ["tracks", "volume", "fullscreen"] }
+                else if middle { ["rewind", "play", "forward"] }
+                else { ["episodes", "tracks", "speed", "volume", "next", "fullscreen"] }
+            let kept = [one.clone() for one in row if (one != "next" || r.more) && (one != "episodes" || !r.sample)]
+            for i in 0..kept.len() {
+                if kept[i] != here { continue }
+                return kept[if key is .Left { if i > 0 { i - 1 } else { 0 } } else { std.num.min(i + 1, kept.len() - 1) }].clone()
+            }
+            here.clone()
+        }
+    }
+}
+
+fn App.more_after(s: App, p: Player) -> bool { if s.lib.locate(p.rel) is .Some(at) { at.1 + 1 < s.lib.shows[at.0].episodes.len() } else { false } }
+
+fn App.player_arrow(mut s: App, key: ui.KeyIn) {
+    let .Some(p) = s.player.clone() else { return }
+    p.wake(s.now)
+    let guest = s.party.following()
+    let here = spot_named(s.at)
+    let reach = Reach { guest, sample: p.sample, waiting: p.follow_play && !p.playing && !p.buffering, more: s.more_after(p) }
+    let broken = !p.error.is_empty()
+    s.player = .Some(move p)
+    if broken { s.landing = .Some(spot_id(if here == "retry" { "back" } else { "retry" })); return }
+    if here.is_empty() {
+        if !guest && key is .Left { s.on(.Skip(-10.0)); return }
+        if !guest && key is .Right { s.on(.Skip(10.0)); return }
+        s.landing = .Some(spot_id(if guest { "party" } else { "play" }))
+        return
+    }
+    s.landing = .Some(spot_id(arrow_spot(here, key, reach)))
+}
+
+/// Enter or Space while no control has the keyboard.
+fn App.player_enter(mut s: App) {
+    let .Some(p) = s.player else { return }
+    s.on(if s.party.following() { Msg.StartFollowing } else if p.error.is_empty() { Msg.Toggle } else { Msg.Retry })
+}
+
+/// Starts a panel at what is picked now, for whoever got there without touching it.
+fn App.land_in_panel(mut s: App) {
+    if s.at.is_none() { return }
+    let .Some(p) = s.player else { return }
+    let sheet = ui.key("player").child("side").child("sheet")
+    let .Some(panel) = p.panel else { return }
+    match panel {
+        .Speed => { let now: u64 = 0; for i in 0..RATES.len() { if RATES[i] == p.rate { now = i } }; s.landing = .Some(sheet.child("choices").child("choice").index(now)) }
+        .Tracks => s.landing = .Some(sheet.child("choices").child("choice").index(0))
+        .Episodes => {
+            let .Some(at) = s.lib.locate(p.rel) else { return }
+            let show = s.lib.shows[at.0]
+            let season = show.seasons[p.tab]
+            let i = if at.1 >= season.from && at.1 < season.to { at.1 } else { season.from }
+            s.landing = .Some(sheet.child("season${p.tab}").child(show.episodes[i].rel).child("hit"))
+        }
+    }
+}
+
+/// A remote's or headset's own play buttons.
+fn App.media_key(mut s: App, what: str) {
+    let .Some(p) = s.player.clone() else { return }
+    if s.party.following() { return }
+    match what {
+        "stop" => { s.close_player(); return }
+        "rewind" => s.on(.Skip(-10.0))
+        "forward" => s.on(.Skip(10.0))
+        "toggle" => s.on(.Toggle)
+        "play" => if !p.playing { s.on(.Toggle) }
+        "pause" => if p.playing { s.on(.Toggle) }
+        "next" | "previous" => if s.lib.locate(p.rel) is .Some(at) {
+            let all = s.lib.shows[at.0].episodes
+            if what == "next" && at.1 + 1 < all.len() { let rel = all[at.1 + 1].rel.clone(); s.on(.Play { rel }) }
+            else if what == "previous" && at.1 > 0 { let rel = all[at.1 - 1].rel.clone(); s.on(.Play { rel }) }
+        }
+        _ => {}
+    }
+}

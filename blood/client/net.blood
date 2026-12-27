@@ -1,0 +1,151 @@
+/// Requests to the server. The host sends each one and hands its reply back by id.
+namespace nanime
+
+@derive(std.Json)
+struct Http { op: str = "http", id: u32, method: str, path: str, body: Option<str> }
+
+/// What a reply is for. `player` is the player that asked, so a late one is dropped.
+enum Want { Scans { visit: u32, revision: u32 }, VideoTracks { visit: u32, revision: u32, key: str }, Scanned { visit: u32, paths: Vec<str> }, VideoDone { visit: u32, said: str }, FileDone { visit: u32 }, Reindexed, Find { visit: u32, what: Quest }, MediaDone { visit: u32, magnet: str }, Jobs { visit: u32 }, Account { visit: u32, step: Step }, Matches { ticket: u32 }, Matched { key: str }, Admin { visit: u32, part: Part }, Chore { visit: u32, job: Job }, Marked, Tracked, Listed { id: i64, revision: u64, done: Option<Finished> }, ListKept { id: i64, revision: u64 }, Scored { id: i64 }, PartyMade { ticket: Ticket }, PartyState { ticket: u32 }, PartyShared { ticket: u32, generation: u64 }, PartyOrdered { connection: str, end: bool }, PartyLeft, Language, Link, Unlinked, Events, Undone, Reread, LoggedOut, Found { ticket: u32, code: str }, Approved { ticket: u32 }, Catalog { ticket: u32 }, Watched { ticket: u32 }, Entries, Metadata, Progress, Dismissed, Info { player: u32 }, Voices { player: u32 }, Captions { player: u32 }, Choices { player: u32 }, Saved { player: u32 }, Me, AniList, SignedIn { setup: bool }, Device, Polled }
+
+struct Asked { id: u32, want: Want }
+
+@derive(std.Json)
+struct MediaInfo { duration: Option<f64> }
+
+@derive(std.Json)
+struct TrackRow { index: i32, label: str, language: str, isDefault: bool = false }
+
+/// Escapes text for a query, leaving only what never needs it.
+fn escaped(text: str) -> str {
+    let out = ""
+    for b in std.bytes.of_str(text) {
+        let plain = b >= 'a' && b <= 'z' || b >= 'A' && b <= 'Z' || b >= '0' && b <= '9' || b == '-' || b == '_' || b == '.' || b == '~'
+        if plain { out.push(std.text.from_scalar(b.to_u32())) } else { out.push("%${std.enc.hex_str_in([b], .Upper)}") }
+    }
+    out
+}
+
+fn App.ask(mut s: App, method: str, path: str, body: Option<str>, move want: Want) {
+    s.next_id += 1
+    s.asked.push(Asked { id: s.next_id, want: move want })
+    put(Http { id: s.next_id, method: method.clone(), path: path.clone(), body: body.clone() }, mut s.out)
+}
+
+fn read_tracks(body: [u8], mut failed: bool) -> Vec<Track> {
+    let rows = std.json.decode_bytes<Vec<TrackRow>>(body) catch { std.json.Bad { .. } => { failed = true; return [] } }
+    [Track { index: r.index, label: r.label.clone(), language: r.language.clone(), is_default: r.isDefault } for r in rows]
+}
+
+pub fn App.reply(mut s: App, id: u32, status: u32, body: [u8]) {
+    let at: Option<u64> = .None
+    for i in 0..s.asked.len() { if s.asked[i].id == id { at = .Some(i) } }
+    let .Some(i) = at else { return }
+    let want = s.asked[i].want.clone()
+    let _ = try s.asked.remove(i)
+    match want {
+        .Entries | .Metadata | .Progress => s.library_in(want, status, body)
+        .Dismissed => {
+            let got: Option<Progress> = if status == 200 { try std.json.decode_bytes<Progress>(body) } else { .None }
+            if got is .Some(p) { s.lib.apply(p) } else { s.lib.dismiss_failed = true }
+        }
+        .Me | .AniList | .SignedIn { .. } | .Device | .Polled => s.auth_in(want, status, body)
+        .MediaDone { visit, magnet } => s.media_done(visit, magnet, status, body)
+        .Find { visit, what } => s.find_in(visit, what, status, body)
+        .FileDone { visit } => s.file_done(visit, status, body)
+        .Reindexed => s.lib.stale = true
+        .Scans { visit, revision } => s.scans_in(visit, revision, status, body)
+        .VideoTracks { visit, revision, key } => s.video_tracks_in(visit, revision, key, status, body)
+        .Scanned { visit, paths } => s.scanned(visit, paths, status, body)
+        .VideoDone { visit, said } => s.video_done(visit, said, status, body)
+        .Jobs { visit } => s.jobs_in(visit, status, body)
+        .Account { visit, step } => s.account_done(visit, step, status, body)
+        .Matches { ticket } => s.matches_in(ticket, status, body)
+        .Matched { key } => s.matched(key, status, body)
+        .Admin { visit, part } => s.admin_in(visit, part, status, body)
+        .Chore { visit, job } => s.job_in(visit, job, status, body)
+        .Marked => s.marked(status, body)
+        .Tracked | .Listed { .. } | .ListKept { .. } | .Scored { .. } => s.tracker_in(want, status, body)
+        .PartyMade { ticket } => s.party_made(ticket, status, body)
+        .PartyState { ticket } => s.party_state(ticket, status, body)
+        .PartyShared { ticket, generation } => s.shared(ticket, generation, status)
+        .PartyOrdered { connection, end } => s.ordered(connection, end, status)
+        .PartyLeft => {}
+        .Language | .Link | .Unlinked | .Events | .Undone | .Reread | .LoggedOut => s.account_in(want, status, body)
+        .Found { ticket, code } => s.found_device(ticket, code, status, body)
+        .Approved { ticket } => if s.account.device.ticket == ticket { s.account.device = if status == 204 { DeviceForm { approved: true } } else { DeviceForm { error: device_trouble(status) } } }
+        .Catalog { ticket } => s.catalog_in(ticket, status, body)
+        .Watched { ticket } => s.mark_in(ticket, status, body)
+        .Info { player } => if status == 200 && s.player is .Some(p) && p.episode == player {
+            let info = std.json.decode_bytes<MediaInfo>(body) catch { std.json.Bad { .. } => return }
+            let next = p.clone()
+            next.duration = std.num.max(next.duration, info.duration ?? 0.0)
+            s.player = .Some(move next)
+        }
+        .Voices { player } => s.tracks_in(player, 0, status, body)
+        .Captions { player } => s.tracks_in(player, 1, status, body)
+        .Choices { player } => s.tracks_in(player, 2, status, body)
+        .Saved { player } => if status != 200 && s.player is .Some(p) && p.episode == player { let next = p.clone(); next.tracks.failed = true; s.player = .Some(move next) }
+    }
+}
+
+/// Opens the player and asks for everything it needs before it can play.
+fn App.start(mut s: App, move p: Player) {
+    s.stop_watching()
+    s.next_id += 1
+    let id = s.next_id
+    p.id = id
+    p.episode = id
+    p.active_at = s.now
+    if s.lib.saved(p.rel) is .Some(own) { p.duration = own.duration; if !own.completed && own.position > 30.0 { p.position = own.position } }
+    if s.player is .Some(old) { p.rate = old.rate; p.volume = old.volume; p.muted = old.muted }
+    let rel = p.rel.clone()
+    s.orders.push(.Clear(id))
+    s.player = .Some(move p)
+    let query = "path=${escaped(rel)}"
+    s.ask("GET", "/api/media-info?$query", .None, .Info { player: id })
+    s.ask("GET", "/api/audio-tracks?$query", .None, .Voices { player: id })
+    s.ask("GET", "/api/subtitles?$query", .None, .Captions { player: id })
+    s.ask("GET", "/api/show-preferences", .None, .Choices { player: id })
+}
+
+/// Starts playing once the voices and saved choices are both here. Captions may come later.
+fn App.tracks_in(mut s: App, player: u32, kind: u8, status: u32, body: [u8]) {
+    let .Some(p) = s.player.clone() else { return }
+    if p.episode != player { return }
+    let failed = status != 200
+    match kind {
+        0 => { p.tracks.voices = read_tracks(body, mut failed); p.tracks.has_voices = true }
+        1 => { p.tracks.captions = read_tracks(body, mut failed); p.tracks.has_captions = true }
+        _ => { p.tracks.saved = saved_choice(body, p.show); p.tracks.has_saved = true }
+    }
+    if failed { p.tracks.failed = true }
+    if p.tracks.has_saved {
+        if p.tracks.has_captions && kind != 0 {
+            p.tracks.choose_caption()
+            p.tell(.Captions { id: p.id, track: named(p.tracks.subtitle) }, mut s.orders)
+        }
+        if p.tracks.has_voices && !p.opened {
+            p.tracks.choose_voice(s.language)
+            p.launch(s.now, !s.party.following() || p.follow_play, mut s.orders)
+        }
+    }
+    s.player = .Some(move p)
+}
+
+/// Remembers a voice or subtitle for the show.
+@derive(std.Json)
+struct Prefer { show: str, @std.Json(omit_empty) audio: Option<Choice> = .None, @std.Json(omit_empty) subtitle: Option<Choice> = .None }
+
+fn App.prefer(mut s: App, p: Player, choice: Prefer) {
+    if !p.sample && !p.show.is_empty() { s.ask("PUT", "/api/show-preferences", .Some(std.json.encode<Prefer>(choice)), .Saved { player: p.episode }) }
+}
+
+fn Player.keep_voice(p: Player, index: i32, mut s: App) {
+    for t in p.tracks.voices { if t.index == index { s.prefer(p, Prefer { show: p.show.clone(), audio: .Some(Choice { label: .Some(t.label.clone()), language: .Some(t.language.clone()) }) }) } }
+}
+
+fn Player.keep_caption(p: Player, index: Option<i32>, mut s: App) {
+    let own = Choice { mode: .Some("off") }
+    for t in p.tracks.captions { if index == .Some(t.index) { own = Choice { mode: .Some("track"), label: .Some(t.label.clone()), language: .Some(t.language.clone()) } } }
+    s.prefer(p, Prefer { show: p.show.clone(), subtitle: .Some(own) })
+}

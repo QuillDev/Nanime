@@ -1,0 +1,138 @@
+/// What the Android app adds: a server to choose, signing in from another phone, and Back.
+namespace nanime
+
+/// Room the bars, the notch and the keyboard take, in points.
+@derive(Copy, std.Json)
+pub struct Safe { pub top: f32 = 0.0, pub right: f32 = 0.0, pub bottom: f32 = 0.0, pub left: f32 = 0.0 }
+
+/// What the activity knows when it opens the app.
+@derive(std.Json) @std.Json(rename_all: "camelCase")
+struct AndroidInit { origin: Option<str>, has_session: bool, device_code: Option<str>, television: bool, seed: str }
+@derive(std.Json)
+struct Paired { origin: str, deviceCode: str, userCode: str, interval: f64 }
+/// One event from the activity. Only one of these is there.
+@derive(std.Json)
+struct PhoneNews { androidInit: Option<AndroidInit> = .None, insets: Option<Safe> = .None, back: Option<bool> = .None, deviceLink: Option<str> = .None, pairingReady: Option<str> = .None, pairingComplete: Option<Paired> = .None, pairingError: Option<str> = .None, media: Option<str> = .None }
+
+struct Pairing { code: Option<Qr> = .None }
+
+@derive(std.Json)
+struct Plain { op: str }
+@derive(std.Json)
+struct UseServer { op: str = "origin", url: str }
+
+pub fn App.phone_event(mut s: App, json: str) -> bool {
+    let news = std.json.decode<PhoneNews>(json) catch { std.json.Bad { .. } => return false }
+    if news.androidInit is .Some(one) { s.begin_phone(one); return true }
+    if news.insets is .Some(safe) { s.safe = safe; return true }
+    if news.back is .Some(_) { if !s.back() { s.plain("leave") }; return true }
+    if news.media is .Some(what) { s.media_key(what); return true }
+    if news.deviceLink is .Some(code) { s.link_from_outside(code); return true }
+    if news.pairingReady is .Some(url) { if s.user is .None && s.auth.pairing is .Some(_) { s.auth.pairing = .Some(Pairing { code: qr(url) }) }; return true }
+    if news.pairingComplete is .Some(p) {
+        if s.user is .Some(_) { return true }
+        s.set_origin(p.origin)
+        s.auth.pairing = .None
+        s.auth.pending = false
+        s.auth.error = ""
+        s.auth.link = .Some(Link { code: qr("${p.origin}/link?code=${p.userCode}"), next: s.now, codes: Codes { device_code: p.deviceCode.clone(), user_code: p.userCode.clone(), interval: p.interval } })
+        return true
+    }
+    if news.pairingError is .Some(why) {
+        if s.user is .Some(_) { s.close_player(); s.open_link(""); s.account.device.error = why.clone() } else { s.auth.pairing = .None; s.auth.error = why.clone() }
+        return true
+    }
+    false
+}
+
+fn App.plain(mut s: App, op: str) { put(Plain { op: op.clone() }, mut s.out) }
+fn App.set_origin(mut s: App, origin: str) { s.origin = origin.clone(); s.auth.server.set(origin) }
+
+fn App.begin_phone(mut s: App, one: AndroidInit) {
+    if s.phone {
+        // Another activity took over, and answers to the last one are lost.
+        let art = std.mem.replace(mut s.art, Art {})
+        art.pieces = [p.clone() for p in art.pieces if !p.image.is_none()]
+        s = App { w: s.w, h: s.h, now: s.now, next_id: s.next_id, safe: s.safe, art: move art }
+    }
+    s.phone = true
+    s.television = one.television
+    s.seed = one.seed.clone()
+    if one.origin is .Some(origin) { s.set_origin(origin) }
+    if one.device_code is .Some(code) { s.arrival = .Some(.Device { code: code.clone() }) }
+    if one.has_session { s.restore() } else { s.offer_code() }
+}
+
+/// A TV starts with the code, since typing on one is slow.
+fn App.offer_code(mut s: App) { if s.television && !(s.arrival is .Some(.Device { .. })) { s.device() } }
+
+fn App.link_from_outside(mut s: App, code: str) {
+    if s.user is .None { s.arrival = .Some(.Device { code: code.clone() }); return }
+    s.close_player()
+    s.open_link(code)
+}
+
+/// Whether the server said who is signed in. When it can't be reached the session is kept.
+fn App.phone_session(mut s: App, status: u32) {
+    if status == 200 || status == 401 || status == 403 { s.plain("clearSession"); s.offer_code() }
+    else { s.auth.error = "Could not reach your server. Check your connection." }
+}
+
+/// The server as `https://host:port`, or why it can't be one.
+fn server_origin(typed: str) -> Result<str, str> {
+    let raw = typed.trim().clone()
+    while raw.ends_with("/") { raw = raw[0..raw.len() - 1].clone() }
+    if raw.is_empty() { return .Err("Enter a server address like https://anime.example.com") }
+    if !raw.contains("://") { raw = "https://$raw" }
+    let at = raw.find("://") ?? 0
+    let scheme = std.text.lower(raw[0..at])
+    let host = std.text.lower(raw[at + 3..raw.len()])
+    if (scheme != "http" && scheme != "https") || host.is_empty() || host.contains(" ") { return .Err("Enter a server address like https://anime.example.com") }
+    for mark in ["/", "?", "#", "@", "\\"] { if host.contains(mark) { return .Err("Enter a server address without a path.") } }
+    let usual = if scheme == "https" { ":443" } else { ":80" }
+    if host.ends_with(usual) { host = host[0..host.len() - usual.len()].clone() }
+    .Ok("$scheme://$host")
+}
+
+/// Tells the activity which server to talk to. False leaves why in the form.
+fn App.use_server(mut s: App) -> bool {
+    if !s.phone { return true }
+    match server_origin(s.auth.server.value) {
+        .Ok(origin) => { s.set_origin(origin); put(UseServer { url: origin.clone() }, mut s.out); true }
+        .Err(why) => { s.auth.error = why.clone(); false }
+    }
+}
+
+fn App.stop_pairing(mut s: App) { if s.auth.pairing is .Some(_) { s.auth.pairing = .None; s.plain("stopPairing") } }
+
+/// Closes whatever is on top. False when there is nothing left to go back to.
+pub fn App.back(mut s: App) -> bool {
+    if s.tracker.prompt is .Some(_) { s.close_score(); return true }
+    if s.admin.picker is .Some(_) { s.admin.picker = .None; return true }
+    if s.lib.menu is .Some(_) { s.lib.menu = .None; return true }
+    if !s.admin.matcher.key.is_empty() { s.close_match(); return true }
+    if s.admin.editor.step is .Some(_) { s.close_editor(); return true }
+    if s.admin.bell { s.admin.bell = false; return true }
+    if s.admin.videos.ask is .Some(_) { s.close_video(); return true }
+    if s.admin.filer.act is .Some(_) { s.close_file(); return true }
+    if s.party.open { s.close_party(); return true }
+    if s.player is .Some(_) { s.on(.Back); return true }
+    if s.user is .None { return s.auth_back() }
+    if s.forbidden { s.forbidden = false; return true }
+    if s.linking is .Some(_) { s.close_link(); return true }
+    if s.profile { s.on(.ProfileBack); return true }
+    if s.admin.open {
+        if s.admin.media.removal is .Some(_) { s.keep_download() } else if s.admin.find.settings is .Some(_) { s.close_settings() } else { s.on(.AdminBack) }
+        return true
+    }
+    if s.lib.selected is .Some(_) { s.on(.Home); return true }
+    if s.lib.search { s.lib.leave_search(); return true }
+    false
+}
+
+fn App.auth_back(mut s: App) -> bool {
+    if !(s.auth.mode is .Login) { s.toggle_setup(); return true }
+    if s.auth.pairing is .Some(_) { s.stop_pairing(); return true }
+    if s.auth.link is .Some(_) { s.auth.link = .None; return true }
+    false
+}

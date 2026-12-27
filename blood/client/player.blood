@@ -1,0 +1,162 @@
+/// The player owns the episode's timeline. Hosts only see absolute times, never what is on screen.
+namespace nanime
+
+/// What the app calls an episode's video. Each host turns it into an address, with the session it needs.
+@derive(std.Json)
+struct Source { rel: str, sample: bool, direct: bool, audio: Option<i32> }
+
+/// What the player is asked to do, carried out after each turn.
+enum Reel { Open(nako.platform.StreamOpen), Clear(u32), Close(u32), Play { id: u32, on: bool }, Seek { id: u32, to: f64 }, Rate { id: u32, rate: f64 }, Volume { id: u32, level: f64 }, Captions { id: u32, track: Option<str> }, Fullscreen(u32) }
+
+/// Hands the player every waiting order.
+pub fn App.carry_out(mut s: App) needs { nako.native.Streaming } {
+    for one in s.orders {
+        match one {
+            .Open(what) => nako.native.open_stream(what)
+            .Clear(id) => nako.native.clear_stream(id)
+            .Close(id) => nako.native.close_stream(id)
+            .Play { id, on } => nako.native.play_stream(id, on)
+            .Seek { id, to } => nako.native.seek_stream(id, to)
+            .Rate { id, rate } => nako.native.stream_rate(id, rate)
+            .Volume { id, level } => nako.native.stream_volume(id, level)
+            .Captions { id, track } => nako.native.stream_captions(id, track)
+            .Fullscreen(id) => nako.native.stream_fullscreen(id)
+        }
+    }
+    s.orders.clear()
+}
+
+@derive(std.Json)
+struct Frost { op: str = "frost", fraction: f64 }
+
+/// How long the controls stay up after the last sign of life.
+const REST_MS: f64 = 3000.0
+/// How long a requested position outranks what the old segment still reports.
+const SEEK_MS: f64 = 5000.0
+
+pub struct Player {
+    pub id: u32
+    /// Stays the same when the episode is opened again with other settings.
+    pub episode: u32 = 0
+    /// The folder its saved choices belong to.
+    pub show: str = ""
+    pub rel: str = ""
+    pub title: str = ""
+    pub detail: str = ""
+    pub identity: Option<str> = .None
+    pub place: Option<Place> = .None
+    /// What AniList calls the season.
+    pub media_title: str = ""
+    /// When this stretch of watching began, and when it was last saved.
+    started: Option<f64> = .None
+    saved_at: Option<f64> = .None
+    pub sample: bool = false
+    pub direct: bool = false
+    pub tracks: Tracks = Tracks {}
+    pub opened: bool = false
+    pub playing: bool = false
+    pub buffering: bool = true
+    pub ended: bool = false
+    pub fullscreen: bool = false
+    pub error: str = ""
+    pub caption: str = ""
+    pub rate: f64 = 1.0
+    pub volume: f64 = 1.0
+    pub muted: bool = false
+    pub position: f64 = 0.0
+    pub duration: f64 = 0.0
+    pub scrub: Option<f64> = .None
+    pub seeking: Option<f64> = .None
+    pub panel: Option<Panel> = .None
+    /// The party's host is playing, so this should be too.
+    follow_play: bool = false
+    /// The season its episode list shows.
+    pub tab: u64 = 0
+    pub visible: bool = true
+    pub active_at: f64 = 0.0
+    pub pointer: Option<(f32, f32)> = .None
+}
+
+fn put<T: std.Json>(x: T, mut out: Vec<str>) { out.push(std.json.encode<T>(x)) }
+
+pub fn Player.length(p: Player) -> f64 { std.num.max(p.duration, 1.0) }
+fn Player.wake(mut p: Player, now: f64) { p.visible = true; p.active_at = now }
+fn Player.dismiss(mut p: Player, now: f64) { p.panel = .None; p.wake(now) }
+/// Asks for something only a player that is open can do.
+fn Player.tell(p: Player, move what: Reel, mut out: Vec<Reel>) { if p.opened { out.push(move what) } }
+fn named(track: Option<i32>) -> Option<str> { if track is .Some(i) { .Some("$i") } else { .None } }
+
+fn Player.launch(mut p: Player, now: f64, play: bool, mut out: Vec<Reel>) {
+    p.opened = true
+    p.buffering = true
+    p.ended = false
+    p.caption = ""
+    p.error = ""
+    p.seeking = if p.position > 0.0 { .Some(now) } else { .None }
+    p.wake(now)
+    let source = std.json.encode<Source>(Source { rel: p.rel.clone(), sample: p.sample, direct: p.sample || p.direct, audio: p.tracks.audio })
+    out.push(.Open(nako.platform.StreamOpen { id: p.id, source, position: p.position, playing: play, rate: p.rate, volume: if p.muted { 0.0 } else { p.volume }, track: named(p.tracks.subtitle) }))
+}
+
+fn Player.toggle(mut p: Player, now: f64, mut out: Vec<Reel>) {
+    p.wake(now)
+    if !p.opened { return }
+    if p.ended { p.seek(0.0, now, mut out) }
+    p.tell(.Play { id: p.id, on: !p.playing }, mut out)
+}
+
+fn Player.seek(mut p: Player, to: f64, now: f64, mut out: Vec<Reel>) {
+    if !p.opened { return }
+    p.wake(now)
+    p.ended = false
+    p.caption = ""
+    p.position = if p.duration > 0.0 { std.num.clamp(to, 0.0, p.duration) } else { std.num.max(to, 0.0) }
+    p.seeking = .Some(now)
+    p.tell(.Seek { id: p.id, to: p.position }, mut out)
+}
+
+fn Player.loud(mut p: Player, level: f64, muted: bool, now: f64, mut out: Vec<Reel>) {
+    p.wake(now)
+    p.volume = level
+    p.muted = muted
+    p.tell(.Volume { id: p.id, level: if muted { 0.0 } else { level } }, mut out)
+}
+
+fn Player.set_rate(mut p: Player, rate: f64, mut out: Vec<Reel>) {
+    p.rate = rate
+    p.tell(.Rate { id: p.id, rate }, mut out)
+}
+
+fn Player.moved(mut p: Player, x: f32, y: f32, now: f64) {
+    if p.pointer is .Some(at) && at.0 == x && at.1 == y { return }
+    p.pointer = .Some((x, y))
+    p.wake(now)
+}
+
+fn Player.tap(mut p: Player, now: f64) {
+    if p.panel is .Some(_) { p.dismiss(now) } else if p.visible && p.error.is_empty() { p.visible = false } else { p.wake(now) }
+}
+
+/// Hides the controls once nothing has happened for a while.
+fn Player.rest(mut p: Player, now: f64) {
+    if p.playing && !p.buffering && p.panel is .None && p.scrub is .None && now - p.active_at >= REST_MS { p.visible = false }
+}
+
+/// Takes what the host reports. True once a seek has landed.
+pub fn Player.update(mut p: Player, s: nako.platform.StreamStatus, now: f64) -> bool {
+    if s.duration is .Some(d) && d > 0.0 { p.duration = std.num.max(p.duration, d) }
+    p.fullscreen = s.fullscreen ?? p.fullscreen
+    p.buffering = s.buffering ?? p.buffering
+    p.playing = s.playing ?? p.playing
+    p.ended = s.ended ?? p.ended
+    if s.caption is .Some(text) { p.caption = text.clone() }
+    if s.error is .Some(text) { p.error = text.clone() }
+    if p.ended || !p.error.is_empty() { p.playing = false; p.buffering = false; p.caption = ""; p.wake(now) }
+    let .Some(at) = s.position else { return false }
+    if at < 0.0 { return false }
+    if p.seeking is .Some(since) && now - since < SEEK_MS && std.f64.abs(at - p.position) > 2.0 && !p.ended { return false }
+    p.position = at
+    let landed = p.seeking is .Some(_)
+    p.seeking = .None
+    landed
+}
