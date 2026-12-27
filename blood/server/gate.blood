@@ -20,8 +20,11 @@ pub fn Claims.take(mut c: Claims, paths: Vec<str>, ignore_torrents: bool) -> u64
         if path != "" { let _ = path_segments(path)? }
         if c.is_busy(path, ignore_torrents) { fail refused(423, "A library writer is using this location. Try again in a moment.") }
     }
+    c.add(paths, false)
+}
+priv fn Claims.add(mut c: Claims, paths: Vec<str>, torrent: bool) -> u64 {
     c.last += 1
-    c.held.push(Claim { id: c.last, paths: paths.clone(), torrent: false })
+    c.held.push(Claim { id: c.last, paths: paths.clone(), torrent })
     c.last
 }
 pub fn Claims.give_back(mut c: Claims, id: u64) { c.held.retain { claim => claim.id != id } }
@@ -30,6 +33,10 @@ pub shareable service Gate {
     fn claim(paths: Vec<str>, ignore_torrents: bool) -> u64 fails { Refused }
     fn release(id: u64)
     fn is_busy(path: str) -> bool
+    /// Claims without checking, for what was held before a restart.
+    fn hold(paths: Vec<str>, torrent: bool) -> u64
+    /// Gives back a claim and takes its torrent's files in one step.
+    fn swap(id: u64, paths: Vec<str>) -> u64
     /// One file change or listing at a time. False when another has the turn.
     fn enter() -> bool
     fn leave()
@@ -43,6 +50,8 @@ pub layer Gate.Memory: Gate {
     fn release(id: u64) { claims.with { mut c => c.give_back(id) } }
     fn enter() -> bool { turn.with { mut t => let free = !t; t = true; free } }
     fn leave() { turn.with { mut t => t = false } }
+    fn hold(paths: Vec<str>, torrent: bool) -> u64 { claims.with { mut c => c.add(paths, torrent) } }
+    fn swap(id: u64, paths: Vec<str>) -> u64 { claims.with { mut c => c.give_back(id); c.add(paths, true) } }
     fn is_busy(path: str) -> bool { claims.with { mut c => c.is_busy(path, false) } }
 }
 

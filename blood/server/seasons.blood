@@ -32,18 +32,20 @@ priv fn ref_at(site: Site, path: str) -> Ref needs { std.sys.Fs } fails { Refuse
 }
 
 /// Renaming what a torrent seeds would break it, so the torrent goes first. Its files stay.
-priv fn stop_seeding(site: Site, folder: str) -> bool needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup } fails { Refused } {
+priv fn stop_seeding(site: Site, folder: str) -> bool needs { Transfers, Gate, Memory, sql.Db, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup } fails { Refused, sql.Error } {
     let .Available(list) = torrents_owned(site.qbit) else { return false }
     let dir = "${site.media_root}/$folder"
     let held = list.filter({ t => same_or_inside(t.path, dir) || same_or_inside(dir, t.path) })
     if held.is_empty() { return false }
     if held.any({ t => t.progress < 1.0 }) { fail refused(423, "This season is still downloading. Wait until it finishes.") }
     if !detach_torrents(site.qbit, [t.path.clone() for t in held]) { fail refused(502, "qBittorrent didn't stop seeding this season, so nothing was renamed.") }
+    // Another look lets go of files Nanime held for that torrent.
+    let _ = torrent_ownership(site)?
     true
 }
 
 pub fn season_reply(r: Request, user: User, site: Site) -> Reply
-    needs { C, Gate, Scans, Uploads, Chores, Memory, sql.Db, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup, std.sys.Stdio } fails { Refused, sql.Error, std.os.Errno, std.sys.IoError }
+    needs { C, Gate, Scans, Uploads, Transfers, Chores, Memory, sql.Db, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup, std.sys.Stdio } fails { Refused, sql.Error, std.os.Errno, std.sys.IoError }
 {
     let b = season_request(r)?
     let folder = std.text.join(path_segments(b.folder)?, "/")

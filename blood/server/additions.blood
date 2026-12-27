@@ -1,0 +1,130 @@
+/// Torrents Nanime adds. A new one holds its whole folder until qBittorrent says which files are its own, even across
+/// a restart, so nothing moves out from under a download nobody can see yet.
+namespace nanime.server
+
+@derive(sql.Row)
+priv struct Addition { tag: str, root: str, scope: str, owned: str }
+@derive(std.Json, std.Eq)
+priv struct OwnedPath { hash: str, path: str }
+
+priv fn additions() -> Vec<Addition> needs { sql.Db } fails { sql.Error } { sql"SELECT tag, root, scope, owned FROM library_torrent_additions".query_as<Addition>()? }
+priv fn Addition.paths(a: Addition) -> Vec<OwnedPath> { std.json.decode<Vec<OwnedPath>>(a.owned) ?? [] }
+
+pub fn hold_additions() needs { Transfers, Gate, sql.Db } fails { sql.Error } {
+    for a in additions()? {
+        let owned = a.paths()
+        Transfers.keep_claim(a.tag, if owned.is_empty() { Gate.hold([a.scope.clone()], false) } else { Gate.hold([p.path.clone() for p in owned], true) })
+    }
+}
+
+priv fn reserve(site: Site, scope: str) -> str needs { Transfers, Gate, sql.Db, std.sys.Random } fails { Refused, sql.Error, std.os.Errno } {
+    let tag = "nanime-${uuid_from(std.sys.Random.bytes(16)?)}"
+    let claim = claim_paths([scope.clone()], true)?
+    let saved = try sql"INSERT INTO library_torrent_additions (tag, root, scope, owned) VALUES ($tag, ${site.media_root}, $scope, '[]')".exec()
+    if saved is .Err(e) { Gate.release(claim); fail e.clone() }
+    Transfers.keep_claim(tag, claim)
+    tag
+}
+
+priv fn forget(tag: str) needs { Transfers, Gate, sql.Db } fails { sql.Error } {
+    let _ = sql"DELETE FROM library_torrent_additions WHERE tag = $tag".exec()?
+    give_up_claim(tag)
+}
+
+/// The torrents that came from this addition, by its tag or because they did before.
+priv fn owned_by(a: Addition, list: Vec<Torrent>) -> Vec<OwnedPath> {
+    let before = a.paths()
+    let out: Vec<OwnedPath> = []
+    for t in list {
+        if !t.tags.split(",").any({ x => std.text.trim(x) == a.tag }) && !before.any({ b => b.hash == t.hash }) { continue }
+        // One that went somewhere else keeps the whole folder.
+        out.push(OwnedPath { hash: t.hash.clone(), path: library_relative([a.root.clone()], t.path) ?? a.scope.clone() })
+    }
+    out
+}
+
+test "an addition narrows to its torrent's own files" {
+    let a = Addition { tag: "nanime-1", root: "/m", scope: "Show", owned: "[]" }
+    let mine = Torrent { hash: "h", name: "n", path: "/m/Show/S1", progress: 0.0, state: "", tags: "x, nanime-1" }
+    let other = Torrent { hash: "o", name: "n", path: "/m/Other", progress: 0.0, state: "" }
+    assert owned_by(a, [other.clone(), mine.clone()]) == [OwnedPath { hash: "h", path: "Show/S1" }]
+    assert owned_by(a, [Torrent { path: "/else", ..mine.clone() }]) == [OwnedPath { hash: "h", path: "Show" }]
+    let later = Addition { owned: "[{\"hash\":\"h\",\"path\":\"Show/S1\"}]", ..a }
+    assert owned_by(later, [Torrent { tags: "", ..mine }]).len() == 1 && owned_by(later, [other]).is_empty()
+}
+
+priv fn refresh_additions(list: Vec<Torrent>, read: u64) needs { Transfers, Gate, Memory, sql.Db, std.sys.Clock } fails { sql.Error } {
+    while !Memory.begin("additions") { std.sys.Clock.sleep(std.time.millis(5)) }
+    defer Memory.end("additions")
+    for a in additions()? {
+        if !Transfers.is_newer(a.tag, read) { continue }
+        let owned = owned_by(a, list)
+        if owned.is_empty() { if !a.paths().is_empty() { forget(a.tag)? }; continue }
+        Transfers.saw(a.tag, read)
+        if owned == a.paths() { continue }
+        let _ = sql"UPDATE library_torrent_additions SET owned = ${std.json.encode(owned)} WHERE tag = ${a.tag}".exec()?
+        // Swapped in one step, so nobody finds the files free in between.
+        if Transfers.take_claim(a.tag) is .Some(old) { Transfers.keep_claim(a.tag, Gate.swap(old, [p.path.clone() for p in owned])) }
+    }
+}
+
+/// Everything qBittorrent holds, with additions it hasn't listed yet.
+pub fn torrent_ownership(site: Site) -> Owned
+    needs { Transfers, Gate, Memory, sql.Db, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup } fails { sql.Error }
+{
+    let read = Transfers.next_read()
+    let owned = torrents_owned(site.qbit)
+    let .Available(list) = owned else { return owned.clone() }
+    refresh_additions(list, read)?
+    let out = list.clone()
+    for a in additions()? { if a.paths().is_empty() { out.push(Torrent { hash: a.tag.clone(), name: "Pending torrent addition", path: if a.scope == "" { a.root.clone() } else { "${a.root}/${a.scope}" }, progress: 0.0, state: "adding" }) } }
+    .Available(out)
+}
+
+pub fn has_pending_additions() -> bool needs { sql.Db } { (sql"SELECT COUNT(*) FROM library_torrent_additions WHERE owned = '[]'".scalar<i64>() ?? 0) > 0 }
+
+/// A magnet link, or a torrent file by name.
+pub enum NewTorrent { Magnet(str), File { name: str, body: Vec<u8> } }
+
+pub fn valid_magnet(link: str) -> bool {
+    if link.len() > 16_384 { return false }
+    let u = (try std.url.parse(link)).ok() ?? return false
+    if u.scheme != "magnet" { return false }
+    http.Form.parse(u.query ?? "").any({ f => f.0 == "xt" && (std.text.ascii_lower_str(f.1).starts_with("urn:btih:") || std.text.ascii_lower_str(f.1).starts_with("urn:btmh:")) })
+}
+
+test "only BitTorrent magnets are taken" {
+    assert valid_magnet("magnet:?xt=urn:btih:abab&dn=x") && valid_magnet("magnet:?dn=x&xt=URN:BTMH:1220")
+    assert !valid_magnet("magnet:?dn=x") && !valid_magnet("https://example.com/?xt=urn:btih:abab") && !valid_magnet("")
+}
+
+/// Hands a torrent to qBittorrent and waits until it shows up there.
+pub fn add_torrent(t: NewTorrent, folder: str, site: Site)
+    needs { Transfers, Gate, Memory, sql.Db, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup } fails { Refused, sql.Error, std.os.Errno }
+{
+    if t is .Magnet(link) && !valid_magnet(link) { fail refused(400, "Enter a valid BitTorrent magnet link") }
+    if site.qbit.url == "" { fail refused(502, "Could not reach qBittorrent") }
+    if folder != "" { let _ = path_segments(folder)?; if folder.contains("/") { fail refused(400, "Choose a show folder") } }
+    let tag = reserve(site, folder)?
+    if folder != "" {
+        let there = try resolve_existing(site.media_root, folder)
+        let bad: Option<Refused> = match there { .Ok(e) => if e.stat.kind is .Dir { .None } else { .Some(refused(400, "Choose a show folder")) }, .Err(e) => .Some(refused(if e.status == 404 { 400 } else { e.status }, e.why)) }
+        if bad is .Some(e) { forget(tag)?; fail e.clone() }
+    }
+    // Nothing was sent, so an outage here must not leave the folder held.
+    if !(torrent_ownership(site)? is .Available(_)) { forget(tag)?; fail refused(502, "Could not identify qBittorrent ownership") }
+    let fields: Vec<FormPart> = match t { .Magnet(link) => [text_part("urls", link)], .File { name, body } => [FormPart { name: "torrents", file: .Some(name.clone()), body: body.clone() }] }
+    fields.push(text_part("savepath", if folder == "" { site.media_root.clone() } else { "${site.media_root}/$folder" }))
+    fields.push(text_part("tags", tag))
+    let mark = "nanime${random_token(18)?}"
+    let answer = send_qbit(site.qbit, "/api/v2/torrents/add", .Some(("multipart/form-data; boundary=$mark", form_bytes(fields, mark))))
+    if answer is .Some(a) && std.text.trim(std.text.from_utf8_lossy(a.body)) == "Fails." { forget(tag)?; fail refused(502, "qBittorrent rejected the torrent") }
+    // It may have started even if its reply was lost, so the folder stays held.
+    if !(answer is .Some(a) && a.is_ok()) { fail refused(502, "Torrent addition outcome is unknown; its destination stays locked") }
+    for i in 0..10 {
+        if i > 0 { std.sys.Clock.sleep(std.time.millis(500)) }
+        let _ = torrent_ownership(site)?
+        if !additions()?.any({ a => a.tag == tag && a.paths().is_empty() }) { return }
+    }
+    fail refused(502, "Torrent ownership is not observable yet; its destination stays locked")
+}

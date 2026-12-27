@@ -2,11 +2,11 @@
 namespace nanime.server
 
 pub struct Qbit { pub url: str, pub user: str, pub password: str }
-pub struct Torrent { pub hash: str, pub name: str, pub path: str, pub progress: f64, pub state: str }
+pub struct Torrent { pub hash: str, pub name: str, pub path: str, pub progress: f64, pub state: str, pub tags: str = "" }
 pub enum Owned { Unconfigured, Unavailable, Available(Vec<Torrent>) }
 
 @derive(std.Json)
-priv struct TorrentInfo { hash: str, name: str, content_path: str, progress: f64, state: str }
+priv struct TorrentInfo { hash: str, name: str, content_path: str, progress: f64, state: str, @std.Json(default) tags: str }
 
 /// 4.x answers a login with "Ok.", 5.x with an empty 204. 4.x also answers a wrong password with 200.
 pub fn login_worked(status: u16, body: str) -> bool {
@@ -26,7 +26,14 @@ priv fn qbit_request(q: Qbit, method: http.Method, path: str, cookie: str) -> ht
 }
 
 /// Signs in when a password is set, then sends `form`, or asks without one. None when it can't be reached.
-pub fn ask_qbit(q: Qbit, path: str, form: Option<str>) -> Option<http.ClientResponse>
+pub fn ask_qbit(q: Qbit, path: str, form: Option<str>) -> Option<http.ClientResponse> needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup } {
+    let body: Option<(str, Vec<u8>)> = match form { .Some(f) => .Some((WEB_FORM.clone(), std.bytes.of_str(f))), .None => .None }
+    send_qbit(q, path, body)
+}
+priv const WEB_FORM: str = "application/x-www-form-urlencoded"
+
+/// The same with a body of any kind.
+pub fn send_qbit(q: Qbit, path: str, body: Option<(str, Vec<u8>)>) -> Option<http.ClientResponse>
     needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
 {
     if q.url == "" { return .None }
@@ -34,20 +41,20 @@ pub fn ask_qbit(q: Qbit, path: str, form: Option<str>) -> Option<http.ClientResp
         try {
             let cookie = ""
             if q.user != "" {
-                let body = form_text([("username", q.user.clone()), ("password", q.password.clone())])
-                let login = http.Client.execute(form_body(qbit_request(q, .Post, "/api/v2/auth/login", "")?, body)?)?
+                let sign_in = form_text([("username", q.user.clone()), ("password", q.password.clone())])
+                let login = http.Client.execute(form_body(qbit_request(q, .Post, "/api/v2/auth/login", "")?, WEB_FORM, std.bytes.of_str(sign_in))?)?
                 if !login_worked(login.status, login.text()?) { return .None }
                 cookie = (login.header("set-cookie") ?? "").split(";")[0].clone()
                 if cookie == "" { return .None }
             }
-            let request = match form { .Some(b) => form_body(qbit_request(q, .Post, path, cookie)?, b)?, .None => qbit_request(q, .Get, path, cookie)? }
+            let request = match body { .Some(b) => form_body(qbit_request(q, .Post, path, cookie)?, b.0, b.1)?, .None => qbit_request(q, .Get, path, cookie)? }
             .Some(http.Client.execute(request)?)
         } catch { _ => .None }
     }
 }
 
-priv fn form_body(move r: http.ClientRequest, body: str) -> http.ClientRequest fails { http.InvalidHeader } {
-    r.with_text_body(body).with_header("content-type", "application/x-www-form-urlencoded")?
+priv fn form_body(move r: http.ClientRequest, kind: str, body: Vec<u8>) -> http.ClientRequest fails { http.InvalidHeader } {
+    r.with_bytes_body(body.clone()).with_header("content-type", kind)?
 }
 
 /// A download may not exist yet, so its nearest existing folder is resolved instead.
@@ -73,7 +80,7 @@ pub fn torrents_owned(q: Qbit) -> Owned needs { std.sys.Fs, std.sys.Net, std.sys
     let out: Vec<Torrent> = []
     for t in list {
         if t.content_path == "" { return .Unavailable }
-        out.push(Torrent { hash: t.hash.clone(), name: t.name.clone(), path: real_payload_path(t.content_path), progress: t.progress, state: t.state.clone() })
+        out.push(Torrent { hash: t.hash.clone(), name: t.name.clone(), path: real_payload_path(t.content_path), progress: t.progress, state: t.state.clone(), tags: t.tags.clone() })
     }
     .Available(out)
 }

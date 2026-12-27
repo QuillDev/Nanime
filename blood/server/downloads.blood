@@ -1,0 +1,205 @@
+/// The downloads page: torrents and direct links in one list.
+namespace nanime.server
+
+@derive(std.Json)
+priv struct Download {
+    id: str, kind: str, name: str
+    @std.Json(rename: "showFolder") folder: Option<str>
+    state: str, progress: f64
+    @std.Json(rename: "downloadSpeed") speed: f64
+    eta: i64, completed: i64, size: i64
+    @std.Json(rename: "addedOn") added_on: i64
+    error: Option<str>
+}
+@derive(std.Json)
+priv struct DownloadList { downloads: Vec<Download>, @std.Json(rename: "torrentError") error: Option<str> }
+@derive(std.Json)
+priv struct TorrentRow { hash: str, name: str, content_path: str, state: str, progress: f64, dlspeed: f64, eta: i64, completed: i64, size: i64, added_on: i64 }
+@derive(std.Json)
+priv struct AddItem { kind: str, @std.Json(default) magnet: str, @std.Json(default) url: str, @std.Json(rename: "fileName", default: true) name: str, @std.Json(default) headers: Map<str, str> }
+@derive(std.Json)
+priv struct AddBody { @std.Json(rename: "showFolder") folder: str, items: Vec<AddItem> }
+@derive(std.Json)
+priv struct Added { added: u64 }
+@derive(std.Json)
+priv struct AddedTorrent { added: bool }
+@derive(std.Json)
+priv struct CancelBody { @std.Json(rename: "deleteFiles") files: bool }
+@derive(std.Json)
+priv struct Fine { ok: bool }
+
+/// qBittorrent's many states as the few every download shares.
+priv fn torrent_state(state: str) -> str {
+    match state {
+        "downloading" | "forcedDL" | "metaDL" | "forcedMetaDL" => "downloading",
+        "stalledDL" => "stalled",
+        "pausedDL" | "stoppedDL" => "paused",
+        "error" | "missingFiles" => "failed",
+        _ => "queued",
+    }
+}
+
+priv fn torrent_download(v: std.json.Value, roots: Vec<str>) -> Option<Download> {
+    let t = (try std.json.decode<TorrentRow>(v.encode())).ok() ?? return .None
+    if t.progress >= 1.0 { return .None }
+    let state = torrent_state(t.state)
+    let inside = library_relative(roots, std.path.normalize(t.content_path)) ?? ""
+    .Some(Download {
+        id: "torrent:${t.hash}", kind: "torrent", name: t.name.clone(), folder: if inside == "" { .None } else { .Some(path_parts(inside)[0].clone()) }, state: state.clone()
+        progress: t.progress, speed: t.dlspeed, eta: if t.eta > 0 && t.eta < 8_640_000 { t.eta } else { 0 }, completed: t.completed, size: t.size, added_on: t.added_on
+        error: if state == "failed" { .Some("qBittorrent reports an error for this torrent") } else { .None }
+    })
+}
+
+priv fn file_download(j: FileJob, live: Option<Live>) -> Download {
+    let received = match live { .Some(l) => l.received.to_i64(), .None => j.received }
+    let size = match live { .Some(l) => l.size.to_i64(), .None => j.size }
+    let speed: f64 = match live { .Some(l) => l.speed, .None => 0.0 }
+    Download {
+        id: j.id.clone(), kind: "file", name: j.file_name.clone(), folder: .Some(j.show_folder.clone()), state: j.state.clone()
+        progress: if size > 0 { std.num.min(received.to_f64() / size.to_f64(), 1.0) } else { 0.0 }, speed
+        eta: if speed > 0.0 && size > received { std.f64.round((size - received).to_f64() / speed).to_i64() } else { 0 }
+        completed: received, size, added_on: j.added_at / 1000, error: j.error.clone()
+    }
+}
+
+priv fn list_downloads(site: Site) -> Reply needs { Transfers, sql.Db, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup } fails { sql.Error } {
+    let out: Vec<Download> = []
+    let error: Option<str> = .None
+    if site.qbit.url != "" {
+        let answer = ask_qbit(site.qbit, "/api/v2/torrents/info?sort=added_on&reverse=true&limit=50", .None)
+        if answer is .Some(a) && a.is_ok() {
+            if (try std.json.decode_bytes<Vec<std.json.Value>>(a.body)) is .Ok(list) { for v in list { if torrent_download(v, [site.media.clone(), site.media_root.clone()]) is .Some(d) { out.push(d.clone()) } } } else { error = .Some("qBittorrent returned an invalid torrent list") }
+        } else { error = .Some("Could not reach qBittorrent") }
+    }
+    for j in file_jobs()? { out.push(file_download(j, Transfers.live(j.id))) }
+    out.sort_by { a, b => std.Ord.cmp(b.added_on, a.added_on) }
+    Reply.json(DownloadList { downloads: out, error })
+}
+
+priv fn valid_headers(headers: Map<str, str>) -> bool {
+    if headers.len() > 20 { return false }
+    for name in headers.keys() {
+        let value = headers.lookup(name) ?? ""
+        if name == "" || name.len() > 100 || js_len(value) > 4000 || value.contains("\r") || value.contains("\n") || value.contains("\0") { return false }
+        for c in name.chars() { if !(c < 128 && (std.text.is_alphanumeric(c) || "!#$$%&'*+.^_`|~-".contains(std.text.show(std.text.from_utf8_lossy([c.to_u8()]))))) { return false } }
+    }
+    true
+}
+
+/// A web link's path in lower case, or None when it isn't one.
+priv fn web_path(url: str) -> Option<str> {
+    if js_len(url) > 8000 { return .None }
+    let u = (try std.url.parse(url)).ok() ?? return .None
+    if u.scheme == "http" || u.scheme == "https" { .Some(std.text.ascii_lower_str(u.path)) } else { .None }
+}
+
+priv fn new_file_job(id: str, folder: str, item: AddItem, now: i64) -> Option<FileJob> {
+    let path = web_path(item.url) ?? return .None
+    if !safe_part(item.name) || item.name.starts_with(".") || !is_video(item.name) || !valid_headers(item.headers) { return .None }
+    let hls = path.ends_with(".m3u8")
+    .Some(FileJob {
+        id: id.clone(), show_folder: folder.clone(), file_name: if hls { "${stem(item.name)}.mp4" } else { item.name.clone() }, url: item.url.clone(), headers: std.json.encode(item.headers), format: if hls { "hls" } else { "file" }
+        state: "queued", received: 0, size: 0, error: .None, added_at: now, source_id: .None, episode_url: .None
+    })
+}
+
+test "links become downloads only when they are web links to videos" {
+    let item = AddItem { kind: "file", magnet: "", url: "https://a.example/Index.M3U8?x=1", name: "Ep 1.mkv", headers: Map.new() }
+    assert new_file_job("1", "Show", item, 5) is .Some(j) && j.format == "hls" && j.file_name == "Ep 1.mp4"
+    assert new_file_job("1", "Show", AddItem { url: "file:///etc/passwd", ..item.clone() }, 5).is_none()
+    assert new_file_job("1", "Show", AddItem { name: "notes.txt", ..item.clone() }, 5).is_none() && new_file_job("1", "Show", AddItem { name: "../a.mkv", ..item }, 5).is_none()
+}
+
+priv fn add_downloads(r: Request, site: Site) -> Reply
+    needs { Transfers, Gate, Memory, sql.Db, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup } fails { Refused, sql.Error, std.os.Errno }
+{
+    let what = refused(400, "Choose up to 500 torrents or video links")
+    let b = std.json.decode_bytes<AddBody>(r.body) ?? fail what
+    if b.folder != "" && ((try path_segments(b.folder)).is_err() || b.folder.contains("/")) { fail refused(400, "Choose a show folder") }
+    if b.items.is_empty() || b.items.len() > 500 { fail what }
+    let files: Vec<FileJob> = []
+    let magnets: Vec<str> = []
+    for item in b.items {
+        if item.kind == "torrent" && item.magnet != "" { magnets.push(std.text.trim(item.magnet)); continue }
+        if item.kind != "file" { fail what }
+        files.push(new_file_job(uuid_from(std.sys.Random.bytes(16)?), b.folder, item, now_ms()) ?? fail what)
+    }
+    if !files.is_empty() {
+        if b.folder == "" { fail refused(400, "Choose a show folder for direct downloads") }
+        queue_files(files, site)?
+    }
+    add_magnets(magnets, b.folder, site)?
+    Reply.json(Added { added: b.items.len() })
+}
+
+/// A new show's folder is made first, so its season can download straight into it. The first refusal stops the rest.
+pub fn add_magnets(magnets: Vec<str>, folder: str, site: Site)
+    needs { Transfers, Gate, Memory, sql.Db, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup } fails { Refused, sql.Error, std.os.Errno }
+{
+    if magnets.is_empty() { return }
+    if folder != "" && make_folders(site.media_root, [folder.clone()]).is_none() { fail refused(400, "The show folder can't be used") }
+    for m in magnets { add_torrent(.Magnet(m.clone()), folder, site)? }
+}
+
+/// Version 5 of qBittorrent renamed pause and resume, so the new name is tried first.
+priv fn toggle_torrent(q: Qbit, hash: str, name: str, old: str) -> bool needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup } {
+    let form = form_text([("hashes", hash.clone())])
+    let answer = ask_qbit(q, "/api/v2/torrents/$name", .Some(form.clone())) ?? return false
+    if answer.status != 404 { return answer.is_ok() }
+    ask_qbit(q, "/api/v2/torrents/$old", .Some(form)) is .Some(a) && a.is_ok()
+}
+
+priv fn control_download(r: Request, site: Site) -> Reply
+    needs { Transfers, Gate, sql.Db, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup } fails { Refused, sql.Error }
+{
+    let missing = refused(404, "Not found")
+    let parts = r.path[15..].clone().split("/")
+    if parts.len() != 2 || !(r.method is .Post) || !(parts[1] == "pause" || parts[1] == "resume" || parts[1] == "cancel") { fail missing }
+    let id = ""
+    std.url.decode_component(parts[0], mut id) ?? fail missing
+    let files = false
+    if parts[1] == "cancel" { files = (std.json.decode_bytes<CancelBody>(r.body) ?? fail refused(400, "Invalid download request")).files }
+    if !id.starts_with("torrent:") {
+        if !control_file(id, parts[1], site)? { fail refused(404, "Download not found") }
+        return Reply.json(Fine { ok: true })
+    }
+    let hash = id[8..].clone()
+    if hash.len() < 40 || hash.len() > 64 || std.text.skip_bytes(hash, 0, { c => std.enc.hex_nibble(c).is_some() }) != hash.len() { fail refused(404, "Download not found") }
+    let ok = match parts[1] {
+        "pause" => toggle_torrent(site.qbit, hash, "stop", "pause"),
+        "resume" => toggle_torrent(site.qbit, hash, "start", "resume"),
+        _ => ask_qbit(site.qbit, "/api/v2/torrents/delete", .Some(form_text([("hashes", hash.clone()), ("deleteFiles", "$files")]))) is .Some(a) && a.is_ok(),
+    }
+    if !ok { fail refused(502, "qBittorrent rejected the request") }
+    Reply.json(Fine { ok: true })
+}
+
+/// A magnet or a torrent file, sent as a form.
+priv fn torrent_reply(r: Request, site: Site) -> Reply
+    needs { Transfers, Gate, Memory, sql.Db, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup } fails { Refused, sql.Error, std.os.Errno }
+{
+    if r.path != "/api/torrents" { fail refused(404, "Not found") }
+    if !(r.method is .Post) { fail refused(405, "Method not allowed") }
+    let parts = form_parts(r) ?? []
+    let magnet = std.text.trim(part_text(parts, "magnet") ?? "")
+    let at = parts.find_index({ p => p.name == "torrent" && p.file.is_some() })
+    if at.is_some() == (magnet != "") { fail refused(400, "Choose one .torrent file or magnet link") }
+    let t: NewTorrent = if at is .Some(i) { NewTorrent.File { name: parts[i].file.clone() ?? "", body: parts[i].body.clone() } } else { NewTorrent.Magnet(magnet) }
+    if t is .File { name, body } {
+        if !std.text.ascii_lower_str(name).ends_with(".torrent") { fail refused(400, "Choose a .torrent file") }
+        if body.is_empty() || body.len() > 10_485_760 { fail refused(400, "Torrent files must be between 1 byte and 10 MB") }
+    }
+    add_torrent(t, part_text(parts, "showFolder") ?? "", site)?
+    Reply.json(AddedTorrent { added: true })
+}
+
+/// Everything under `/api/downloads` and `/api/torrents`. The caller has checked for an admin.
+pub fn downloads_reply(r: Request, site: Site) -> Reply
+    needs { Transfers, Gate, Memory, sql.Db, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup } fails { Refused, sql.Error, std.os.Errno }
+{
+    if under(r.path, "/api/torrents") { return torrent_reply(r, site)? }
+    if r.path != "/api/downloads" { return control_download(r, site)? }
+    if r.method is .Get { return list_downloads(site)? }
+    if r.method is .Post { add_downloads(r, site)? } else { fail refused(405, "Method not allowed") }
+}
