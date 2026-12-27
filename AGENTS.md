@@ -12,7 +12,7 @@ qBittorrent. AniList and TVmaze supply metadata.
   contents, or library details. Keep application defaults and test fixtures
   portable and fictitious. Do not expose credentials or private user data from
   local `.env`, SQLite, cache, or media files in logs or screenshots.
-- Use the Bun version pinned by `packageManager` and CI for the package
+- Use the Bun version pinned by `packageManager` for the package
   manager, scripts, web bundle, and `bun:test`. Keep those pins aligned when upgrading Bun;
   do not introduce another package manager or test framework.
 - `ffmpeg` and `ffprobe` remain external executables discovered on `PATH`.

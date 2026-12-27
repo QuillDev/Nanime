@@ -101,7 +101,7 @@ one APK for both architectures (Android 11+). Stock Blood 0.0.24 lacks the TV
 target, so the build applies `patches/blood-0.0.24-armv7.patch` to a temporary
 copy of that release. It leaves the installed compiler unchanged.
 
-PRs build an unsigned APK and run unit tests and lint. Publishing a GitHub
+There are no automatic checks on PRs. Publishing a GitHub
 release tagged `android-v<version>` builds and attaches the signed `nanime.apk`.
 Once the server [publishes it](DEPLOYMENT.md), installed apps can update after
 the user allows Nanime to install updates once.

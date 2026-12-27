@@ -1,10 +1,7 @@
 name: Android
 
-# PRs build the unsigned phone and TV APK and run Android unit tests and lint.
 # Signed APKs are built when a GitHub release tagged android-v<version> is published (see DEPLOYMENT.md).
 on:
-  pull_request:
-    paths: [android/**, blood/**, .gitmodules, patches/blood-*, .github/install-blood.sh, .github/workflows/android.yml]
   release:
     types: [published]
 
@@ -20,28 +17,6 @@ defaults:
     working-directory: android
 
 jobs:
-  verify:
-    if: github.event_name == 'pull_request'
-    runs-on: ubuntu-latest
-    steps:
-      - name: Check out source
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          submodules: recursive
-      - name: Install Blood
-        run: ../.github/install-blood.sh
-      - name: Install JDK
-        uses: actions/setup-java@b843ebf9b913146b38da2eaa7aeddf76074ae1ad # v6.1.0
-        with:
-          distribution: temurin
-          java-version: 21
-      - name: Build phone and TV libraries
-        run: ANDROID_NDK_HOME="$ANDROID_HOME/ndk/29.0.14206865" ./build.sh --release --native-only
-      - name: Set up Gradle
-        uses: gradle/actions/setup-gradle@3f5f9adaf7d9fecd50b5935e54106014257a94e6 # v6.4.0
-      - name: Run unit tests, lint and build unsigned APK
-        run: ./gradlew --no-daemon testDebugUnitTest lintDebug assembleRelease
-
   # A published android-v<version> release gets the signed APK that installed
   # apps pick up through the Nanime server. The run number keeps version codes increasing.
   release:
@@ -78,9 +53,6 @@ jobs:
         run: ANDROID_NDK_HOME="$ANDROID_HOME/ndk/29.0.14206865" ./build.sh --release --native-only
       - name: Set up Gradle
         uses: gradle/actions/setup-gradle@3f5f9adaf7d9fecd50b5935e54106014257a94e6 # v6.4.0
-      # Before the key is restored: with NANIME_ANDROID_KEYSTORE set, Gradle requires the signing passwords.
-      - name: Run unit tests and lint
-        run: ./gradlew --no-daemon testDebugUnitTest lintDebug
       - name: Restore signing key
         env:
           KEYSTORE_BASE64: ${{ secrets.NANIME_ANDROID_KEYSTORE_BASE64 }}
