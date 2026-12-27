@@ -47,7 +47,7 @@ test("an agent key acts as the admin who made it, shows when it was used, and st
 
   const listed = await getJson<Overview>(target, "/api/agent-keys");
   expect(listed.keys.map((entry) => [entry.name, entry.lastUsedAt === null])).toEqual([["Hermes", false]]);
-  expect(listed.mcp.args.at(-1)).toEndWith("server/mcp.ts");
+  expect(listed.mcp).toMatchObject({ args: ["mcp"] });
 
   const revoked = await target.request(`/api/agent-keys/${String(agentKey.id)}`, { method: "DELETE" });
   expect(revoked.status).toBe(204);

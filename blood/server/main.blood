@@ -19,6 +19,9 @@ pub fn main() -> u8 {
     if how.get_cloned(0) == .Some("plugin") {
         return provide { nako_quickjs.C } { nako_quickjs.C.run(PLUGIN_MEMORY, (std.num.parse_u64(how.get_cloned(1) ?? "") ?? 150).to_u32()).to_u8() }
     }
+    if how.get_cloned(0) == .Some("mcp") {
+        return provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, nako_tls.Native, nako_tls.C.Live(nako_tls.contexts(false)), Web.Live } { run_mcp(setting("NANIME_URL", ""), setting("NANIME_KEY", "")) }
+    }
     provide { std.sys.Host, std.tasks.PoolTasks, nako_sqlite.C, C, Tries.Memory, Gate.Memory, Scans.Memory, http.DnsLookup, nako_tls.Native, nako_tls.C.Live(nako_tls.contexts(false)), Web.Live, Memory.Live, Uploads.Memory, Transfers.Memory } {
         let line: std.sync.Channel<Chore> = std.sync.Channel.unbounded()
         defer std.sync.Channel.release(move line)
