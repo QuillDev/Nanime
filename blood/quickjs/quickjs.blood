@@ -1,0 +1,6 @@
+namespace nako_quickjs
+
+pub shareable extern service C {
+    /// Hands this whole process to one plugin, which talks over stdin and stdout. It returns only when it can't be locked down.
+    fn run(memory: u64, seconds: u32) -> i32 = "nako_quickjs_run";
+}

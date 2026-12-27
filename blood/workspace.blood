@@ -1,7 +1,7 @@
 /// The app, its browser and Android entry points, and the kit they draw with.
 Workspace {
     members: [
-        "client", "web", "android", "server", "sqlite", "tls",
+        "client", "web", "android", "server", "sqlite", "tls", "quickjs",
         "nako-native/native",
         "nako-native/desktop",
         "nako-native/platform",

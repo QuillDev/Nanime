@@ -1,0 +1,9 @@
+/// The JavaScript engine source plugins run in. Run fetch.sh once to build it.
+Package {
+    name: "nako_quickjs"
+    version: "0.1.0"
+    ffi: Ffi {
+        symbols: ["nako_quickjs_run"]
+        linux: Link { lib_dirs: ["."], libs: ["nako_quickjs", "m"] }
+    }
+}
