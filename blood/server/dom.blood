@@ -1,0 +1,573 @@
+/// Web pages as source plugins read them: enough of a browser's parser for real sites, and CSS selectors over it.
+namespace nanime.server
+
+pub enum NodeKind { Root, Element, Text, Comment, Doctype }
+
+/// `name` is an element's tag, `text` everyone else's content. A parent always comes before its children.
+pub struct Node { kind: NodeKind, name: str, text: str, attrs: Vec<(str, str)>, parent: u64, kids: Vec<u64> }
+pub struct Page { pub nodes: Vec<Node> }
+
+priv fn listed(all: str, name: str) -> bool { name != "" && !name.contains(" ") && all.contains(" $name ") }
+
+priv const VOID: str = " area base br col embed hr img input link meta param source track wbr "
+/// Their content is plain text up to their own end tag.
+priv const RAW: str = " script style noscript iframe xmp noembed noframes title textarea "
+priv const HEAD: str = " base basefont bgsound link meta noframes noscript script style template title "
+priv const ENDS_P: str = " address article aside blockquote center details dialog dir div dl dd dt fieldset figcaption figure footer form h1 h2 h3 h4 h5 h6 header hgroup hr li listing main menu nav ol p plaintext pre search section summary table ul xmp "
+priv const HEADINGS: str = " h1 h2 h3 h4 h5 h6 "
+priv const SCOPE: str = " html table td th caption marquee object template applet button "
+priv const TABLE_PARTS: str = " caption colgroup col tbody thead tfoot tr td th "
+
+priv struct Builder { nodes: Vec<Node>, open: Vec<u64>, body: bool }
+
+priv fn Builder.add(mut b: Builder, move n: Node) -> u64 {
+    let at = b.nodes.len()
+    b.nodes[n.parent].kids.push(at)
+    b.nodes.push(move n)
+    at
+}
+priv fn Builder.top(b: Builder) -> u64 { b.open[b.open.len() - 1] }
+/// How deep a page may nest, as in Chrome. Anything deeper goes beside its parent.
+priv const DEEPEST: u64 = 512
+priv fn Builder.element(mut b: Builder, name: str, move attrs: Vec<(str, str)>) -> u64 {
+    if b.open.len() >= DEEPEST { let _ = b.open.pop() ?? 0 }
+    let parent = b.top()
+    b.add(Node { kind: .Element, name: name.clone(), text: "", attrs, parent, kids: [] })
+}
+priv fn Builder.push(mut b: Builder, name: str) { let at = b.element(name, []); b.open.push(at) }
+/// How deep the nearest open `name` is, looking no further than one of `stops`.
+priv fn Builder.find(b: Builder, name: str, stops: str) -> Option<u64> {
+    let i = b.open.len()
+    while i > 1 {
+        i -= 1
+        let here = b.nodes[b.open[i]].name.clone()
+        if here == name { return .Some(i) }
+        if listed(stops, here) { return .None }
+    }
+    .None
+}
+priv fn Builder.close(mut b: Builder, name: str, stops: str) -> bool {
+    let at = b.find(name, stops) ?? return false
+    b.open.truncate(at)
+    true
+}
+priv fn Builder.enter_head(mut b: Builder) { if b.open.len() == 1 { b.push("html"); b.push("head") } }
+priv fn Builder.enter_body(mut b: Builder) {
+    if b.body { return }
+    b.enter_head()
+    b.open.truncate(2)
+    b.push("body")
+    b.body = true
+}
+priv fn Builder.text(mut b: Builder, text: str) {
+    if text == "" { return }
+    if !b.body {
+        let from = std.text.skip_bytes(text, 0, { c => std.text.is_ascii_space(c) })
+        if from == text.len() { if b.open.len() == 3 { let parent = b.top(); let _ = b.add(Node { kind: .Text, name: "", text: text.clone(), attrs: [], parent, kids: [] }) }; return }
+        b.enter_body()
+        b.text(text[from..].clone())
+        return
+    }
+    let parent = b.top()
+    let last = b.nodes[parent].kids.len()
+    if last > 0 && b.nodes[b.nodes[parent].kids[last - 1]].kind is .Text { b.nodes[b.nodes[parent].kids[last - 1]].text.push(text); return }
+    let _ = b.add(Node { kind: .Text, name: "", text: text.clone(), attrs: [], parent, kids: [] })
+}
+
+/// Adds attributes an earlier `html` or `body` doesn't have.
+priv fn Builder.extend(mut b: Builder, at: u64, attrs: Vec<(str, str)>) {
+    for a in attrs { if !b.nodes[at].attrs.any({ x => x.0 == a.0 }) { b.nodes[at].attrs.push(a.clone()) } }
+}
+
+priv fn Builder.start(mut b: Builder, name: str, move attrs: Vec<(str, str)>, closed: bool) -> bool {
+    if name == "html" {
+        if b.open.len() == 1 { let at = b.element("html", move attrs); b.open.push(at); b.push("head") } else { b.extend(b.open[1], attrs) }
+        return false
+    }
+    if name == "head" { let fresh = b.open.len() == 1; b.enter_head(); if fresh { b.extend(b.open[2], attrs) }; return false }
+    if name == "body" { b.enter_body(); b.extend(b.open[2], attrs); return false }
+    if !b.body && listed(HEAD, name) { b.enter_head() } else { b.enter_body() }
+    let foreign = b.find("svg", " html ").is_some() || b.find("math", " html ").is_some()
+    if !foreign {
+        if listed(TABLE_PARTS, name) {
+            let table = b.find("table", " html ") ?? return false
+            match name {
+                "td" | "th" => {
+                    if b.find("tr", " table ").is_none() {
+                        if b.find("tbody", " table ").is_none() && b.find("thead", " table ").is_none() && b.find("tfoot", " table ").is_none() { b.open.truncate(table + 1); b.push("tbody") }
+                        b.push("tr")
+                    } else { let at = b.find("tr", " table ") ?? table; b.open.truncate(at + 1) }
+                }
+                "tr" => {
+                    let _ = b.close("tr", " table ")
+                    if b.find("tbody", " table ").is_none() && b.find("thead", " table ").is_none() && b.find("tfoot", " table ").is_none() { b.open.truncate(table + 1); b.push("tbody") }
+                }
+                "col" => if b.find("colgroup", " table ").is_none() { b.open.truncate(table + 1); b.push("colgroup") },
+                _ => b.open.truncate(table + 1),
+            }
+        }
+        if listed(ENDS_P, name) { let _ = b.close("p", SCOPE) }
+        if listed(HEADINGS, name) && listed(HEADINGS, b.nodes[b.top()].name) { let _ = b.open.pop() ?? 0 }
+        match name {
+            "li" => { let _ = b.close("li", " html table td th ul ol menu ") }
+            "dd" | "dt" => { let _ = b.close("dd", " html table td th dl ") || b.close("dt", " html table td th dl ") }
+            "option" => { if b.nodes[b.top()].name == "option" { let _ = b.open.pop() ?? 0 } }
+            "optgroup" => { let _ = b.close("option", " html select "); let _ = b.close("optgroup", " html select ") }
+            "a" | "button" => { let _ = b.close(name, SCOPE) }
+            _ => {}
+        }
+    }
+    let at = b.element(name, move attrs)
+    let single = if foreign || name == "svg" || name == "math" { closed } else { listed(VOID, name) }
+    if !single { b.open.push(at) }
+    !single && !foreign && listed(RAW, name)
+}
+
+priv fn Builder.end(mut b: Builder, name: str) {
+    // Browsers keep adding to the body after its end tag.
+    if name == "html" || name == "body" { b.enter_body(); return }
+    if name == "head" { b.enter_head(); if !b.body { b.open.truncate(2) }; return }
+    if name == "br" { let _ = b.start("br", [], false); return }
+    if name == "p" { b.enter_body(); if !b.close("p", SCOPE) { b.push("p"); let _ = b.open.pop() ?? 0 }; return }
+    let stops = if listed(TABLE_PARTS, name) || name == "table" { if name == "table" { " html " } else { " html table " } } else { " html table td th caption template " }
+    if listed(HEADINGS, name) { for h in ["h1", "h2", "h3", "h4", "h5", "h6"] { if b.close(h, SCOPE) { return } }; return }
+    let _ = b.close(name, stops)
+}
+
+priv fn is_name_start(s: str, at: u64) -> bool { at < s.len() && std.text.is_ascii_alpha(s.byte(at)) }
+
+/// The attributes from `at`, and where the tag ends.
+priv struct TagRest { attrs: Vec<(str, str)>, closed: bool, end: u64 }
+priv fn read_attrs(s: str, from: u64) -> TagRest {
+    let out = TagRest { attrs: [], closed: false, end: s.len() }
+    let at = from
+    while true {
+        at = std.text.skip_bytes(s, at, { c => std.text.is_ascii_space(c) || c == '/' })
+        if at >= s.len() { return out }
+        if s.byte(at) == '>' { out.closed = at > from && s.byte(at - 1) == '/'; out.end = at + 1; return out }
+        let stop = std.text.skip_bytes(s, at + 1, { c => !std.text.is_ascii_space(c) && c != '/' && c != '>' && c != '=' })
+        let name = std.text.ascii_lower_str(s[at..stop].clone())
+        at = past_spaces(s, stop)
+        let value = ""
+        if at < s.len() && s.byte(at) == '=' {
+            at = past_spaces(s, at + 1)
+            if at >= s.len() { return out }
+            let mark = s.byte(at)
+            let end = at
+            if mark == '"' || mark == '\'' { at += 1; end = std.text.skip_bytes(s, at, { c => c != mark }) } else { end = std.text.skip_bytes(s, at, { c => !std.text.is_ascii_space(c) && c != '>' }) }
+            value = html.decode_entities_in(s[at..end].clone(), .Attribute)
+            at = if mark == '"' || mark == '\'' { end + 1 } else { end }
+        }
+        if out.attrs.len() < 1000 && !out.attrs.any({ a => a.0 == name }) { out.attrs.push((name, value)) }
+        if at > s.len() { return out }
+    }
+    out
+}
+
+/// Where the end tag of `name` starts, or the end of the text.
+priv fn raw_end(s: str, from: u64, name: str) -> u64 {
+    let at = from
+    while (try s.find_from("</", at)) is .Ok(i) {
+        let end = i + 2 + name.len()
+        if end <= s.len() && s.is_char_boundary(end) && std.text.eq_ignore_ascii_case(s[i + 2..end], name) && (end == s.len() || std.text.is_ascii_space(s.byte(end)) || s.byte(end) == '>' || s.byte(end) == '/') { return i }
+        at = i + 2
+    }
+    s.len()
+}
+
+pub fn parse_page(given: str) -> Page {
+    let s = given.replace("\r\n", "\n").replace("\r", "\n")
+    let b = Builder { nodes: [Node { kind: .Root, name: "", text: "", attrs: [], parent: 0, kids: [] }], open: [0], body: false }
+    let at: u64 = 0
+    while at < s.len() {
+        let next = s.find_from("<", at) ?? s.len()
+        if next > at { b.text(html.decode_entities_in(s[at..next].clone(), .Data)); at = next; continue }
+        if s[at..].starts_with("<!--") {
+            let end = s.find_from("-->", at + 2) ?? s.len()
+            let parent = b.top()
+            let _ = b.add(Node { kind: .Comment, name: "", text: if end > at + 4 { s[at + 4..end].clone() } else { "" }, attrs: [], parent, kids: [] })
+            at = std.num.min(end + 3, s.len())
+            continue
+        }
+        if s[at..].starts_with("<!") || s[at..].starts_with("<?") {
+            let end = s.find_from(">", at) ?? s.len()
+            let inside = std.text.ascii_lower_str(s[at + 2..end].clone())
+            if s.byte(at + 1) == '!' && inside.starts_with("doctype") && b.open.len() == 1 { let _ = b.add(Node { kind: .Doctype, name: "", text: (std.text.split_whitespace(inside).get_cloned(1) ?? ""), attrs: [], parent: 0, kids: [] }) }
+            at = std.num.min(end + 1, s.len())
+            continue
+        }
+        let ending = at + 1 < s.len() && s.byte(at + 1) == '/'
+        let first = if ending { at + 2 } else { at + 1 }
+        if !is_name_start(s, first) {
+            if ending { at = std.num.min((s.find_from(">", at) ?? s.len()) + 1, s.len()); continue }
+            b.text("<")
+            at += 1
+            continue
+        }
+        let stop = std.text.skip_bytes(s, first, { c => !std.text.is_ascii_space(c) && c != '/' && c != '>' })
+        let name = std.text.ascii_lower_str(s[first..stop].clone())
+        let rest = read_attrs(s, stop)
+        at = rest.end
+        if ending { b.end(name); continue }
+        if !b.start(name, move rest.attrs, rest.closed) { continue }
+        let end = raw_end(s, at, name)
+        let text = if name == "title" || name == "textarea" { html.decode_entities_in(s[at..end].clone(), .Data) } else { s[at..end].clone() }
+        if name == "textarea" && text.starts_with("\n") { text = text[1..].clone() }
+        if text != "" { let parent = b.top(); let _ = b.add(Node { kind: .Text, name: "", text, attrs: [], parent, kids: [] }) }
+        let _ = b.open.pop() ?? 0
+        at = if end < s.len() { std.num.min((s.find_from(">", end) ?? s.len()) + 1, s.len()) } else { end }
+    }
+    b.enter_body()
+    let Builder { nodes, .. } = move b
+    Page { nodes }
+}
+
+pub fn Page.is_element(p: Page, at: u64) -> bool { p.nodes[at].kind is .Element }
+pub fn Page.attr(p: Page, at: u64, name: str) -> Option<str> { for a in p.nodes[at].attrs { if a.0 == name { return .Some(a.1.clone()) } }; .None }
+pub fn Page.name(p: Page, at: u64) -> str { p.nodes[at].name.clone() }
+pub fn Page.children(p: Page, at: u64) -> Vec<u64> { p.nodes[at].kids.filter({ k => p.is_element(k) }) }
+
+pub fn Page.text(p: Page, at: u64) -> str { let out = ""; p.push_text(at, mut out); out }
+priv fn Page.push_text(p: Page, at: u64, mut out: str) {
+    if p.nodes[at].kind is .Text { out.push(p.nodes[at].text) }
+    for k in p.nodes[at].kids { p.push_text(k, mut out) }
+}
+
+pub fn Page.inner(p: Page, at: u64) -> str { let out = ""; for k in p.nodes[at].kids { p.push_html(k, mut out) }; out }
+pub fn Page.outer(p: Page, at: u64) -> str { if p.nodes[at].kind is .Root { return p.inner(at) }; let out = ""; p.push_html(at, mut out); out }
+priv fn escaped(s: str) -> str { s.replace("&", "&amp;").replace("\u{a0}", "&nbsp;").replace("<", "&lt;").replace(">", "&gt;") }
+priv fn Page.push_html(p: Page, at: u64, mut out: str) {
+    let raw = listed(" style script xmp iframe noembed noframes plaintext noscript ", p.nodes[p.nodes[at].parent].name)
+    match p.nodes[at].kind {
+        .Root => {}
+        .Text => out.push(if raw { p.nodes[at].text.clone() } else { escaped(p.nodes[at].text) }),
+        .Comment => out.push("<!--${p.nodes[at].text}-->"),
+        .Doctype => out.push("<!DOCTYPE ${p.nodes[at].text}>"),
+        .Element => {
+            let name = p.nodes[at].name.clone()
+            out.push("<$name")
+            for a in p.nodes[at].attrs { out.push(" ${a.0}=\"${a.1.replace("&", "&amp;").replace("\u{a0}", "&nbsp;").replace("\"", "&quot;")}\"") }
+            out.push(">")
+            if listed(VOID, name) { return }
+            for k in p.nodes[at].kids { p.push_html(k, mut out) }
+            out.push("</$name>")
+        }
+    }
+}
+
+/// The element before or after this one under the same parent.
+pub fn Page.beside(p: Page, at: u64, after: bool) -> Option<u64> {
+    if at == 0 { return .None }
+    let all = p.children(p.nodes[at].parent)
+    let i = all.index_of(at) ?? return .None
+    if after { all.get_cloned(i + 1) } else if i > 0 { .Some(all[i - 1]) } else { .None }
+}
+
+/// What must hold for an element to match.
+priv enum Need {
+    Tag(str)
+    Attr { name: str, how: str, value: str, fold: bool }
+    /// One of these elements, or none of them.
+    Among { found: Vec<bool>, want: bool }
+    Has(str)
+    Contains { text: str, fold: bool }
+    /// Its place among its siblings, `a * n + b`.
+    Nth { a: i64, b: i64, last: bool, alike: bool }
+    Empty, Filled, Root, Heading
+    /// The place in everything matched so far.
+    Place { how: str, n: i64 }
+    Never
+}
+
+priv struct Hop { join: u8, needs: Vec<Need> }
+
+priv struct BadSelector {}
+
+priv fn name_end(s: str, from: u64) -> u64 {
+    let at = from
+    while at < s.len() {
+        let c = s.byte(at)
+        if c == '\\' && at + 1 < s.len() { at += 2; while at < s.len() && !s.is_char_boundary(at) { at += 1 }; continue }
+        if !(std.text.is_ascii_alnum(c) || c == '-' || c == '_' || c >= 128) { break }
+        at += 1
+    }
+    at
+}
+priv fn unescaped(s: str) -> str {
+    if !s.contains("\\") { return s.clone() }
+    let out = std.bytes.Bytes.new()
+    let at: u64 = 0
+    while at < s.len() {
+        if s.byte(at) != '\\' { out.push_byte(s.byte(at)); at += 1; continue }
+        let end = std.num.min(std.text.skip_bytes(s, at + 1, { c => std.text.is_ascii_hexdigit(c) }), at + 7)
+        if end == at + 1 { at += 1; if at < s.len() { out.push_byte(s.byte(at)); at += 1 }; continue }
+        let code: u32 = 0
+        for i in at + 1..end { code = code * 16 + (std.enc.hex_nibble(s.byte(i)) ?? 0).to_u32() }
+        let text = ""
+        text.push_scalar(if code < 0x110000 && (code < 0xd800 || code > 0xdfff) { code } else { 0xfffd })
+        out.push_str(text)
+        at = if end < s.len() && std.text.is_ascii_space(s.byte(end)) { end + 1 } else { end }
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+/// Just past the bracket that closes the one at `at`.
+priv fn past_bracket(s: str, from: u64) -> u64 fails { BadSelector } {
+    let depth: u64 = 0
+    let quote: u8 = 0
+    let at = from
+    while at < s.len() {
+        let c = s.byte(at)
+        if c == '\\' { at += 2; continue }
+        if quote != 0 { if c == quote { quote = 0 } } else if c == '"' || c == '\'' { quote = c } else if c == '(' || c == '[' { depth += 1 } else if c == ')' || c == ']' { depth -= 1; if depth == 0 { return at + 1 } }
+        at += 1
+    }
+    fail BadSelector {}
+}
+priv fn unquoted(s: str) -> str {
+    let t = std.text.trim(s)
+    if t.len() >= 2 && (t.byte(0) == '"' || t.byte(0) == '\'') && t.byte(t.len() - 1) == t.byte(0) { return unescaped(t[1..t.len() - 1].clone()) }
+    unescaped(t)
+}
+
+/// `odd`, `3` or `2n+1`.
+priv fn nth_of(given: str) -> (i64, i64) fails { BadSelector } {
+    let t = std.text.ascii_lower_str(std.text.join(std.text.split_whitespace(given), ""))
+    if t == "odd" { return (2, 1) }
+    if t == "even" { return (2, 0) }
+    let at = t.find("n") ?? return (0, std.num.parse_i64(t.replace("+", "")) ?? fail BadSelector {})
+    let a = match t[..at].clone().replace("+", "") { "" => 1, "-" => -1, n => std.num.parse_i64(n) ?? fail BadSelector {} }
+    let b = t[at + 1..].clone().replace("+", "")
+    (a, if b == "" { 0 } else { std.num.parse_i64(b) ?? fail BadSelector {} })
+}
+priv fn is_nth(place: i64, a: i64, b: i64) -> bool { if a == 0 { place == b } else { (place - b) % a == 0 && (place - b) / a >= 0 } }
+
+priv fn Page.pseudo(p: Page, name: str, inside: Option<str>) -> Need fails { BadSelector } {
+    let given = inside.clone() ?? ""
+    let count: i64 = 0
+    if name == "eq" || name == "gt" || name == "lt" || name == "nth" { count = std.num.parse_i64(std.text.trim(given)) ?? fail BadSelector {} }
+    match name {
+        "first-child" => .Nth { a: 0, b: 1, last: false, alike: false },
+        "last-child" => .Nth { a: 0, b: 1, last: true, alike: false },
+        "first-of-type" => .Nth { a: 0, b: 1, last: false, alike: true },
+        "last-of-type" => .Nth { a: 0, b: 1, last: true, alike: true },
+        "nth-child" => { let n = nth_of(given)?; .Nth { a: n.0, b: n.1, last: false, alike: false } }
+        "nth-last-child" => { let n = nth_of(given)?; .Nth { a: n.0, b: n.1, last: true, alike: false } }
+        "nth-of-type" => { let n = nth_of(given)?; .Nth { a: n.0, b: n.1, last: false, alike: true } }
+        "nth-last-of-type" => { let n = nth_of(given)?; .Nth { a: n.0, b: n.1, last: true, alike: true } }
+        "not" => .Among { found: p.matches(given, 0)?, want: false },
+        "is" | "where" | "matches" | "any" => .Among { found: p.matches(given, 0)?, want: true },
+        "has" => { if given.contains(":has(") { fail BadSelector {} }; let _ = p.matches(given, 0)?; .Has(given) }
+        "contains" => .Contains { text: unquoted(given), fold: false },
+        "icontains" => .Contains { text: std.text.lower(unquoted(given)), fold: true },
+        "empty" => .Empty,
+        "parent" => .Filled,
+        "root" => .Root,
+        "header" => .Heading,
+        "first" | "last" | "even" | "odd" => .Place { how: name.clone(), n: 0 },
+        "eq" | "nth" => .Place { how: "eq", n: count },
+        "gt" | "lt" => .Place { how: name.clone(), n: count },
+        "checked" | "selected" | "disabled" | "required" => .Attr { name: name.clone(), how: "", value: "", fold: false },
+        "link" | "any-link" => .Attr { name: "href", how: "", value: "", fold: false },
+        "hover" | "active" | "focus" | "visited" | "target" => .Never,
+        _ => fail BadSelector {},
+    }
+}
+
+priv fn attr_need(inside: str) -> Need fails { BadSelector } {
+    let s = std.text.trim(inside)
+    let end = name_end(s, 0)
+    if end == 0 { fail BadSelector {} }
+    let name = std.text.ascii_lower_str(unescaped(s[..end].clone()))
+    let at = past_spaces(s, end)
+    if at == s.len() { return .Attr { name, how: "", value: "", fold: false } }
+    let eq = s.find_from("=", at) ?? fail BadSelector {}
+    let how = s[at..eq + 1].clone()
+    if !listed(" = ~= |= ^= $$= *= != ", how) { fail BadSelector {} }
+    let rest = std.text.trim(s[eq + 1..])
+    let fold = false
+    if rest.ends_with(" i") || rest.ends_with("\"i") || rest.ends_with("'i") { fold = true; rest = std.text.trim(rest[..rest.len() - 1]) }
+    let value = unquoted(rest)
+    .Attr { name, how, value: if fold { std.text.lower(value) } else { value }, fold }
+}
+
+/// One selector without commas.
+priv fn Page.steps(p: Page, given: str) -> Vec<Hop> fails { BadSelector } {
+    let s = std.text.trim(given)
+    if s == "" { fail BadSelector {} }
+    let out: Vec<Hop> = []
+    let at: u64 = 0
+    let join: u8 = ' '
+    while at < s.len() {
+        let c = s.byte(at)
+        if std.text.is_ascii_space(c) || c == '>' || c == '+' || c == '~' {
+            let end = std.text.skip_bytes(s, at, { x => std.text.is_ascii_space(x) || x == '>' || x == '+' || x == '~' })
+            let mark = std.text.trim(s[at..end])
+            if mark.len() > 1 || end == s.len() { fail BadSelector {} }
+            join = if mark == "" { ' ' } else { mark.byte(0) }
+            at = end
+            continue
+        }
+        let step = Hop { join, needs: [] }
+        if c == '*' { at += 1 } else if name_end(s, at) > at { let end = name_end(s, at); step.needs.push(.Tag(std.text.ascii_lower_str(unescaped(s[at..end].clone())))); at = end }
+        while at < s.len() {
+            let mark = s.byte(at)
+            if mark == '[' { let end = past_bracket(s, at)?; step.needs.push(attr_need(s[at + 1..end - 1])?); at = end; continue }
+            if mark != '#' && mark != '.' && mark != ':' { break }
+            if mark == ':' && at + 1 < s.len() && s.byte(at + 1) == ':' { fail BadSelector {} }
+            let end = name_end(s, at + 1)
+            if end == at + 1 { fail BadSelector {} }
+            let name = unescaped(s[at + 1..end].clone())
+            at = end
+            match mark {
+                '#' => step.needs.push(.Attr { name: "id", how: "=", value: name, fold: false }),
+                '.' => step.needs.push(.Attr { name: "class", how: "~=", value: name, fold: false }),
+                _ => {
+                    let inside: Option<str> = .None
+                    if at < s.len() && s.byte(at) == '(' { let shut = past_bracket(s, at)?; inside = .Some(s[at + 1..shut - 1].clone()); at = shut }
+                    step.needs.push(p.pseudo(std.text.ascii_lower_str(name), inside)?)
+                }
+            }
+        }
+        if at < s.len() && !(std.text.is_ascii_space(s.byte(at)) || s.byte(at) == '>' || s.byte(at) == '+' || s.byte(at) == '~') { fail BadSelector {} }
+        out.push(move step)
+        join = ' '
+    }
+    if out.is_empty() { fail BadSelector {} }
+    out
+}
+
+/// A selector list, cut at its outer commas.
+priv fn selector_parts(s: str) -> Vec<str> fails { BadSelector } {
+    let out: Vec<str> = []
+    let from: u64 = 0
+    let at: u64 = 0
+    while at < s.len() {
+        let c = s.byte(at)
+        if c == '(' || c == '[' { at = past_bracket(s, at)?; continue }
+        if c == ',' { out.push(s[from..at].clone()); from = at + 1 }
+        at += if c == '\\' { 2 } else { 1 }
+    }
+    out.push(s[from..].clone())
+    out
+}
+
+priv fn attr_fits(have: str, how: str, want: str) -> bool {
+    match how {
+        "" => true,
+        "=" => have == want,
+        "~=" => want != "" && std.text.split_whitespace(have).contains(want),
+        "|=" => have == want || have.starts_with("$want-"),
+        "^=" => want != "" && have.starts_with(want),
+        "$$=" => want != "" && have.ends_with(want),
+        "*=" => want != "" && have.contains(want),
+        _ => have != want,
+    }
+}
+
+priv fn Page.fits(p: Page, at: u64, need: Need) -> bool {
+    match need {
+        .Tag(name) => p.nodes[at].name == name,
+        .Attr { name, how, value, fold } => { let have = p.attr(at, name) ?? return how == "!="; attr_fits(if fold { std.text.lower(have) } else { have }, how, value) }
+        .Among { found, want } => found[at] == want,
+        .Has(inside) => !p.select(inside, at).is_empty(),
+        .Contains { text, fold } => { let all = p.text(at); (if fold { std.text.lower(all) } else { all }).contains(text) }
+        .Nth { a, b, last, alike } => {
+            let name = p.nodes[at].name.clone()
+            let all = p.children(p.nodes[at].parent)
+            if alike { all.retain { k => p.nodes[k].name == name } }
+            let i = all.index_of(at) ?? return false
+            is_nth(if last { all.len() - i } else { i + 1 }.to_i64(), a, b)
+        }
+        .Empty => !p.nodes[at].kids.any({ k => p.is_element(k) || p.nodes[k].kind is .Text }),
+        .Filled => p.nodes[at].kids.any({ k => p.is_element(k) || p.nodes[k].kind is .Text }),
+        .Root => p.nodes[at].parent == 0,
+        .Heading => listed(HEADINGS, p.nodes[at].name),
+        .Place { .. } => true,
+        .Never => false,
+    }
+}
+
+priv fn in_place(i: u64, count: u64, how: str, n: i64) -> bool {
+    let at = i.to_i64()
+    let n = if n < 0 { n + count.to_i64() } else { n }
+    match how { "first" => at == 0, "last" => i + 1 == count, "even" => at % 2 == 0, "odd" => at % 2 == 1, "eq" => at == n, "gt" => at > n, _ => at < n }
+}
+
+/// Which elements are under `root`.
+priv fn Page.under(p: Page, root: u64) -> Vec<bool> {
+    let out = Vec.filled(p.nodes.len(), false)
+    for i in root + 1..p.nodes.len() { out[i] = p.nodes[i].parent == root || out[p.nodes[i].parent] }
+    out
+}
+
+/// Which elements match, among those under `root`. Ancestors named by the selector may be above `root`.
+priv fn Page.matches(p: Page, selector: str, root: u64) -> Vec<bool> fails { BadSelector } {
+    let size = p.nodes.len()
+    let inside = p.under(root)
+    let out = Vec.filled(size, false)
+    for part in selector_parts(selector)? {
+        let steps = p.steps(part)?
+        let from_root = steps[0].join != ' ' || steps.any({ s => s.needs.any({ n => n is .Place { .. } }) })
+        let now = Vec.filled(size, false)
+        for i in 0..steps.len() {
+            let reach = Vec.filled(size, false)
+            if i == 0 && steps[0].join == ' ' { for n in 0..size { reach[n] = !from_root || inside[n] } } else {
+                if i == 0 { now[root] = true }
+                match steps[i].join {
+                    ' ' => for n in 1..size { let up = p.nodes[n].parent; reach[n] = now[up] || reach[up] },
+                    '>' => for n in 1..size { reach[n] = now[p.nodes[n].parent] },
+                    how => for up in 0..size {
+                        let seen = false
+                        for k in p.children(up) { reach[k] = seen; if how == '+' { seen = now[k] } else if now[k] { seen = true } }
+                    },
+                }
+            }
+            let next = Vec.filled(size, false)
+            for n in 1..size { if reach[n] && p.is_element(n) { next[n] = steps[i].needs.all({ need => p.fits(n, need) }) } }
+            for need in steps[i].needs { if need is .Place { how, n } {
+                let count: u64 = 0
+                for hit in next { if hit { count += 1 } }
+                let at: u64 = 0
+                for k in 0..size { if next[k] { next[k] = in_place(at, count, how, n); at += 1 } }
+            } }
+            now = move next
+        }
+        for n in 0..size { if now[n] && inside[n] { out[n] = true } }
+    }
+    out
+}
+
+/// The elements under `root` a selector finds, in page order. One that can't be read finds nothing.
+pub fn Page.select(p: Page, selector: str, root: u64) -> Vec<u64> {
+    if selector.len() > 4000 { return [] }
+    let found = (try p.matches(selector, root)).ok() ?? return []
+    let out: Vec<u64> = []
+    for i in 0..found.len() { if found[i] { out.push(i) } }
+    out
+}
+
+test "pages get the shape a browser gives them" {
+    assert parse_page("<title>a &amp; b</title><p>one<p>two<br>x</b><ul><li>1<li>2</ul>").outer(0) == "<html><head><title>a &amp; b</title></head><body><p>one</p><p>two<br>x</p><ul><li>1</li><li>2</li></ul></body></html>"
+    assert parse_page("<!DOCTYPE html><table><tr><td>a<td>b<tr><td>c</table>d").outer(0) == "<!DOCTYPE html><html><head></head><body><table><tbody><tr><td>a</td><td>b</td></tr><tr><td>c</td></tr></tbody></table>d</body></html>"
+    let p = parse_page("<script>if (a < b && '</div>') {}</script><div data-x='1 &quot;2' hidden>é</div>")
+    assert p.text(p.select("script", 0)[0]) == "if (a < b && '</div>') {}"
+    assert p.outer(p.select("div", 0)[0]) == "<div data-x=\"1 &quot;2\" hidden=\"\">é</div>"
+}
+
+priv fn texts(p: Page, selector: str) -> str { std.text.join([p.text(n) for n in p.select(selector, 0)], ",") }
+
+test "selectors find what they name, in page order" {
+    let p = parse_page("<div id=a class='x y'><a href='/1'>One</a><span>s</span><a href='/2' title='T'>Two</a></div><div class=x><p><a>Three</a></p></div>")
+    assert texts(p, "a") == "One,Two,Three" && texts(p, "div.x > a") == "One,Two" && texts(p, "#a a:last-child, p a") == "Two,Three"
+    assert texts(p, "a[href^='/'][title]") == "Two" && texts(p, "span + a") == "Two" && texts(p, "a ~ span") == "s" && texts(p, "a:not([href])") == "Three"
+    assert texts(p, "a:contains(\"wo\")") == "Two" && texts(p, "div:has(p) a") == "Three" && texts(p, "a:eq(1)") == "Two" && texts(p, "a:nth-child(odd)") == "One,Two,Three"
+    assert texts(p, "a[") == "" && texts(p, "") == "" && texts(p, "a:unknown") == ""
+    let second = p.select("div", 0)[1]
+    assert p.select("> a", second).is_empty() && p.select("div a", second).len() == 1 && p.beside(second, false) == .Some(p.select("#a", 0)[0])
+}
+
+test "a page nested without end stays shallow" {
+    let p = parse_page(std.text.repeat("<div>", 5000))
+    assert p.select("div", 0).len() == 5000 && p.outer(0).len() > 5000
+}

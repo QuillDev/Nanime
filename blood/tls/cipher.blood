@@ -1,0 +1,43 @@
+/// AES through OpenSSL.
+namespace nako_tls
+
+priv const SET_IV_LEN: i32 = 0x9
+priv const SET_TAG: i32 = 0x11
+
+priv fn aes_name(key: u64, gcm: bool) -> Option<std.ffi.CStr> {
+    match key {
+        16 => .Some(if gcm { c"AES-128-GCM" } else { c"AES-128-CBC" }),
+        24 => .Some(if gcm { c"AES-192-GCM" } else { c"AES-192-CBC" }),
+        32 => .Some(if gcm { c"AES-256-GCM" } else { c"AES-256-CBC" }),
+        _ => .None,
+    }
+}
+
+/// None for a key or IV of the wrong size, broken padding or a tag that doesn't match.
+priv fn run_aes(key: [u8], iv: [u8], data: [u8], tag: Option<[u8]>, encrypt: bool) -> Option<Vec<u8>> needs { Native } {
+    let name = aes_name(key.len(), tag.is_some()) ?? return .None
+    if data.len() > 0x3fffffff || iv.is_empty() || iv.len() > 1024 || (tag.is_none() && iv.len() != 16) || !init() { return .None }
+    let ctx = Native.cipher_context()
+    if ctx == 0 { return .None }
+    defer { Native.free_cipher(ctx); Native.clear() }
+    let way: i32 = if encrypt { 1 } else { 0 }
+    if Native.start_cipher(ctx, Native.cipher(name), 0, .None, .None, way) != 1 { return .None }
+    if tag is .Some(t) {
+        let copy = std.slice.to_vec(t)
+        if Native.set_cipher(ctx, SET_IV_LEN, iv.len().to_i32(), mut copy) != 1 { return .None }
+        if Native.set_cipher(ctx, SET_TAG, copy.len().to_i32(), mut copy) != 1 { return .None }
+    }
+    if Native.start_cipher(ctx, 0, 0, .Some(key), .Some(iv), way) != 1 { return .None }
+    let out = Vec.zeroed_u8(data.len() + 32)
+    let made: i32 = 0
+    if !data.is_empty() && Native.run_cipher(ctx, mut out, mut made, data, data.len().to_i32()) != 1 { return .None }
+    let rest = Vec.zeroed_u8(32)
+    let more: i32 = 0
+    if Native.end_cipher(ctx, mut rest, mut more) != 1 { return .None }
+    out.truncate(made.to_u64())
+    for i in 0..more.to_u64() { out.push(rest[i]) }
+    .Some(out)
+}
+
+pub fn aes_cbc(key: [u8], iv: [u8], data: [u8], encrypt: bool) -> Option<Vec<u8>> needs { Native } { run_aes(key, iv, data, .None, encrypt) }
+pub fn open_aes_gcm(key: [u8], iv: [u8], data: [u8], tag: [u8]) -> Option<Vec<u8>> needs { Native } { run_aes(key, iv, data, .Some(tag), false) }

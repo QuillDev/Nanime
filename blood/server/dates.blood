@@ -1,0 +1,235 @@
+/// Dates as sites write them, for source plugins: timestamps, ISO, a given pattern, "3 days ago", or a guess. As in
+/// Mangayomi, one that can't be read is now.
+namespace nanime.server
+
+/// Milliseconds since 1970, by this machine's wall clock when `local`.
+@derive(Copy, std.Eq)
+pub struct Moment { ms: i64, local: bool }
+
+/// Month names by language, in lower case and without a final dot.
+priv const MONTHS: [(str, str); 17] = [
+    ("en", "january|jan,february|feb,march|mar,april|apr,may,june|jun,july|jul,august|aug,september|sep,october|oct,november|nov,december|dec")
+    ("es", "enero|ene,febrero|feb,marzo|mar,abril|abr,mayo|may,junio|jun,julio|jul,agosto|ago,septiembre|sep,octubre|oct,noviembre|nov,diciembre|dic")
+    ("fr", "janvier|janv,février|févr,mars,avril|avr,mai,juin,juillet|juil,août,septembre|sept,octobre|oct,novembre|nov,décembre|déc")
+    ("pt", "janeiro|jan,fevereiro|fev,março|mar,abril|abr,maio|mai,junho|jun,julho|jul,agosto|ago,setembro|set,outubro|out,novembro|nov,dezembro|dez")
+    ("pt_BR", "janeiro|jan,fevereiro|fev,março|mar,abril|abr,maio|mai,junho|jun,julho|jul,agosto|ago,setembro|set,outubro|out,novembro|nov,dezembro|dez")
+    ("id", "januari|jan,februari|feb,maret|mar,april|apr,mei,juni|jun,juli|jul,agustus|agt,september|sep,oktober|okt,november|nov,desember|des")
+    ("it", "gennaio|gen,febbraio|feb,marzo|mar,aprile|apr,maggio|mag,giugno|giu,luglio|lug,agosto|ago,settembre|set,ottobre|ott,novembre|nov,dicembre|dic")
+    ("ru", "января|январь|янв,февраля|февраль|фев,марта|март|мар,апреля|апрель|апр,мая|май,июня|июнь|июн,июля|июль|июл,августа|август|авг,сентября|сентябрь|сент,октября|октябрь|окт,ноября|ноябрь|нояб,декабря|декабрь|дек")
+    ("de", "januar|jan|jan,februar|feb|feb,märz|mär,april|apr|apr,mai,juni|jun,juli|jul,august|aug|aug,september|sep|sep,oktober|okt|okt,november|nov|nov,dezember|dez|dez")
+    ("tr", "ocak|oca,şubat|şub,mart|mar,nisan|nis,mayıs|may,haziran|haz,temmuz|tem,ağustos|ağu,eylül|eyl,ekim|eki,kasım|kas,aralık|ara")
+    ("vi", "tháng 01|tháng một|thg 1,tháng 02|tháng hai|thg 2,tháng 03|tháng ba|thg 3,tháng 04|tháng tư|thg 4,tháng 05|tháng năm|thg 5,tháng 06|tháng sáu|thg 6,tháng 07|tháng bảy|thg 7,tháng 08|tháng tám|thg 8,tháng 09|tháng chín|thg 9,tháng 10|tháng mười|thg 10,tháng 11|tháng mười một|thg 11,tháng 12|tháng mười hai|thg 12")
+    ("ar", "يناير,فبراير,مارس,أبريل,مايو,يونيو,يوليو,أغسطس,سبتمبر,أكتوبر,نوفمبر,ديسمبر")
+    ("ja", "1月,2月,3月,4月,5月,6月,7月,8月,9月,10月,11月,12月")
+    ("ko", "1월,2월,3월,4월,5월,6월,7월,8월,9월,10월,11월,12월")
+    ("zh", "一月|1月,二月|2月,三月|3月,四月|4月,五月|5月,六月|6月,七月|7月,八月|8月,九月|9月,十月|10月,十一月|11月,十二月|12月")
+    ("th", "มกราคม|ม.ค,กุมภาพันธ์|ก.พ,มีนาคม|มี.ค,เมษายน|เม.ย,พฤษภาคม|พ.ค,มิถุนายน|มิ.ย,กรกฎาคม|ก.ค,สิงหาคม|ส.ค,กันยายน|ก.ย,ตุลาคม|ต.ค,พฤศจิกายน|พ.ย,ธันวาคม|ธ.ค")
+    ("pl", "stycznia|styczeń|sty,lutego|luty|lut,marca|marzec|mar,kwietnia|kwiecień|kwi,maja|maj,czerwca|czerwiec|cze,lipca|lipiec|lip,sierpnia|sierpień|sie,września|wrzesień|wrz,października|październik|paź,listopada|listopad|lis,grudnia|grudzień|gru")
+]
+
+priv const NUMERIC: str = "yyyy-MM-dd|dd/MM/yyyy|MM/dd/yyyy|yyyy/MM/dd|dd-MM-yyyy|MM-dd-yyyy|dd.MM.yyyy|MM.dd.yyyy|yyyy.MM.dd"
+priv const WRITTEN: str = "dd MMMM yyyy|MMMM dd, yyyy|yyyy MMMM dd|dd MMM yyyy|MMM dd yyyy|yyyy MMM dd|dd MMMM, yyyy|yyyy, MMMM dd|MMMM dd yyyy|MMM dd, yyyy|dd 'de' MMMM 'de' yyyy|yyyy'年'M'月'd"
+priv const ISO: str = "yyyy-MM-dd'T'HH:mm:ss.SX|yyyy-MM-dd'T'HH:mm:ssX|yyyy-MM-dd'T'HH:mmX|yyyy-MM-dd'T'HH:mm:ss.S|yyyy-MM-dd'T'HH:mm:ss|yyyy-MM-dd'T'HH:mm|yyyy-MM-dd|yyyy-MM"
+
+priv const TODAY: str = "today|hoy|aujourd'hui|oggi|heute|bugün|hari ini|اليوم|今天|hôm nay"
+priv const YESTERDAY: str = "yesterday|ayer|hier|ieri|gestern|dün|kemarin|يوم واحد|أمس|昨天|hôm qua"
+priv const BEFORE_THAT: str = "يومين|anteayer|avant-hier|l'altro ieri|vorgestern|前天|hôm kia"
+/// Tried in this order, as Mangayomi does. The short ones match loosely on purpose.
+priv const UNITS: [(str, i64); 7] = [
+    ("hari|gün|jour|día|dia|day|วัน|ngày|giorni|أيام|天|d|tage|tag", 86_400)
+    ("jam|saat|heure|hora|hour|ชั่วโมง|giờ|ore|ساعة|小时|h|stunden|stunde", 3600)
+    ("menit|dakika|min|minute|minuto|นาที|دقائق|m|minuten", 60)
+    ("detik|segundo|second|วินาที|sec|s|sekunden", 1)
+    ("week|semana|semaine|woche|settimana|tuần|w", 604_800)
+    ("month|mes|mois|monat|mese|tháng|mês", 2_592_000)
+    ("year|año|an|jahr|anno|năm|ano", 31_536_000)
+]
+
+priv fn months_of(locale: str) -> Option<str> { for m in MONTHS { if m.0 == locale { return .Some(m.1.clone()) } }; .None }
+
+/// The month named at `at` and where its name ends. The longest name wins.
+priv fn month_at(text: str, at: u64, names: str) -> Option<(i64, u64)> {
+    let found: Option<(i64, u64)> = .None
+    let longest: u64 = 0
+    let n: i64 = 0
+    for month in names.split(",") {
+        n += 1
+        for name in month.split("|") { if name.len() > longest && std.text.matches_at(text, at, name) { longest = name.len(); found = .Some((n, at + longest)) } }
+    }
+    let f = found ?? return .None
+    .Some((f.0, if f.1 < text.len() && text.byte(f.1) == '.' { f.1 + 1 } else { f.1 }))
+}
+
+/// Up to `most` digits.
+priv fn digits_at(text: str, at: u64, most: u64) -> Option<(i64, u64)> {
+    let end = std.num.min(past_digits(text, at), at + most)
+    if end == at { return .None }
+    .Some((std.num.parse_i64(text[at..end]) ?? return .None, end))
+}
+
+/// `Z`, `+01:30` or `+0130`, in seconds.
+priv fn zone_at(text: str, at: u64) -> Option<(i64, u64)> {
+    if at >= text.len() { return .None }
+    let c = text.byte(at)
+    if c == 'z' { return .Some((0, at + 1)) }
+    if c != '+' && c != '-' { return .None }
+    let h = digits_at(text, at + 1, 2) ?? return .None
+    let next = if h.1 < text.len() && text.byte(h.1) == ':' { h.1 + 1 } else { h.1 }
+    let m = digits_at(text, next, 2) ?? (0, h.1)
+    let secs = h.0 * 3600 + m.0 * 60
+    .Some((if c == '-' { 0 - secs } else { secs }, m.1))
+}
+
+/// Reads `given` by a pattern such as `MMMM d, yyyy`. What it leaves out comes from `now`, the local time.
+priv fn by_pattern(given: str, pattern: str, names: str, now: i64) -> Option<Moment> {
+    let text = std.text.lower(given)
+    let today = std.time.at_offset(std.time.Timestamp { ns: now * 1_000_000 }, 0)
+    let year = today.date.year.to_i64()
+    let month = today.date.month.to_i64()
+    let day = today.date.day.to_i64()
+    let hour: i64 = 0
+    let minute: i64 = 0
+    let second: i64 = 0
+    let ms: i64 = 0
+    let half: i64 = -1
+    let zone: Option<i64> = .None
+    let at: u64 = 0
+    let i: u64 = 0
+    let dated = false
+    while i < pattern.len() {
+        let c = pattern.byte(i)
+        if c == '\'' {
+            let end = pattern.find_from("'", i + 1) ?? return .None
+            let word = if end == i + 1 { "'" } else { std.text.lower(pattern[i + 1..end].clone()) }
+            if !std.text.matches_at(text, at, word) { return .None }
+            at += word.len()
+            i = end + 1
+            continue
+        }
+        if !std.text.is_ascii_alpha(c) {
+            if at >= text.len() || text.byte(at) != c { return .None }
+            at += 1
+            i += 1
+            continue
+        }
+        let end = std.text.skip_bytes(pattern, i, { x => x == c })
+        let size = end - i
+        i = end
+        if (c == 'M' || c == 'L') && size > 2 {
+            let m = month_at(text, at, names) ?? return .None
+            month = m.0
+            at = m.1
+            if !dated { day = 1; dated = true }
+            continue
+        }
+        if c == 'E' || c == 'e' || c == 'c' || c == 'i' {
+            let stop = std.text.skip_bytes(text, at, { x => std.text.is_ascii_alpha(x) || x >= 128 || x == '.' })
+            if stop == at { return .None }
+            at = stop
+            continue
+        }
+        if c == 'a' {
+            if std.text.matches_at(text, at, "am") || std.text.matches_at(text, at, "a.m.") { half = 0 } else if std.text.matches_at(text, at, "pm") || std.text.matches_at(text, at, "p.m.") { half = 1 } else { return .None }
+            at += if text.byte(at + 1) == '.' { 4 } else { 2 }
+            continue
+        }
+        if c == 'X' || c == 'x' { let z = zone_at(text, at) ?? return .None; zone = .Some(z.0); at = z.1; continue }
+        let from = at
+        let n = digits_at(text, at, match c { 'y' | 'u' => if size == 2 { 2 } else { 4 }, 'S' => 18, _ => 2 }) ?? return .None
+        at = n.1
+        match c {
+            'y' | 'u' => { year = if size == 2 { let base = year - year % 100; let guess = base + n.0; if guess > year + 50 { guess - 100 } else if guess < year - 49 { guess + 100 } else { guess } } else { n.0 }; if !dated { month = 1; day = 1 } }
+            'M' | 'L' => { month = n.0; if !dated { day = 1 }; dated = true }
+            'd' => { day = n.0; dated = true }
+            'H' | 'h' | 'k' | 'K' => hour = n.0 % 24,
+            'm' => minute = n.0,
+            's' => second = n.0,
+            'S' => ms = std.f64.round((std.num.parse_f64("0.${text[from..at]}") ?? 0.0) * 1000.0).to_i64(),
+            _ => return .None,
+        }
+    }
+    if std.text.trim(text[at..].clone()) != "" || month < 1 || month > 12 || day < 1 || day > 31 || minute > 59 || second > 59 || year < 1700 || year > 2200 { return .None }
+    if half >= 0 { hour = hour % 12 + half * 12 }
+    let date = (try std.time.date(year.to_i32(), std.time.Month(month.to_u8()), std.time.Day(day.to_u8()))).ok() ?? return .None
+    let secs = std.time.days_from_civil(date) * 86_400 + hour * 3600 + minute * 60 + second
+    .Some(Moment { ms: (secs - (zone ?? 0)) * 1000 + ms, local: zone.is_none() })
+}
+
+priv fn by_any(text: str, patterns: str, names: str, now: i64) -> Option<Moment> {
+    for p in patterns.split("|") { if by_pattern(text, p, names, now) is .Some(m) { return .Some(m) } }
+    .None
+}
+
+priv fn begins(text: str, words: str) -> bool { words.split("|").any({ w => text.starts_with(w) }) }
+
+/// `1st` as `1`.
+priv fn without_ordinals(text: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let at: u64 = 0
+    while at < text.len() {
+        out.push_byte(text.byte(at))
+        at += 1
+        if !std.text.is_ascii_digit(text.byte(at - 1)) || at + 2 > text.len() || !text.is_char_boundary(at) || !text.is_char_boundary(at + 2) { continue }
+        let end = std.text.ascii_lower_str(text[at..at + 2].clone())
+        if (end == "st" || end == "nd" || end == "rd" || end == "th") && (at + 2 == text.len() || !std.text.is_ascii_alnum(text.byte(at + 2))) { at += 2 }
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+/// `now` is in milliseconds, and `offset` is how many this machine's clock is ahead of UTC.
+pub fn read_date(given: str, format: str, locale: str, now: i64, offset: i64) -> Moment {
+    let text = std.text.trim(given)
+    let clock = now + offset
+    let midnight = clock - std.i64.rem_floor(clock, 86_400_000)
+    if text != "" && past_digits(text, 0) == text.len() { let n = std.num.parse_i64(text) ?? now; return Moment { ms: if text.len() == 10 { n * 1000 } else { n }, local: false } }
+    let low = std.text.lower(text)
+    if text.contains("T") { if by_any(text, ISO, "", clock) is .Some(m) { return m } } else {
+        if begins(low, TODAY) { return Moment { ms: midnight, local: true } }
+        if begins(low, YESTERDAY) { return Moment { ms: midnight - 86_400_000, local: true } }
+        if begins(low, BEFORE_THAT) { return Moment { ms: midnight - 172_800_000, local: true } }
+    }
+    let plain = without_ordinals(text)
+    let names = months_of(locale) ?? months_of(locale.replace("-", "_").split("_")[0]) ?? months_of("en") ?? ""
+    if format != "" && by_pattern(plain, format, names, clock) is .Some(m) { return m }
+    if std.text.skip_bytes(low, 0, { c => c < 128 && !std.text.is_ascii_lower(c) }) == low.len() { if by_any(plain, NUMERIC, names, clock) is .Some(m) { return m } } else {
+        if months_of(locale) is .Some(own) && by_any(plain, WRITTEN, own, clock) is .Some(m) { return m }
+        for l in MONTHS { if by_any(plain, WRITTEN, l.1, clock) is .Some(m) { return m } }
+    }
+    let first = std.text.skip_bytes(low, 0, { c => !std.text.is_ascii_digit(c) })
+    if digits_at(low, first, 6) is .Some(n) {
+        for u in UNITS { if u.0.split("|").any({ w => low.contains(w) }) {
+            // Days go by the calendar here, hours by the clock.
+            if u.1 >= 86_400 { return Moment { ms: clock - n.0 * u.1 * 1000, local: true } }
+            return Moment { ms: now - n.0 * u.1 * 1000, local: false }
+        } }
+    }
+    by_any(text, ISO, "", clock) ?? Moment { ms: now, local: false }
+}
+
+priv fn offset_at(ms: i64) -> i64 needs { std.sys.Clock } { (std.sys.Clock.zone_offset(std.time.Timestamp { ns: ms * 1_000_000 }) ?? 0) * 1000 }
+
+pub fn date_ms(given: str, format: str, locale: str) -> i64 needs { std.sys.Clock } {
+    let now = now_ms()
+    let m = read_date(given, format, locale, now, offset_at(now))
+    if !m.local { return m.ms }
+    // The clock may have changed between then and now, so ask what it was then.
+    m.ms - offset_at(m.ms - offset_at(m.ms))
+}
+
+priv fn sample(text: str, format: str, locale: str) -> Moment { read_date(text, format, locale, 1_697_198_400_000, 7_200_000) }
+priv fn day_ms(d: str) -> i64 { std.time.days_from_civil(std.time.parse_date(d) ?? std.time.civil_from_days(0)) * 86_400_000 }
+
+test "dates are read as sites write them" {
+    // 2023-10-13T12:00:00Z on a clock two hours ahead.
+    let now: i64 = 1_697_198_400_000
+    assert sample("1696172400", "", "") == Moment { ms: 1_696_172_400_000, local: false }
+    assert sample("2023-10-01T12:00:00Z", "", "") == Moment { ms: day_ms("2023-10-01") + 43_200_000, local: false }
+    assert sample("2023-10-01T12:00:00.5+02:00", "", "") == Moment { ms: day_ms("2023-10-01") + 36_000_500, local: false }
+    assert sample("October 1st, 2023", "MMMM d, yyyy", "en") == Moment { ms: day_ms("2023-10-01"), local: true }
+    assert sample("10/01/2023", "MM/dd/yyyy", "en").ms == day_ms("2023-10-01") && sample("10/01/2023", "", "").ms == day_ms("2023-01-10")
+    assert sample("12 octobre 2023", "", "").ms == day_ms("2023-10-12") && sample("2023年10月3日", "yyyy年M月d日", "ja").ms == day_ms("2023-10-03")
+    assert sample("Oct 3, 2023 9:05 PM", "MMM d, yyyy h:mm a", "en").ms == day_ms("2023-10-03") + 75_900_000
+    assert sample("3 days ago", "", "").ms == now + 7_200_000 - 259_200_000 && sample("2 hours ago", "", "").ms == now - 7_200_000
+    assert sample("Yesterday", "", "") == Moment { ms: day_ms("2023-10-12"), local: true } && sample("not a date at all", "", "").ms == now
+    assert sample("31/02/2023", "dd/MM/yyyy", "") == Moment { ms: now, local: false }
+}

@@ -52,4 +52,12 @@ pub shareable extern service Native {
     priv fn write(h: u64, @ptr data: [u8], n: i32) -> i32 = "SSL_write";
     priv fn finished(h: u64) -> i32 = "SSL_is_init_finished";
     priv fn shutdown(h: u64) -> i32 = "SSL_shutdown";
+
+    priv fn cipher(name: std.ffi.CStr) -> u64 = "EVP_get_cipherbyname";
+    priv fn cipher_context() -> u64 = "EVP_CIPHER_CTX_new";
+    priv fn free_cipher(ctx: u64) = "EVP_CIPHER_CTX_free";
+    priv fn start_cipher(ctx: u64, cipher: u64, engine: u64, @ptr key: Option<[u8]>, @ptr iv: Option<[u8]>, encrypt: i32) -> i32 = "EVP_CipherInit_ex";
+    priv fn set_cipher(ctx: u64, what: i32, n: i32, @ptr mut data: [u8]) -> i32 = "EVP_CIPHER_CTX_ctrl";
+    priv fn run_cipher(ctx: u64, @ptr mut out: [u8], mut made: i32, @ptr data: [u8], n: i32) -> i32 = "EVP_CipherUpdate";
+    priv fn end_cipher(ctx: u64, @ptr mut out: [u8], mut made: i32) -> i32 = "EVP_CipherFinal_ex";
 }
