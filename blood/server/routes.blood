@@ -81,5 +81,22 @@ pub fn answer(r: Request, site: Site) -> Reply needs { C, sql.Db, std.sys.Fs, st
         std.crypto.Argon2Error.InvalidParallelism => Reply.text(500, "Server error"),
         _ => { std.sys.Stdio.eprintln("nanime: ${http.method_name(r.method)} failed in the database"); Reply.text(500, "Server error") }
     }
+    if log_line(r, reply.status) is .Some(line) { std.sys.Stdio.write_out(std.bytes.of_str("$line\n")) ?? () }
     secured(reply, site.secure_cookies)
+}
+
+/// What the log says about a request. Pages and pictures that went fine aren't worth a line.
+priv fn log_line(r: Request, status: u16) -> Option<str> {
+    if !r.path.starts_with("/api") && !r.path.starts_with("/hls") && status < 400 { return .None }
+    // A party's id lets anyone in.
+    let party = "/api/watch-together/"
+    let path = if r.path.starts_with(party) && r.path.len() > party.len() { let end = r.path.find_from("/", party.len()) ?? r.path.len(); "${party}session${r.path[end..]}" } else { r.path.clone() }
+    let piece = if r.param("i") is .Some(i) { "&i=${i[..i.floor_char_boundary(std.num.min(i.len(), 20))].clone().replace("\n", " ").replace("\r", " ")}" } else { "" }
+    .Some("${http.method_name(r.method)} $path$piece -> $status")
+}
+
+test "the log names requests without giving away a party's id" {
+    let r = Request { method: .Get, path: "/api/watch-together/secret/party", query: [], headers: [], body: [], address: "" }
+    assert log_line(r, 200) == .Some("GET /api/watch-together/session/party -> 200") && log_line(Request { path: "/assets/a.js", ..r.clone() }, 200).is_none()
+    assert log_line(Request { path: "/hls/seg", query: [("i", "4")], ..r }, 404) == .Some("GET /hls/seg&i=4 -> 404")
 }
