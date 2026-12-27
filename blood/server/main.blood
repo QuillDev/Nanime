@@ -8,7 +8,7 @@ priv struct Missing { name: str }
 priv fn setting(name: str, otherwise: str) -> str needs { std.sys.Env } { std.sys.Env.var(name) ?? otherwise.clone() }
 
 pub fn main() -> u8 {
-    provide { std.sys.Host, std.tasks.PoolTasks, nako_sqlite.C, C, Tries.Memory } {
+    provide { std.sys.Host, std.tasks.PoolTasks, nako_sqlite.C, C, Tries.Memory, Gate.Memory } {
         try { run()?; 0 } catch {
             Missing { name } => { std.sys.Stdio.eprintln("nanime: set $name"); 2 }
             std.sys.IoError { path, kind } => { std.sys.Stdio.eprintln("nanime stopped: $kind $path"); 1 }
@@ -27,8 +27,9 @@ priv fn read_site() -> Site needs { std.sys.Env, std.sys.Process, std.sys.Random
     let given = setting("NANIME_PUBLIC_ORIGIN", "")
     let origin = if given == "" { "" } else { valid_origin(given, secure) ?? fail Missing { name: "NANIME_PUBLIC_ORIGIN to an exact origin compatible with cookie security" } }
     let here = std.sys.Fs.resolve(".")?
+    let media = std.path.normalize(std.path.join(here, setting("MEDIA_DIR", "media")))
     Site {
-        database: setting("NANIME_DATABASE", "$here/.nanime.sqlite"), media: setting("MEDIA_DIR", "$here/media"), dist: setting("NANIME_DIST", "$here/dist"),
+        database: setting("NANIME_DATABASE", "$here/.nanime.sqlite"), media, media_root: std.sys.Fs.resolve(media) ?? media.clone(), dist: setting("NANIME_DIST", "$here/dist"),
         origin, secure_cookies: secure, trust_proxy: setting("NANIME_TRUST_PROXY", "") == "true", release_dir: setting("NANIME_ANDROID_RELEASE_DIR", ""),
         dummy_hash: hash_password(random_token(32)?, std.sys.Random.bytes(32)?)?, program: std.sys.Process.self_path()?,
     }
@@ -39,11 +40,12 @@ priv fn prepare(site: Site, token: str) needs { nako_sqlite.C, std.sys.Clock } f
     provide { nako_sqlite.Open(site.database) } {
         let now = now_ms()
         migrate(token, now)?
+        import_progress(now)?
         let _ = sql"DELETE FROM sessions WHERE expires_at <= $now".exec()?
     }
 }
 
-priv fn run() needs { C, nako_sqlite.C, Tries, std.sys.Host, std.tasks.Tasks } fails { Missing, std.sys.IoError, std.Malformed, sql.Error, SetupTokenMissing, SetupTokenShort, std.os.Errno, std.crypto.Argon2Error } {
+priv fn run() needs { C, nako_sqlite.C, Tries, Gate, std.sys.Host, std.tasks.Tasks } fails { Missing, std.sys.IoError, std.Malformed, sql.Error, SetupTokenMissing, SetupTokenShort, std.os.Errno, std.crypto.Argon2Error } {
     let port = std.num.parse_u64(setting("PORT", "8096")) ?? fail Missing { name: "PORT to a number" }
     if port > 65_535 { fail Missing { name: "PORT to a port number" } }
     // Before any thread starts, so every thread leaves these signals to the watcher.
@@ -70,7 +72,7 @@ priv fn run() needs { C, nako_sqlite.C, Tries, std.sys.Host, std.tasks.Tasks } f
 
 /// Each worker has a database connection of its own, so one's transaction never blocks another's reads.
 priv fn work(jobs: std.sync.Channel<Job>, done: std.sync.Channel<Done>, waker: std.sys.Waker, site: Site)
-    needs { nako_sqlite.C, Tries, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio }
+    needs { nako_sqlite.C, Tries, Gate, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio }
 {
     try {
         provide { nako_sqlite.Open(site.database) } {

@@ -1,0 +1,279 @@
+/// Watch progress and its history. Every change goes through `change_progress`, so none escapes the history.
+namespace nanime.server
+
+@derive(std.Json, sql.Row, std.Eq)
+pub struct Progress {
+    pub rel: str
+    pub position: f64
+    pub duration: f64
+    pub completed: bool
+    @std.Json(rename: "updatedAt") pub updated_at: i64
+    @std.Json(rename: "dismissedAt") pub dismissed_at: Option<i64>
+}
+
+@derive(sql.Row)
+priv struct EntryRow {
+    id: i64, user_id: i64, actor_user_id: Option<i64>, actor_username: str, rel: str, action: str, origin: str
+    previous_state: Option<str>, next_state: Option<str>, anilist_media_id: Option<i64>, episode: Option<i64>, total_episodes: Option<i64>
+    session_seconds: Option<f64>, reverts_event_id: Option<i64>, created_at: i64
+}
+
+@derive(std.Json)
+priv struct Entry {
+    id: i64
+    @std.Json(rename: "userId") user_id: i64
+    @std.Json(rename: "actorUserId") actor_id: Option<i64>
+    @std.Json(rename: "actorUsername") actor_name: str
+    rel: str, action: str, origin: str
+    previous: Option<Progress>, next: Option<Progress>
+    @std.Json(rename: "anilistMediaId") media_id: Option<i64>
+    episode: Option<i64>
+    @std.Json(rename: "totalEpisodes") total_episodes: Option<i64>
+    @std.Json(rename: "sessionSeconds") session_seconds: Option<f64>
+    @std.Json(rename: "revertsEventId") reverts: Option<i64>
+    @std.Json(rename: "createdAt") created_at: i64
+}
+
+priv fn read_state(text: Option<str>) -> Option<Progress> { match text { .Some(t) => (try std.json.decode<Progress>(t)).ok(), .None => .None } }
+
+priv fn EntryRow.view(e: EntryRow) -> Entry {
+    Entry {
+        id: e.id, user_id: e.user_id, actor_id: e.actor_user_id, actor_name: e.actor_username.clone(), rel: e.rel.clone(), action: e.action.clone(), origin: e.origin.clone(),
+        previous: read_state(e.previous_state), next: read_state(e.next_state), media_id: e.anilist_media_id, episode: e.episode, total_episodes: e.total_episodes,
+        session_seconds: e.session_seconds, reverts: e.reverts_event_id, created_at: e.created_at,
+    }
+}
+
+/// Which AniList episode a change is about.
+@derive(Copy)
+pub struct Episode { pub media: i64, pub number: i64, pub total: Option<i64> }
+
+pub enum Next { Clear, Dismiss, Watched(bool), Save(Progress) }
+
+pub struct Change {
+    pub user: i64, pub actor: i64, pub actor_name: str, pub rel: str, pub action: str, pub origin: str, pub next: Next
+    pub event: str = "", pub reverts: Option<i64> = .None, pub seconds: Option<f64> = .None, pub noted: bool = true, pub episode: Option<Episode> = .None
+}
+
+pub struct Changed { pub progress: Option<Progress>, pub repeated: bool }
+
+pub fn is_complete(position: f64, duration: f64, ended: bool) -> bool {
+    let near_end = duration > 0.0 && position >= std.num.max(duration * 0.9, duration - 120.0)
+    position > 30.0 && (ended || near_end)
+}
+
+pub fn next_progress(next: Next, before: Option<Progress>, rel: str, now: i64) -> Option<Progress> {
+    match next {
+        .Clear => .None,
+        .Save(p) => .Some(p.clone()),
+        .Dismiss => { let .Some(p) = before else { return .None }; .Some(Progress { dismissed_at: .Some(now), updated_at: now, ..p.clone() }) }
+        .Watched(on) => {
+            let (position, duration): (f64, f64) = match before { .Some(p) => (p.position, p.duration), .None => (0.0, 0.0) }
+            .Some(Progress { rel: rel.clone(), position: if on { position } else { 0.0 }, duration, completed: on, updated_at: now, dismissed_at: .None })
+        }
+    }
+}
+
+test "an episode counts as watched near its end, never in its first half minute" {
+    assert is_complete(1310.0, 1420.0, false) && !is_complete(947.0, 1420.0, false)
+    assert is_complete(900.0, 1420.0, true) && !is_complete(20.0, 21.0, true)
+}
+
+test "marking by hand keeps the length, and unwatched clears the place" {
+    let was = Progress { rel: "a", position: 800.0, duration: 1400.0, completed: false, updated_at: 1, dismissed_at: .Some(2) }
+    let on = next_progress(.Watched(true), .Some(was.clone()), "a", 9)
+    assert on is .Some(p) && p.position == 800.0 && p.completed && p.dismissed_at.is_none()
+    let off = next_progress(.Watched(false), .Some(was), "a", 9)
+    assert off is .Some(p) && p.position == 0.0 && p.duration == 1400.0 && !p.completed
+    assert next_progress(.Dismiss, .None, "a", 9).is_none()
+}
+
+priv fn state_text(p: Option<Progress>) -> Option<str> { match p { .Some(v) => .Some(std.json.encode(v)), .None => .None } }
+
+priv fn commit_change(c: Change, now: i64) -> Changed needs { sql.Db } fails { sql.Error } {
+    if c.event != "" {
+        let saved = sql"SELECT response FROM playback_event_receipts WHERE user_id = ${c.user} AND event_id = ${c.event}".scalar_opt<str>()?
+        if saved.is_some() { return Changed { progress: read_state(saved), repeated: true } }
+    }
+    let before = sql"SELECT rel, position, duration, completed, updated_at, dismissed_at FROM playback_progress WHERE user_id = ${c.user} AND rel = ${c.rel}".query_opt<Progress>()?
+    let after = next_progress(c.next, before, c.rel, now)
+    if after is .Some(p) {
+        let _ = sql"INSERT INTO playback_progress (user_id, rel, position, duration, completed, updated_at, dismissed_at) VALUES (${c.user}, ${c.rel}, ${p.position}, ${p.duration}, ${p.completed}, ${p.updated_at}, ${p.dismissed_at}) ON CONFLICT(user_id, rel) DO UPDATE SET position = excluded.position, duration = excluded.duration, completed = excluded.completed, updated_at = excluded.updated_at, dismissed_at = excluded.dismissed_at".exec()?
+    } else { let _ = sql"DELETE FROM playback_progress WHERE user_id = ${c.user} AND rel = ${c.rel}".exec()? }
+    if c.noted {
+        let media: Option<i64> = match c.episode { .Some(e) => .Some(e.media), .None => .None }
+        let number: Option<i64> = match c.episode { .Some(e) => .Some(e.number), .None => .None }
+        let total: Option<i64> = match c.episode { .Some(e) => e.total, .None => .None }
+        let _ = sql"INSERT INTO playback_audit_log (user_id, actor_user_id, actor_username, rel, action, origin, previous_state, next_state, anilist_media_id, episode, total_episodes, session_seconds, reverts_event_id, created_at) VALUES (${c.user}, ${c.actor}, ${c.actor_name}, ${c.rel}, ${c.action}, ${c.origin}, ${state_text(before)}, ${state_text(after)}, $media, $number, $total, ${c.seconds}, ${c.reverts}, $now)".exec()?
+    }
+    if c.event != "" && after is .Some(p) {
+        let _ = sql"INSERT INTO playback_event_receipts (user_id, event_id, response, created_at) VALUES (${c.user}, ${c.event}, ${std.json.encode(p)}, $now) ON CONFLICT(user_id, event_id) DO NOTHING".exec()?
+    }
+    Changed { progress: after, repeated: false }
+}
+
+pub fn change_progress(c: Change) -> Changed needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let now = now_ms()
+    sql.tx_write({ tx => provide { sql.InTx(tx.id()) } { commit_change(c, now)? } })?
+}
+
+/// Progress saved before history existed becomes its starting point, once.
+pub fn import_progress(now: i64) needs { sql.Db } fails { sql.Error } {
+    let _ = sql"INSERT INTO playback_audit_log (user_id, actor_user_id, actor_username, rel, action, origin, next_state, created_at) SELECT p.user_id, p.user_id, users.username, p.rel, 'snapshot-imported', 'migration', json_object('rel', p.rel, 'position', p.position, 'duration', p.duration, 'completed', json(iif(p.completed = 1, 'true', 'false')), 'updatedAt', p.updated_at, 'dismissedAt', p.dismissed_at), $now FROM playback_progress p JOIN users ON users.id = p.user_id WHERE NOT EXISTS (SELECT 1 FROM playback_audit_log)".exec()?
+}
+
+/// Trashed media keeps its progress for Undo, but isn't offered.
+pub fn progress_of(user: i64) -> Vec<Progress> needs { sql.Db } fails { sql.Error } {
+    let rows = sql"SELECT rel, position, duration, completed, updated_at, dismissed_at FROM playback_progress WHERE user_id = $user ORDER BY updated_at DESC".query_as<Progress>()?
+    rows.retain { p => !has_internal_segment(p.rel) }
+    rows
+}
+
+priv const ENTRY: str = "id, user_id, actor_user_id, actor_username, rel, action, origin, previous_state, next_state, anilist_media_id, episode, total_episodes, session_seconds, reverts_event_id, created_at"
+
+priv fn history(r: Request, user: User) -> Reply needs { sql.Db } fails { sql.Error } {
+    let limit = query_limit(r)
+    let id = user.id
+    let rows: Vec<EntryRow> = []
+    if r.param("rel") is .Some(rel) {
+        for w in windows_for(rel)? {
+            rows.append_move(sql"SELECT ${sql.frag(ENTRY)} FROM playback_audit_log WHERE user_id = $id AND rel = ${w.rel} AND id > ${w.after} AND id <= ${w.through} ORDER BY id DESC LIMIT $limit".query_as<EntryRow>()?)
+        }
+        rows.sort_by { a, b => if a.created_at != b.created_at { std.Ord.cmp(b.created_at, a.created_at) } else { std.Ord.cmp(b.id, a.id) } }
+        rows.truncate(limit.to_u64())
+    } else {
+        rows = sql"SELECT ${sql.frag(ENTRY)} FROM playback_audit_log WHERE user_id = $id ORDER BY created_at DESC, id DESC LIMIT $limit".query_as<EntryRow>()?
+    }
+    Reply.json(rows.map({ e => e.view() }))
+}
+
+/// `limit` in the address: 50 unless it is a whole number, and 1 to 100.
+pub fn query_limit(r: Request) -> i64 { std.num.clamp(std.num.parse_i64(r.param("limit") ?? "50") ?? 50, 1, 100) }
+
+@derive(std.Json)
+priv struct WatchedBody { rel: str, watched: bool, @std.Json(rename: "mediaIdentity") identity: Option<str>, @std.Json(rename: "anilistMediaId") media: Option<i64>, episode: Option<i64>, @std.Json(rename: "totalEpisodes") total: Option<i64>, origin: Option<str> }
+@derive(std.Json)
+priv struct SaveBody {
+    rel: str, position: f64, duration: f64, completed: bool
+    @std.Json(rename: "mediaIdentity") identity: Option<str>
+    @std.Json(rename: "anilistMediaId") media: Option<i64>
+    episode: Option<i64>
+    @std.Json(rename: "totalEpisodes") total: Option<i64>
+    event: Option<str>
+    @std.Json(rename: "sessionSeconds") seconds: Option<f64>
+    @std.Json(rename: "playbackEventId") event_id: Option<str>
+}
+@derive(std.Json)
+priv struct RelBody { rel: str }
+
+priv fn episode_of(media: Option<i64>, number: Option<i64>, total: Option<i64>) -> Option<Episode> fails { Refused } {
+    if (media ?? 1) < 1 || (number ?? 1) < 1 || (total ?? 1) < 1 { fail invalid() }
+    if media is .Some(m) && number is .Some(n) { .Some(Episode { media: m, number: n, total }) } else { .None }
+}
+
+priv fn playable(site: Site, path: Option<str>) -> Option<str> needs { std.sys.Fs } {
+    if path is .Some(p) && !has_internal_segment(p) && media_exists(site, p) { path.clone() } else { .None }
+}
+
+/// Where the media a client means is now. It may have queued this before the file was moved.
+/// A path that has held more than one thing is refused unless the client says which it meant.
+priv fn current_path(site: Site, rel: str, identity: Option<str>, departed: Vec<Option<str>>) -> str needs { std.sys.Fs } fails { Refused } {
+    let gone = refused(404, "Media not found")
+    if identity.is_some() {
+        let tried: Vec<str> = [rel.clone()]
+        for d in departed { if d is .Some(p) && !tried.contains(p) { tried.push(p.clone()) } }
+        let hits: Vec<str> = []
+        for p in tried { if playable(site, .Some(p.clone())).is_some() && media_identity(site, p) == identity { hits.push(p.clone()) } }
+        if hits.len() != 1 { fail gone }
+        return hits[0].clone()
+    }
+    if playable(site, .Some(rel.clone())) is .Some(here) { if departed.is_empty() { return here.clone() }; fail gone }
+    if departed.len() != 1 { fail gone }
+    playable(site, departed[0]) ?? fail gone
+}
+
+/// Claims every place this media could be, so a move can't slip in while progress is saved.
+priv fn claim_for(rel: str, also: Option<str>, departed: Vec<Option<str>>) -> u64 needs { Gate, sql.Db } fails { Refused } {
+    let paths: Vec<str> = []
+    let all: Vec<Option<str>> = [.Some(rel.clone()), also.clone()]
+    all.append_cloned(departed)
+    for p in all { if p is .Some(path) && !has_internal_segment(path) && !paths.contains(path) { paths.push(path.clone()) } }
+    claim_paths(paths, true)?
+}
+
+priv fn mark_watched(r: Request, user: User, site: Site) -> Reply needs { Gate, sql.Db, std.sys.Fs, std.sys.Clock } fails { Refused, sql.Error } {
+    let b = body_as<WatchedBody>(r)?
+    if b.rel == "" { fail invalid() }
+    let origin = b.origin ?? "episode-menu"
+    if origin != "episode-menu" && origin != "season-menu" && origin != "series-menu" { fail invalid() }
+    let episode = episode_of(b.media, b.episode, b.total)?
+    let departed = departed_paths(b.rel)?
+    let claim = claim_for(b.rel, .None, departed)?
+    defer Gate.release(claim)
+    let rel = current_path(site, b.rel, b.identity, departed)?
+    let done = change_progress(Change { user: user.id, actor: user.id, actor_name: user.username.clone(), rel, action: if b.watched { "watched" } else { "unwatched" }, origin, episode, next: .Watched(b.watched) })?
+    Reply.json(done.progress)
+}
+
+priv fn save_progress(r: Request, user: User, site: Site) -> Reply needs { Gate, sql.Db, std.sys.Fs, std.sys.Clock } fails { Refused, sql.Error } {
+    let b = body_as<SaveBody>(r)?
+    if b.rel == "" || b.position < 0.0 || b.duration < 0.0 || (b.seconds ?? 0.0) < 0.0 { fail invalid() }
+    let event = b.event ?? "heartbeat"
+    let events: Vec<str> = ["completed", "heartbeat", "seeked", "started", "stopped"]
+    if !events.contains(event) || (b.event_id is .Some(id) && (id == "" || js_len(id) > 128)) { fail invalid() }
+    let episode = episode_of(b.media, b.episode, b.total)?
+    if b.completed { event = "completed" } else if event == "completed" { event = "heartbeat" }
+    let position = if b.duration > 0.0 { std.num.min(b.position, b.duration) } else { b.position }
+    let departed = departed_paths(b.rel)?
+    let claim = claim_for(b.rel, .None, departed)?
+    defer Gate.release(claim)
+    let rel = current_path(site, b.rel, b.identity, departed)?
+    let next = Progress { rel: rel.clone(), position, duration: b.duration, completed: is_complete(position, b.duration, b.completed), updated_at: now_ms(), dismissed_at: .None }
+    let done = change_progress(Change {
+        user: user.id, actor: user.id, actor_name: user.username.clone(), rel, origin: "player", episode, seconds: b.seconds, event: b.event_id ?? "", next: .Save(next)
+        action: if event == "started" { "playback-started" } else if event == "completed" { "completed" } else { "playback-stopped" }
+        noted: event == "started" || event == "completed" || (event == "stopped" && b.seconds.is_some())
+    })?
+    Reply.json(done.progress)
+}
+
+priv fn dismiss(r: Request, user: User) -> Reply needs { sql.Db, std.sys.Clock } fails { Refused, sql.Error } {
+    let rel = body_as<RelBody>(r)?.rel
+    if rel == "" { fail invalid() }
+    let done = change_progress(Change { user: user.id, actor: user.id, actor_name: user.username.clone(), rel, action: "playback-stopped", origin: "home", noted: false, next: .Dismiss })?
+    if done.progress.is_none() { fail refused(404, "Playback progress not found") }
+    Reply.json(done.progress)
+}
+
+/// Puts back what was there before an entry, on that media wherever it is now.
+priv fn restore(id: i64, user: User, site: Site) -> Reply needs { Gate, sql.Db, std.sys.Fs, std.sys.Clock } fails { Refused, sql.Error } {
+    let found = sql"SELECT ${sql.frag(ENTRY)} FROM playback_audit_log WHERE id = $id AND user_id = ${user.id}".query_opt<EntryRow>()?
+    let .Some(e) = found else { fail refused(404, "Playback history event not found") }
+    let gone = refused(404, "Media no longer exists")
+    let claim = claim_for(e.rel, path_for_entry(e.rel, e.id)?, departed_paths(e.rel)?)?
+    defer Gate.release(claim)
+    let rel = path_for_entry(e.rel, e.id)? ?? fail gone
+    if has_internal_segment(rel) { fail gone }
+    let before = read_state(e.previous_state)
+    // Clearing may be for media that is gone. Putting progress back needs it there.
+    if before.is_some() && !media_exists(site, rel) { fail gone }
+    let next: Next = match before { .Some(p) => .Save(Progress { rel: rel.clone(), updated_at: now_ms(), ..p.clone() }), .None => .Clear }
+    let episode: Option<Episode> = if e.anilist_media_id is .Some(media) && e.episode is .Some(number) { .Some(Episode { media, number, total: e.total_episodes }) } else { .None }
+    let done = change_progress(Change { user: user.id, actor: user.id, actor_name: user.username.clone(), rel, action: "restored", origin: "history", reverts: .Some(e.id), episode, next })?
+    Reply.json(done.progress)
+}
+
+pub fn progress_reply(r: Request, user: User, site: Site) -> Reply needs { Gate, sql.Db, std.sys.Fs, std.sys.Clock } fails { Refused, sql.Error } {
+    match (r.method, r.path) {
+        (.Get, "/api/progress") => return Reply.json(progress_of(user.id)?),
+        (.Put, "/api/progress") => return save_progress(r, user, site)?,
+        (.Post, "/api/progress/dismiss") => return dismiss(r, user)?,
+        (.Post, "/api/progress/watched") => return mark_watched(r, user, site)?,
+        (.Get, "/api/progress/history") => return history(r, user)?,
+        _ => {}
+    }
+    if r.method is .Post && r.path.ends_with("/restore") {
+        if path_id(r.path[..r.path.len() - 8].clone(), "/api/progress/history/") is .Some(id) { return restore(id, user, site)? }
+    }
+    fail refused(404, "Not found")
+}

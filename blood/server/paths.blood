@@ -1,0 +1,95 @@
+/// Library paths: what a client may name, and where that really is.
+namespace nanime.server
+
+pub fn is_internal_name(name: str) -> bool { std.text.ascii_lower_str(name).starts_with(".nanime-") }
+
+/// True inside Nanime's own folders, such as trashed media waiting for Undo.
+pub fn has_internal_segment(path: str) -> bool {
+    for part in path.replace("\\", "/").split("/") { if is_internal_name(part) { return true } }
+    false
+}
+
+priv fn has_forbidden(name: str) -> bool {
+    for c in name.chars() {
+        if c < 32 || (c >= 127 && c < 160) { return true }
+        if c == '\\' || c == '/' || c == ':' || c == '*' || c == '?' || c == '"' || c == '<' || c == '>' || c == '|' { return true }
+    }
+    false
+}
+
+/// Why a file or folder can't have this name.
+pub fn name_problem(name: str) -> Option<str> {
+    if std.text.trim(name) == "" { return .Some("Name can't be empty.") }
+    if std.text.trim(name) != name { return .Some("Name can't start or end with a space.") }
+    if name.ends_with(".") { return .Some("Name can't be “.” or “..” or end with a dot.") }
+    if has_forbidden(name) { return .Some("Name can't contain slashes, control characters, or any of : * ? \" < > |.") }
+    if name.len() > 255 { return .Some("Name is longer than 255 bytes.") }
+    if is_internal_name(name) { .Some("Names starting with “.nanime-” are reserved for Nanime.") } else { .None }
+}
+
+/// Splits a client's path. Anything that could leave the library is refused before the disk is touched.
+pub fn path_segments(path: str) -> Vec<str> fails { Refused } {
+    let outside = refused(400, "That path is outside the library.")
+    if path == "" || js_len(path) > 4096 || path.starts_with("/") || path.contains("\\") { fail outside }
+    let parts = path.split("/")
+    for part in parts {
+        if part == "" || part == "." || part == ".." || has_forbidden(part) { fail outside }
+        if is_internal_name(part) { fail refused(400, "Nanime's internal folders can't be managed here.") }
+    }
+    parts
+}
+
+pub fn parent_path(path: str) -> Option<str> { let at = path.rfind("/") ?? return .None; .Some(path[..at].clone()) }
+pub fn base_name(path: str) -> str { let at = path.rfind("/") ?? return path.clone(); path[at + 1..].clone() }
+pub fn child_path(parent: Option<str>, name: str) -> str { match parent { .Some(p) => "$p/$name", .None => name.clone() } }
+pub fn same_or_inside(path: str, ancestor: str) -> bool { path == ancestor || path.starts_with("$ancestor/") }
+
+/// The file or folder itself, whatever it is called.
+pub fn entry_id(st: std.sys.Stat) -> str { std.enc.hex_32(std.crypto.sha256("${st.dev}:${st.inode}"))[..24].clone() }
+
+pub struct Existing { pub abs: str, pub stat: std.sys.Stat }
+
+/// Checks every step without following links, so none can lead out of the library.
+pub fn resolve_existing(root: str, path: str) -> Existing needs { std.sys.Fs } fails { Refused } {
+    let abs = root.clone()
+    let last: Option<std.sys.Stat> = .None
+    for part in path_segments(path)? {
+        abs = "$abs/$part"
+        let st = std.sys.Fs.stat(abs) ?? fail refused(404, "“$path” no longer exists. Refresh and try again.")
+        if st.kind is .Symlink { fail refused(400, "“$path” goes through a symbolic link, which Nanime doesn't manage.") }
+        last = .Some(st)
+    }
+    Existing { abs, stat: last ?? fail refused(400, "That path is outside the library.") }
+}
+
+/// The real path of something in the library, following links that stay inside it.
+pub fn safe_path(site: Site, rel: str) -> Option<str> needs { std.sys.Fs } {
+    if rel == "" || rel.contains("\0") { return .None }
+    let abs = std.path.normalize(if rel.starts_with("/") { rel.clone() } else { "${site.media}/$rel" })
+    if !abs.starts_with("${site.media}/") { return .None }
+    let real = std.sys.Fs.resolve(abs) ?? return .None
+    if !real.starts_with("${site.media_root}/") || !(std.sys.Fs.exists(real) ?? false) { return .None }
+    if has_internal_segment(rel) || has_internal_segment(real[site.media_root.len() + 1..]) { return .None }
+    .Some(real)
+}
+
+pub fn media_exists(site: Site, rel: str) -> bool needs { std.sys.Fs } {
+    let path = safe_path(site, rel) ?? return false
+    let st = std.sys.Fs.stat(path) ?? return false
+    st.kind is .File
+}
+
+pub fn media_identity(site: Site, rel: str) -> Option<str> needs { std.sys.Fs } {
+    let found = resolve_existing(site.media_root, rel) ?? return .None
+    if found.stat.kind is .File { .Some(entry_id(found.stat)) } else { .None }
+}
+
+test "client paths can't leave the library or reach Nanime's own folders" {
+    assert path_segments("Show/Season 1/a.mkv")?.len() == 3
+    for bad in ["", "/etc", "a//b", "a/../b", "a\\b", "a/b:c", ".nanime-trash/a", "a/.NANIME-x"] { assert (try path_segments(bad)).is_err() }
+}
+
+test "names are checked as the file manager shows them" {
+    assert name_problem("Episode 1.mkv").is_none()
+    for bad in ["", " a", "a.", "..", "a/b", "a?", ".nanime-x"] { assert name_problem(bad).is_some() }
+}

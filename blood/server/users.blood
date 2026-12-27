@@ -6,7 +6,7 @@ priv struct Listed { id: i64, username: str, @std.Json(rename: "isAdmin") is_adm
 @derive(std.Json)
 priv struct NewUser { username: str, @std.Json(rename: "isAdmin") is_admin: bool }
 @derive(std.Json)
-priv struct Change { action: str, password: Option<str> }
+priv struct AccountChange { action: str, password: Option<str> }
 @derive(std.Json)
 priv struct SetupToken { @std.Json(rename: "setupToken") token: Option<str> }
 @derive(sql.Row)
@@ -44,7 +44,7 @@ priv fn change_user(id: i64, action: str, password: Option<str>, link: str, now:
 }
 
 priv fn manage_user(r: Request, id: i64, admin: User) -> Reply needs { sql.Db, std.sys.Clock, std.sys.Random } fails { Refused, sql.Error, std.os.Errno, std.crypto.Argon2Error } {
-    let b = body_as<Change>(r)?
+    let b = body_as<AccountChange>(r)?
     let known: Vec<str> = ["password", "reset", "deactivate", "reactivate", "delete"]
     if !known.contains(b.action) { fail invalid() }
     if id == admin.id { fail refused(409, "Account unavailable") }

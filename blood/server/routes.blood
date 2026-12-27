@@ -13,7 +13,7 @@ test "signed-out visitors reach the app itself and nothing else" {
     assert !is_protected("/") && !is_protected("/assets/app.js") && !is_protected("/streams")
 }
 
-priv fn route(r: Request, site: Site) -> Reply needs { sql.Db, std.sys.Fs, std.sys.Clock, std.sys.Random, Tries } fails { Refused, sql.Error, std.os.Errno, std.crypto.Argon2Error } {
+priv fn route(r: Request, site: Site) -> Reply needs { sql.Db, std.sys.Fs, std.sys.Clock, std.sys.Random, Gate, Tries } fails { Refused, sql.Error, std.os.Errno, std.crypto.Argon2Error } {
     if !origin_allowed(r, site.origin) { fail refused(403, "Forbidden") }
     if r.path.starts_with("/api/auth/") { return auth_reply(r, site)? }
     let .Some(user) = signed_in(r)? else {
@@ -22,13 +22,14 @@ priv fn route(r: Request, site: Site) -> Reply needs { sql.Db, std.sys.Fs, std.s
     }
     if under(r.path, "/api/users") { return users_reply(r, user)? }
     if under(r.path, "/api/agent-keys") { return keys_reply(r, user, site.program)? }
+    if under(r.path, "/api/progress") { return progress_reply(r, user, site)? }
     if is_protected(r.path) { fail refused(404, "Not found") }
     if !(r.method is .Get | .Head) { fail refused(405, "Method not allowed") }
     static_reply(r, site.dist)
 }
 
 /// Answers one request. Whatever goes wrong, the client gets a reply.
-pub fn answer(r: Request, site: Site) -> Reply needs { sql.Db, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio, Tries } {
+pub fn answer(r: Request, site: Site) -> Reply needs { sql.Db, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio, Gate, Tries } {
     let reply = try { route(r, site)? } catch {
         Refused { status, why } => Reply.text(status, why),
         std.os.Errno { code } => { std.sys.Stdio.eprintln("nanime: system error $code"); Reply.text(500, "Server error") }
