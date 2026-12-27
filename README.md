@@ -126,7 +126,7 @@ requires its public API.
 
 ## Agents (MCP)
 
-`bun run mcp` is a stdio MCP server that lets an agent search the installed
+`nanime-server mcp` is a stdio MCP server that lets an agent search the installed
 source plugins, list a result's episodes and queue them through Nanime's
 downloads, then watch, pause, resume or cancel them. Create a key under
 Admin → Agents: the dialog shows it once, inside a setup prompt to paste into
@@ -138,9 +138,10 @@ stays in the web app.
 ## Verify
 
 ```sh
-bun test
-bun run check
 bun run build
+bun run check
+bun test tests
+(cd blood && blood check --all-errors && blood test nanime && blood test server)
 ```
 
 See [`SECURITY.md`](SECURITY.md) to report a vulnerability.

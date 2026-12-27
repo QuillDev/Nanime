@@ -10,9 +10,17 @@ The current Linux deployment uses `nanime.service` as user `quill`, with
 `WorkingDirectory=/home/quill/projects/nanime-linux-host` and the persistent
 runtime `/home/quill/.local/share/nanime-runtime/1.4.0/bun`. Its private environment
 files are `~/.config/nanime/host.env` and `~/.config/nanime/qbittorrent.env`; do not
-print their contents. The public origin is `https://tv.nako.bot`. Building `dist/`
-also requires Blood 0.0.24, Clang, `wasm-ld` and the pinned submodules (see
+print their contents. The public origin is `https://tv.nako.bot`. Building
+requires Blood 0.0.24, Clang, `wasm-ld`, `libssl-dev` and the pinned submodules (see
 [setup](setup.md)).
+
+The server is the native binary `build/nanime-server`, no longer `bun run server/app.ts`.
+The first release with it must change the unit's `ExecStart` to
+`/home/quill/projects/nanime-linux-host/build/nanime-server` and run `daemon-reload`.
+Bun used to load a `.env` in the working directory. The binary doesn't, so check that every
+setting it needs is in the unit's environment files.
+The database, cache and library folders are the same, so the previous release can be
+started again on them.
 
 Before a release, verify these values with `systemctl show nanime.service` and
 inspect only the required non-secret path settings. Use the same isolated-test,
@@ -140,17 +148,15 @@ changed. Do not use another package manager.
 bun run check
 ```
 
-TypeScript and Oxlint must have no findings. In `blood/`, run `blood pkg fetch`, `blood check --all-errors` and `blood test nanime` with the pinned compiler.
-Run relevant unit suites. For the full suite, use an isolated database:
+TypeScript and Oxlint must have no findings. In `blood/`, run `blood pkg fetch`, `blood check --all-errors` `blood test nanime` and `blood test server` with the pinned compiler.
+The route tests start the built server on databases and libraries of their own:
 
 ```bash
-NANIME_TEST_DIR="$(mktemp -d /tmp/nanime-deploy-tests.XXXXXX)"
-NANIME_DATABASE="$NANIME_TEST_DIR/test.sqlite" \
-NANIME_ADMIN_SETUP_TOKEN=nanime-isolated-test-token-with-thirty-two-characters \
-bun test
+bun run build:server
+bun test tests
 ```
 
-That setup token is a test fixture, never a production credential. Do not use the
+Do not use the
 production database, media, or credentials as test fixtures.
 
 Do not bypass a failed gate.
@@ -298,7 +304,7 @@ trusted-proxy handling intact. Do not expose a new port as a deployment shortcut
 2. Restore the recorded previous source and lockfile without discarding unrelated
    working edits. Reinstall matching dependencies and restore the previous `dist/`;
    alternatively rebuild that source with its matching Bun version.
-3. Review `server/database.ts` migrations before deciding whether the older code
+3. Review `blood/server/migrations.blood` before deciding whether the older code
    can use the current database. Do not automatically restore a database backup:
    that would discard account, playback, and party changes made since the backup.
 4. If database restoration is necessary, keep the service stopped, obtain approval

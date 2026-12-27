@@ -6,47 +6,31 @@
   "type": "module",
   "scripts": {
     "dev": "./blood/web/build.sh --dev",
-    "build": "./blood/web/build.sh && bun run typecheck",
+    "build": "./blood/web/build.sh && ./blood/server/build.sh && bun run typecheck",
     "preview": "vite preview",
-    "typecheck": "tsc --noEmit -p tsconfig.json && tsc --noEmit -p tsconfig.server.json",
-    "lint": "bun run lint:plugins && oxlint --deny-warnings server shared blood/web/page vite.config.ts",
+    "typecheck": "tsc --noEmit -p tsconfig.json && tsc --noEmit -p tsconfig.tests.json",
+    "lint": "bun run lint:plugins && oxlint --deny-warnings tests blood/web/page vite.config.ts",
     "lint:plugins": "bun build node_modules/oxlint-plugin-anti-slop/src/index.ts --target=node --format=esm --outfile=node_modules/.cache/nanime/anti-slop.mjs && bun -e 'import source from \"oxlint-plugin-anti-slop\"; import bundled from \"./node_modules/.cache/nanime/anti-slop.mjs\"; if (source.rules === undefined || bundled.rules === undefined) process.exit(1)'",
     "check": "bun run typecheck && bun run lint",
-    "start": "bun run server/app.ts",
-    "mcp": "bun run server/mcp.ts"
+    "start": "set -a; [ ! -f .env ] || . ./.env; exec ./build/nanime-server",
+    "mcp": "./build/nanime-server mcp",
+    "build:server": "./blood/server/build.sh"
   },
   "dependencies": {
-    "@elysiajs/eden": "^1.4.9",
-    "@modelcontextprotocol/sdk": "^1.32.2",
-    "cheerio": "^1.2.0",
-    "crypto-js": "^4.2.0",
-    "date-fns": "^4.4.0",
-    "domhandler": "^6.0.1",
-    "elysia": "^1.4.32",
     "hls.js": "^1.7.4",
     "jassub": "2.5.39",
-    "kysely": "^0.29.9",
-    "pg": "^8.23.1",
-    "quickjs-emscripten": "^0.32.0",
     "zod": "^4.6.7"
   },
   "devDependencies": {
+    "@modelcontextprotocol/sdk": "^1.32.2",
     "@tsconfig/strictest": "^2.0.9",
     "@types/bun": "^1.4.5",
-    "@types/crypto-js": "^4.2.2",
-    "@types/pg": "^8.23.1",
     "oxlint": "^1.95.0",
     "oxlint-plugin-anti-slop": "github:dmmulroy/anti-slop#6d53855",
     "typescript": "^7.0.2",
     "vite": "^8.3.8"
   },
-  "overrides": {
-    "css-what": "^8.1.0",
-    "domutils": "4.1.2",
-    "parse5": "8.1.1"
-  },
   "patchedDependencies": {
-    "domutils@4.1.2": "patches/domutils@4.1.2.patch",
     "jassub@2.5.39": "patches/jassub@2.5.39.patch"
   }
 }

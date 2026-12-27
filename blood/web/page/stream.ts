@@ -1,12 +1,17 @@
 /** Nanime's side of the shared player: which address an episode has, and keeping its server session alive. */
 import { z } from "zod";
-import { HLS_SEGMENT_SECONDS, HLS_SESSION_IDLE_MS, HLS_WARM_IDLE_MS } from "../../../shared/playback.ts";
 import { markCodecUnplayable } from "./lib/hevcPlayback.ts";
 import { hlsUrl, leasedHlsUrl, type HlsPlaybackLease } from "./lib/hlsApi.ts";
 import { ConversionNeededError, createSessionRenewal, releaseSafely, sessionDetails } from "./lib/managedHlsPlayback.ts";
 import { convertedStreamPreferred } from "./lib/streamPreference.ts";
 import { streamUrl, subtitleUrl } from "./lib/urls.ts";
 import { streamHost, type Found, type Problem } from "nako-stream";
+
+// The same as blood/server/sessions.blood.
+const HLS_SEGMENT_SECONDS = 2;
+const HLS_SESSION_IDLE_MS = 60 * 1000;
+/** Sessions without an active encoder stay warm across pauses. */
+const HLS_WARM_IDLE_MS = 15 * 60 * 1000;
 
 const episode = z.object({ rel: z.string(), sample: z.boolean(), direct: z.boolean(), audio: z.int32().nullable() });
 const read = (source: string): z.infer<typeof episode> => episode.parse(JSON.parse(source));

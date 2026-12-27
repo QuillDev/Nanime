@@ -1,6 +1,6 @@
 // What happens when two things want the same part of the library at once.
 import { afterEach, expect, test } from "bun:test";
-import { mkdir, readFile, rm, symlink, writeFile } from "node:fs/promises";
+import { mkdir, readdir, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { makeClip, probeStreams } from "./testMedia.ts";
 import { shimTools, temporaryDirectory, waitUntil } from "./testProcess.ts";
@@ -20,7 +20,10 @@ afterEach(async () => {
   }
 });
 
-const missing = (path: string): Promise<boolean> => Bun.file(path).exists().then((exists) => !exists);
+async function missing(path: string): Promise<boolean> {
+  const exists = await Bun.file(path).exists();
+  return !exists;
+}
 
 /** One real episode with two audio tracks. While `hold-ffmpeg` or `hold-ffprobe` exists, that tool waits and notes itself in `held-…`. */
 async function start(env: Readonly<Record<string, string>> = {}): Promise<LibraryTestServer> {
@@ -153,7 +156,7 @@ test("a cancelled transcode keeps its video until the encoder has gone, then lea
   const jobs = await getJson<readonly { readonly status: string }[]>(target, "/api/transcodes");
   expect(jobs.map((job) => job.status)).toEqual(["cancelled"]);
   await release("ffmpeg");
-  expect(await Array.fromAsync(new Bun.Glob("*.mkv").scan({ cwd: join(target.media, ".nanime-transcodes"), dot: true }))).toEqual([]);
+  expect(await readdir(join(target.media, ".nanime-transcodes"))).toEqual([]);
   expect(await statusOf(target.request(`/api/transcodes/${id}`, { method: "DELETE" }))).toBe(204);
 }, 60_000);
 

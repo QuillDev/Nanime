@@ -21,7 +21,7 @@ priv fn reserve(site: Site, scope: str) -> str needs { Transfers, Gate, sql.Db, 
     let tag = "nanime-${uuid_from(std.sys.Random.bytes(16)?)}"
     let claim = claim_paths([scope.clone()], true)?
     let saved = try sql"INSERT INTO library_torrent_additions (tag, root, scope, owned) VALUES ($tag, ${site.media_root}, $scope, '[]')".exec()
-    if saved is .Err(e) { Gate.release(claim); fail e.clone() }
+    if saved is .Err(e) { Gate.release(claim); fail e }
     Transfers.keep_claim(tag, claim)
     tag
 }

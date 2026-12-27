@@ -8,7 +8,7 @@ import java.net.HttpURLConnection
 import java.net.URL
 import java.security.MessageDigest
 
-/** `GET /api/android/release` (server/androidRelease.ts). */
+/** `GET /api/android/release` (blood/server/art.blood). */
 @Serializable
 data class AndroidRelease(
     val versionCode: Long,
