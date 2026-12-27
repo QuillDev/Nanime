@@ -1,0 +1,68 @@
+/// Forms with files in them.
+namespace nanime.server
+
+/// Fields as a web form or an address sends them.
+pub fn form_text(fields: [(str, str)]) -> str {
+    let out = ""
+    for f in fields {
+        if out != "" { out.push("&") }
+        std.url.push_query(mut out, f.0, f.1)
+    }
+    out
+}
+
+test "form fields are kept apart and escaped" { assert form_text([("a", "1|2"), ("b", "x&y")]) == "a=1%7C2&b=x%26y" }
+
+pub struct FormPart { pub name: str, pub file: Option<str>, pub body: Vec<u8> }
+
+priv fn quoted(line: str, key: str) -> Option<str> {
+    let mark = "; $key=\""
+    let from = (line.find(mark) ?? return .None) + mark.len()
+    let to = line.find_from("\"", from) ?? return .None
+    .Some(line[from..to].clone().replace("%22", "\"").replace("%0D", "\r").replace("%0A", "\n"))
+}
+
+/// The parts of a `multipart/form-data` body. None when it isn't a whole one.
+pub fn form_parts(r: Request) -> Option<Vec<FormPart>> {
+    let kind = r.header("content-type") ?? return .None
+    if !std.text.ascii_lower_str(kind).starts_with("multipart/form-data") { return .None }
+    let at = kind.find("boundary=") ?? return .None
+    let given = kind[at + 9..].clone().split(";")
+    let mark = std.text.trim_matches(given[0], "\"")
+    if mark == "" { return .None }
+    let rx = r.body.view_of()
+    let first = std.bytes.of_str("--$mark")
+    let next = std.bytes.of_str("\r\n--$mark")
+    let blank = std.bytes.of_str("\r\n\r\n")
+    let out: Vec<FormPart> = []
+    let pos = std.bytes.find(rx, 0, rx.len(), first)
+    if pos >= rx.len() { return .None }
+    pos += first.len()
+    while true {
+        if pos + 2 > rx.len() { return .None }
+        if rx[pos] == '-' && rx[pos + 1] == '-' { return .Some(out) }
+        let head_end = std.bytes.find(rx, pos, rx.len(), blank)
+        if head_end >= rx.len() { return .None }
+        let body = head_end + 4
+        let end = std.bytes.find(rx, body, rx.len(), next)
+        if end >= rx.len() { return .None }
+        let head = std.text.from_utf8_lossy(rx[pos..head_end])
+        for h in parse_headers(head) { if h.0 == "content-disposition" { out.push(FormPart { name: quoted(h.1, "name") ?? "", file: quoted(h.1, "filename"), body: std.slice.to_vec(rx[body..end]) }) } }
+        pos = end + next.len()
+    }
+    .None
+}
+
+pub fn part_text(parts: Vec<FormPart>, name: str) -> Option<str> {
+    for p in parts { if p.name == name && p.file.is_none() { return (try std.text.from_utf8_slice(p.body)).ok() } }
+    .None
+}
+
+test "form parts keep their bytes, and a cut-off form is refused" {
+    let body = "--x\r\nContent-Disposition: form-data; name=\"offset\"\r\n\r\n12\r\n--x\r\nContent-Disposition: form-data; name=\"chunk\"; filename=\"a.bin\"\r\nContent-Type: application/octet-stream\r\n\r\na\r\n-b\r\n--x--\r\n"
+    let r = Request { method: .Post, path: "/", query: [], headers: [("content-type", "multipart/form-data; boundary=x")], body: std.bytes.of_str(body), address: "" }
+    let parts = form_parts(r) ?? []
+    assert parts.len() == 2 && part_text(parts, "offset") == .Some("12") && parts[1].file == .Some("a.bin") && parts[1].body == std.bytes.of_str("a\r\n-b")
+    r.body.truncate(60)
+    assert form_parts(r).is_none()
+}

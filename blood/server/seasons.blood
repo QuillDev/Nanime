@@ -1,0 +1,64 @@
+/// Tidies one season: names its episodes, names its folder and puts it inside its show. Every step is an ordinary
+/// file change, so progress and subtitles follow and each can be undone.
+namespace nanime.server
+
+@derive(std.Json)
+priv struct EpisodeName { rel: str, name: str }
+@derive(std.Json)
+priv struct SeasonBody {
+    folder: str
+    @std.Json(rename: "showFolder", default: true) show: Option<str>
+    @std.Json(rename: "seasonFolder", default: true) season: Option<str>
+    episodes: Vec<EpisodeName>
+}
+@derive(std.Json)
+priv struct SeasonDone { folder: str, @std.Json(rename: "stoppedSeeding") stopped: bool }
+
+priv fn check_name(name: str) fails { Refused } { if name_problem(name) is .Some(why) { fail refused(400, why) } }
+
+priv fn season_request(r: Request) -> SeasonBody fails { Refused } {
+    let b = body_as<SeasonBody>(r)?
+    let folder = std.text.join(path_segments(b.folder)?, "/")
+    if b.episodes.len() > 500 { fail refused(400, "Rename at most 500 episodes at once.") }
+    if b.show is .Some(n) { check_name(n)?; if folder.contains("/") { fail refused(400, "Only a top-level folder can move into a show folder.") } }
+    if b.season is .Some(n) { check_name(n)? }
+    for e in b.episodes { check_name(e.name)?; if parent_path(e.rel) != .Some(folder.clone()) { fail refused(400, "Every episode must be in the season's folder.") } }
+    b
+}
+
+priv fn ref_at(site: Site, path: str) -> Ref needs { std.sys.Fs } fails { Refused } {
+    let found = (try resolve_existing(site.media_root, path)).ok() ?? fail refused(409, "“$path” is no longer in the library. Refresh and try again.")
+    Ref { path: path.clone(), id: entry_id(found.stat) }
+}
+
+/// Renaming what a torrent seeds would break it, so the torrent goes first. Its files stay.
+priv fn stop_seeding(site: Site, folder: str) -> bool needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup } fails { Refused } {
+    let .Available(list) = torrents_owned(site.qbit) else { return false }
+    let dir = "${site.media_root}/$folder"
+    let held = list.filter({ t => same_or_inside(t.path, dir) || same_or_inside(dir, t.path) })
+    if held.is_empty() { return false }
+    if held.any({ t => t.progress < 1.0 }) { fail refused(423, "This season is still downloading. Wait until it finishes.") }
+    if !detach_torrents(site.qbit, [t.path.clone() for t in held]) { fail refused(502, "qBittorrent didn't stop seeding this season, so nothing was renamed.") }
+    true
+}
+
+pub fn season_reply(r: Request, user: User, site: Site) -> Reply
+    needs { C, Gate, Scans, Uploads, Chores, Memory, sql.Db, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup, std.sys.Stdio } fails { Refused, sql.Error, std.os.Errno, std.sys.IoError }
+{
+    let b = season_request(r)?
+    let folder = std.text.join(path_segments(b.folder)?, "/")
+    let stopped = stop_seeding(site, folder)?
+    for e in b.episodes { if base_name(e.rel) != e.name { let _ = change_files(site, user, .Rename { item: ref_at(site, e.rel)?, name: e.name.clone() })? } }
+    if b.show is .Some(show) && show != folder {
+        if !(std.sys.Fs.exists("${site.media_root}/$show") ?? false) { let _ = change_files(site, user, .Folder { parent: .None, name: show.clone() })? }
+        let _ = change_files(site, user, .Move { items: [ref_at(site, folder)?], target: .Some(ref_at(site, show)?) })?
+        folder = "$show/$folder"
+        // A show's match only counts in a top folder, so it moves up with the season.
+        if folder_matches(site, folder).show is .Some(m) && folder_matches(site, show).show.is_none() { write_matches(site, [(Slot { key: "", folder: show.clone(), is_show: true }, m.clone())])? }
+    }
+    if b.season is .Some(name) && name != base_name(folder) {
+        let _ = change_files(site, user, .Rename { item: ref_at(site, folder)?, name: name.clone() })?
+        folder = child_path(parent_path(folder), name)
+    }
+    Reply.json(SeasonDone { folder, stopped })
+}

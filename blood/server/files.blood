@@ -131,9 +131,21 @@ priv fn plan_for(root: str, locks: Locks, wanted: Wanted, operation: str) -> Pla
     }
 }
 
+/// Takes a video's seek previews along. Any that are missed are made again.
+priv fn move_previews(site: Site, m: PathMove) needs { std.sys.Fs } {
+    let videos: Vec<Video> = []
+    let st = std.sys.Fs.stat("${site.media_root}/${m.to}") ?? return
+    if st.kind is .Dir { walk(site.media_root, m.to, mut videos) ?? return }
+    let all: Vec<str> = if st.kind is .Dir { [v.rel.clone() for v in videos] } else { [m.to.clone()] }
+    for to in all {
+        let into = preview_folder(site, "${site.media_root}/$to")
+        if !(std.sys.Fs.exists(into) ?? true) { std.sys.Fs.rename(preview_folder(site, "${site.media_root}/${m.from}${to[m.to.len()..]}"), into) ?? () }
+    }
+}
+
 /// Runs one change: plans it, checks the locks again, claims its paths, and moves the files.
 pub fn change_files(site: Site, user: User, wanted: Wanted) -> Result
-    needs { C, Gate, Scans, sql.Db, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup } fails { Refused, sql.Error, std.os.Errno }
+    needs { C, Gate, Scans, Uploads, Chores, Memory, sql.Db, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup } fails { Refused, sql.Error, std.os.Errno }
 {
     take_turn()
     defer Gate.leave()
@@ -147,6 +159,8 @@ pub fn change_files(site: Site, user: User, wanted: Wanted) -> Result
     let locks = current_locks(site)?
     for s in plan.steps { let both: Vec<Option<str>> = [s.from.clone(), .Some(s.to.clone())]; for p in both { if p is .Some(path) && !has_internal_segment(path) { if s.kind == "mkdir" { refuse_path_locked(locks, path)? } else { refuse_locked(locks, path)? } } } }
     carry_out(site.media_root, operation, plan, user)?
+    for m in plan.moves { move_previews(site, m) }
+    Chores.ask(.Rescan)
     Result { operation, kind: plan.kind.clone(), entries: plan.entries.clone(), revertible: plan.kind == "move" || plan.kind == "rename" || plan.kind == "trash" }
 }
 
@@ -156,7 +170,7 @@ priv fn valid_optional(r: Option<Ref>) -> bool { match r { .Some(v) => valid_ref
 priv fn valid_new_name(name: str) -> bool { name != "" && js_len(name) <= 255 }
 
 priv fn files_action(r: Request, user: User, site: Site) -> Result
-    needs { C, Gate, Scans, sql.Db, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup } fails { Refused, sql.Error, std.os.Errno }
+    needs { C, Gate, Scans, Uploads, Chores, Memory, sql.Db, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup } fails { Refused, sql.Error, std.os.Errno }
 {
     let action = r.path[19..].clone()
     match action {
@@ -173,7 +187,7 @@ priv fn files_action(r: Request, user: User, site: Site) -> Result
 }
 
 pub fn files_reply(r: Request, user: User, site: Site) -> Reply
-    needs { C, Gate, Scans, sql.Db, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup, std.sys.Stdio }
+    needs { C, Gate, Scans, Uploads, Chores, Memory, sql.Db, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup, std.sys.Stdio }
 {
     let reply = try {
         if r.path == "/api/library/files" {
@@ -187,6 +201,7 @@ pub fn files_reply(r: Request, user: User, site: Site) -> Reply
             Reply.json(Listing { items, ownership: locks.ownership.clone(), at: now_ms() })
         } else {
             if !(r.method is .Post) { return Reply.text(405, "Method not allowed") }
+            if r.path == "/api/library/files/episode-names" { return season_reply(r, user, site)?.with("cache-control", "no-store") }
             Reply.json(files_action(r, user, site)?)
         }
     } catch {

@@ -13,8 +13,9 @@ test "signed-out visitors reach the app itself and nothing else" {
     assert !is_protected("/") && !is_protected("/assets/app.js") && !is_protected("/streams")
 }
 
-priv fn route(r: Request, site: Site) -> Reply needs { C, sql.Db, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.TlsRoots, http.HostLookup, std.sys.Stdio, Gate, Scans, Tries, Web, Memory, Chores } fails { Refused, SiteDown, std.sys.IoError, sql.Error, std.os.Errno, std.crypto.Argon2Error } {
+priv fn route(r: Request, site: Site) -> Reply needs { C, sql.Db, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.TlsRoots, http.HostLookup, std.sys.Stdio, Gate, Scans, Tries, Web, Memory, Chores, Uploads, std.sys.Process } fails { Refused, SiteDown, std.sys.IoError, sql.Error, std.os.Errno, std.crypto.Argon2Error } {
     if !origin_allowed(r, site.origin) { fail refused(403, "Forbidden") }
+    if r.path.starts_with("/api/auth/anilist/") && anilist_auth_reply(r, site)? is .Some(reply) { return reply.clone() }
     if r.path.starts_with("/api/auth/") { return auth_reply(r, site)? }
     let .Some(user) = signed_in(r)? else {
         if is_protected(r.path) { fail refused(401, "Unauthorized") }
@@ -28,6 +29,13 @@ priv fn route(r: Request, site: Site) -> Reply needs { C, sql.Db, std.sys.Fs, st
     if r.path == "/api/list" && r.method is .Get { return list_reply(site)? }
     if r.path == "/api/library/catalog" && r.method is .Get { return catalog_reply(r, user, site)? }
     if r.path == "/api/metadata" && r.method is .Get { return Reply.json(all_media(site)?) }
+    if r.path == "/api/art" && r.method is .Get { return art_reply(r, site)? }
+    if r.path == "/api/android/release" || r.path == "/android/nanime.apk" { return android_reply(r, site)? }
+    if r.path == "/api/anilist/account" || r.path.starts_with("/api/anilist/list/") { return anilist_user_reply(r, user, site)? }
+    if r.path == "/api/storage" || r.path.starts_with("/api/media/") {
+        if !user.is_admin { fail refused(403, "Forbidden") }
+        return admin_reply(r, user, site)?
+    }
     if under(r.path, "/api/library") || r.path == "/api/metadata/refresh" || r.path == "/api/anilist/search" || r.path == "/api/anilist/link" {
         if !user.is_admin { fail refused(403, "Forbidden") }
         if under(r.path, "/api/library/files") { return files_reply(r, user, site) }
@@ -48,7 +56,7 @@ priv fn route(r: Request, site: Site) -> Reply needs { C, sql.Db, std.sys.Fs, st
 }
 
 /// Answers one request. Whatever goes wrong, the client gets a reply.
-pub fn answer(r: Request, site: Site) -> Reply needs { C, sql.Db, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.TlsRoots, http.HostLookup, std.sys.Stdio, Gate, Scans, Tries, Web, Memory, Chores } {
+pub fn answer(r: Request, site: Site) -> Reply needs { C, sql.Db, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.TlsRoots, http.HostLookup, std.sys.Stdio, Gate, Scans, Tries, Web, Memory, Chores, Uploads, std.sys.Process } {
     let reply = try { route(r, site)? } catch {
         Refused { status, why } => Reply.text(status, why),
         SiteDown { source, why, status, retry } => SiteDown { source, why, status, retry }.reply(),

@@ -34,6 +34,11 @@ pub fn torrent_locks(roots: Vec<str>, owned: Owned) -> Locks {
     }
 }
 
+/// Places an upload is still going to.
+pub fn upload_locks() -> Vec<PathLock> needs { Uploads } {
+    [PathLock { path: u.rel.clone(), lock: lock_of("upload", "An upload into this location is still in progress.", "busy") } for u in Uploads.all()]
+}
+
 /// Jobs that are reading a video, and places waiting for recovery.
 pub fn local_locks() -> Vec<PathLock> needs { sql.Db } fails { sql.Error } {
     let out: Vec<PathLock> = []
@@ -49,9 +54,10 @@ pub fn local_locks() -> Vec<PathLock> needs { sql.Db } fails { sql.Error } {
 @derive(sql.Row)
 pub struct RelRow { pub rel: str }
 
-pub fn current_locks(site: Site) -> Locks needs { sql.Db, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup } fails { sql.Error } {
+pub fn current_locks(site: Site) -> Locks needs { Uploads, sql.Db, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup } fails { sql.Error } {
     let out = torrent_locks([site.media_root.clone(), site.media.clone()], torrents_owned(site.qbit))
     out.paths.append_move(local_locks()?)
+    out.paths.append_move(upload_locks())
     out
 }
 

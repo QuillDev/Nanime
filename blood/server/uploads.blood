@@ -1,0 +1,153 @@
+/// Videos sent in chunks. Each waits beside the library, then is linked into place, so it never replaces a file.
+namespace nanime.server
+
+priv const MOST_CHUNK: u64 = 8_388_608
+priv const UPLOAD_MS: i64 = 86_400_000
+
+pub struct Upload { pub id: str, pub user: i64, pub temporary: str, pub target: str, pub rel: str, pub size: u64, pub received: u64, pub expires_at: i64, pub claim: u64 }
+
+/// Uploads under way. Whoever works on one holds `upload:<id>` in Memory.
+pub shareable service Uploads {
+    fn put(u: Upload)
+    fn find(id: str) -> Option<Upload>
+    fn drop(id: str)
+    fn all() -> Vec<Upload>
+}
+pub layer Uploads.Memory: Uploads {
+    let state: std.sync.Mutex<Map<str, Upload>> = std.sync.Mutex.new(Map.new())
+
+    fn put(u: Upload) { state.with { mut s => s.insert(u.id.clone(), u.clone()) } }
+    fn find(id: str) -> Option<Upload> { state.with { mut s => s.lookup(id) } }
+    fn drop(id: str) { state.with { mut s => let _ = s.remove(id) } }
+    fn all() -> Vec<Upload> { state.with { mut s => s.values() } }
+}
+
+@derive(std.Json)
+priv struct UploadBody { @std.Json(rename: "fileName") name: str, folder: str, size: i64 }
+@derive(std.Json)
+priv struct UploadStarted { id: str, @std.Json(rename: "chunkSize") chunk: u64 }
+@derive(std.Json)
+priv struct Received { received: u64 }
+@derive(std.Json)
+priv struct Finished { path: str }
+@derive(std.Json)
+priv struct UploadNote { kind: str, path: str, size: u64 }
+
+priv fn safe_part(name: str) -> bool {
+    if name == "" || name == "." || name == ".." || js_len(name) > 255 { return false }
+    for c in name.chars() { if c < 32 || (c >= 127 && c < 160) || c == '/' || c == '\\' { return false } }
+    true
+}
+
+/// Where an upload goes, or None when it isn't a video or can't go there.
+priv fn upload_path(name: str, folder: str, size: i64) -> Option<str> {
+    let into = std.text.trim(folder)
+    if !safe_part(name) || !is_video(name) || size <= 0 || size > 1_099_511_627_776 || js_len(into) > 1000 { return .None }
+    if into == "" { return .Some(name.clone()) }
+    for p in into.split("/") { if !safe_part(p) { return .None } }
+    .Some("$into/$name")
+}
+
+test "uploads must be videos with a place inside the library" {
+    assert upload_path("a.mkv", " Show/Season 1 ", 4) == .Some("Show/Season 1/a.mkv") && upload_path("a.mkv", "", 4) == .Some("a.mkv")
+    assert upload_path("a.txt", "", 4).is_none() && upload_path("a.mkv", "../x", 4).is_none() && upload_path("a.mkv", "/x", 4).is_none() && upload_path("a.mkv", "", 0).is_none()
+}
+
+/// Makes each missing folder of `parts`, following no links.
+pub fn make_folders(root: str, parts: Vec<str>) -> Option<str> needs { std.sys.Fs } {
+    let at = root.clone()
+    for p in parts {
+        at = "$at/$p"
+        std.sys.Fs.create_dir(at) ?? ()
+        let st = std.sys.Fs.stat(at) ?? return .None
+        if !(st.kind is .Dir) { return .None }
+    }
+    .Some(at)
+}
+
+priv fn begin_upload(r: Request, user: User, site: Site) -> Reply needs { Uploads, Gate, sql.Db, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Refused, std.os.Errno } {
+    if Uploads.all().len() >= 128 { fail refused(503, "Too many uploads are active") }
+    let bad = refused(400, "Choose a supported video file and destination")
+    let b = std.json.decode_bytes<UploadBody>(r.body) ?? fail bad
+    let rel = upload_path(b.name, b.folder, b.size) ?? fail bad
+    let claim = claim_paths([rel.clone()], true)?
+    let made = try open_upload(rel, b.size.to_u64(), claim, user, site)
+    match move made { .Ok(id) => Reply.json(UploadStarted { id: id.clone(), chunk: MOST_CHUNK }), .Err(e) => { Gate.release(claim); fail e.clone() } }
+}
+
+priv fn open_upload(rel: str, size: u64, claim: u64, user: User, site: Site) -> str needs { Uploads, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Refused } {
+    let folder = make_folders(site.media_root, path_parts(parent_path(rel) ?? "")) ?? fail refused(400, "Invalid upload destination")
+    let target = "$folder/${base_name(rel)}"
+    if (try std.sys.Fs.stat(target)).is_ok() { fail refused(409, "A file with that name already exists") }
+    let waiting = make_folders(site.media_root, [".nanime-uploads"]) ?? fail refused(503, "Upload storage is unavailable")
+    let id = uuid_from(std.sys.Random.bytes(16) ?? fail refused(500, "Could not prepare upload"))
+    let temporary = "$waiting/$id.part"
+    std.sys.Fs.close_quiet(std.sys.Fs.open_mode_os(std.path.OsPath.from_str(temporary), .CreateNew, 0x180) ?? fail refused(500, "Could not prepare upload"))
+    Uploads.put(Upload { id: id.clone(), user: user.id, temporary, target, rel: rel.clone(), size, received: 0, expires_at: now_ms() + UPLOAD_MS, claim })
+    id
+}
+
+/// Forgets an upload and what arrived of it. The caller holds it.
+priv fn discard(u: Upload) needs { Uploads, Gate, std.sys.Fs } {
+    Uploads.drop(u.id)
+    std.sys.Fs.remove(u.temporary) ?? ()
+    Gate.release(u.claim)
+}
+
+pub fn drop_old_uploads() needs { Uploads, Gate, Memory, std.sys.Fs, std.sys.Clock } {
+    for u in Uploads.all() {
+        let key = "upload:${u.id}"
+        if u.expires_at > now_ms() || !Memory.begin(key) { continue }
+        if Uploads.find(u.id).is_some() { discard(u) }
+        Memory.end(key)
+    }
+}
+
+priv fn add_chunk(r: Request, u: Upload) -> Reply needs { Uploads, Gate, std.sys.Fs } fails { Refused } {
+    let bad = refused(400, "Invalid upload chunk")
+    let parts = form_parts(r) ?? fail bad
+    let offset = std.num.parse_u64(part_text(parts, "offset") ?? "") ?? fail bad
+    let at = parts.find_index({ p => p.name == "chunk" && p.file.is_some() }) ?? fail bad
+    let bytes = parts[at].body.view_of()
+    if bytes.len() == 0 || bytes.len() > MOST_CHUNK || offset != u.received || u.received + bytes.len() > u.size { fail bad }
+    let fd = std.sys.Fs.open(u.temporary, .ReadWriteNoFollow) ?? { discard(u); fail refused(410, "Upload is no longer available") }
+    defer std.sys.Fs.close_quiet(move fd)
+    let sent: u64 = 0
+    while sent < bytes.len() {
+        let n = std.sys.Fs.write_at(fd, u.received + sent, bytes[sent..]) ?? 0
+        if n == 0 { fail refused(500, "Could not write upload chunk") }
+        sent += n
+    }
+    Uploads.put(Upload { received: u.received + sent, ..u.clone() })
+    Reply.json(Received { received: u.received + sent })
+}
+
+priv fn finish_upload(u: Upload, user: User) -> Reply needs { Uploads, Gate, sql.Db, std.sys.Fs, std.sys.Clock } fails { Refused } {
+    if u.received != u.size { fail refused(409, "Upload is incomplete") }
+    let st = std.sys.Fs.stat(u.temporary) ?? { discard(u); fail refused(400, "Uploaded file is invalid") }
+    if !(st.kind is .File) || st.len != u.size { discard(u); fail refused(400, "Uploaded file is invalid") }
+    try { std.sys.Fs.link_os(std.path.OsPath.from_str(u.temporary), std.path.OsPath.from_str(u.target))? } catch {
+        std.sys.IoError { kind, .. } => if kind is .Exists { fail refused(409, "A file with that name already exists") } else { fail refused(500, "Could not finish upload") }
+    }
+    let note = std.json.encode(UploadNote { kind: "upload", path: u.rel.clone(), size: u.size })
+    let saved = try sql"INSERT INTO library_activity_log (actor_user_id, actor_username, action, subject, next_state, created_at) VALUES (${user.id}, ${user.username}, 'media-uploaded', ${u.rel}, $note, ${now_ms()})".exec()
+    if saved.is_err() { std.sys.Fs.remove(u.target) ?? (); fail refused(500, "Could not record completed upload") }
+    discard(u)
+    Reply.json(Finished { path: u.rel.clone() })
+}
+
+pub fn uploads_reply(r: Request, user: User, site: Site) -> Reply needs { Uploads, Gate, Memory, sql.Db, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Refused, std.os.Errno } {
+    drop_old_uploads()
+    if r.path == "/api/media/uploads" { if r.method is .Post { return begin_upload(r, user, site)? }; fail refused(405, "Method not allowed") }
+    let rest = r.path[19..].clone()
+    let whole = rest.ends_with("/complete")
+    let id = if whole { rest[..rest.len() - 9].clone() } else { rest }
+    if !(r.method is .Post) && (whole || !(r.method is .Delete)) { fail refused(405, "Method not allowed") }
+    let key = "upload:$id"
+    while !Memory.begin(key) { std.sys.Clock.sleep(std.time.millis(20)) }
+    defer Memory.end(key)
+    let u = Uploads.find(id) ?? fail refused(404, "Upload not found")
+    if u.user != user.id { fail refused(404, "Upload not found") }
+    if r.method is .Delete { discard(u); return Reply.empty(204) }
+    if whole { finish_upload(u, user)? } else { add_chunk(r, u)? }
+}

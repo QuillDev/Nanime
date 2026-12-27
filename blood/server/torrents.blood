@@ -34,9 +34,7 @@ pub fn ask_qbit(q: Qbit, path: str, form: Option<str>) -> Option<http.ClientResp
         try {
             let cookie = ""
             if q.user != "" {
-                let body = ""
-                std.url.push_query(mut body, "username", q.user)
-                std.url.push_query(mut body, "password", q.password)
+                let body = form_text([("username", q.user.clone()), ("password", q.password.clone())])
                 let login = http.Client.execute(form_body(qbit_request(q, .Post, "/api/v2/auth/login", "")?, body)?)?
                 if !login_worked(login.status, login.text()?) { return .None }
                 cookie = (login.header("set-cookie") ?? "").split(";")[0].clone()
