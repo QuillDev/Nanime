@@ -1,0 +1,197 @@
+/// The file manager: what is in the library, and changes to it.
+namespace nanime.server
+
+@derive(std.Json)
+priv struct Item {
+    id: str
+    @std.Json(rename: "parentId") parent_id: Option<str>
+    path: str, name: str, kind: str, media: Option<str>, size: Option<u64>
+    @std.Json(rename: "modifiedAt") modified_at: i64
+    lock: Option<Lock>
+}
+@derive(std.Json)
+priv struct Listing { items: Vec<Item>, @std.Json(rename: "torrentOwnership") ownership: str, @std.Json(rename: "generatedAt") at: i64 }
+@derive(std.Json)
+priv struct Result { @std.Json(rename: "operationId") operation: str, kind: str, entries: Vec<Moved>, revertible: bool }
+@derive(std.Json)
+priv struct Note { kind: str, @std.Json(rename: "operationId") operation: str, @std.Json(rename: "operation") what: str, entries: Vec<Moved>, mappings: Vec<Moved>, @std.Json(rename: "revertsOperationId") reverts: Option<str> }
+@derive(std.Json)
+priv struct Said { message: str }
+@derive(std.Json)
+priv struct FolderBody { parent: Option<Ref>, name: str }
+@derive(std.Json)
+priv struct RenameBody { item: Ref, name: str }
+@derive(std.Json)
+priv struct MoveBody { items: Vec<Ref>, target: Option<Ref> }
+@derive(std.Json)
+priv struct TrashBody { items: Vec<Ref> }
+
+priv fn list_folder(root: str, folder: Option<str>, parent_id: Option<str>, locks: Locks, mut used: Map<str, bool>, mut out: Vec<Item>) needs { std.sys.Fs } {
+    let dir = match folder { .Some(f) => "$root/$f", .None => root.clone() }
+    let entries = std.sys.Fs.list(dir) ?? return
+    for e in entries {
+        if is_internal_name(e.name) { continue }
+        let st = std.sys.Fs.stat("$dir/${e.name}") ?? continue
+        let path = child_path(folder, e.name)
+        // Hard links are one entry with several names. Later names get an id of their own that can still be checked.
+        let base = entry_id(st)
+        let id = if used.contains(base) { "$base~${token_hash(path)[..8]}" } else { base }
+        used.insert(id.clone(), true)
+        let is_dir = st.kind is .Dir
+        let link = st.kind is .Symlink
+        let media: Option<str> = if is_dir || link { .None } else { .Some(if is_video(e.name) { "video" } else if is_subtitle(e.name) { "subtitle" } else { "other" }) }
+        out.push(Item {
+            id: id.clone(), parent_id: parent_id.clone(), path: path.clone(), name: e.name.clone(), kind: if is_dir { "folder" } else { "file" }, media
+            size: if is_dir { .None } else { .Some(st.len) }, modified_at: st.modified.ns / 1_000_000
+            lock: if link { .Some(Lock { source: "symlink", reason: "Symbolic links are managed outside Nanime.", tone: "locked" }) } else { entry_lock(locks, path) }
+        })
+        if is_dir { list_folder(root, .Some(path), .Some(id), locks, mut used, mut out) }
+    }
+}
+
+/// Changes and listings take turns, so nobody sees an entry halfway.
+priv fn take_turn() needs { Gate, std.sys.Clock } { while !Gate.enter() { std.sys.Clock.sleep(std.time.millis(5)) } }
+
+/// Records that hold a path, and what each is called when a leftover one is in the way.
+priv const KEPT: [(str, str, str); 6] = [
+    ("playback_progress", "rel", "saved watch progress"), ("transcode_jobs", "source_rel", "a transcode job"), ("offline_media_artifacts", "source_rel", "an offline copy"),
+    ("watch_together", "rel", "a watch party"), ("media_scans", "source_rel", ""), ("media_scan_tracks", "source_rel", ""),
+]
+priv fn under_path(column: str, path: str) -> sql.Query { sql"(${sql.ident(column)} = $path OR substr(${sql.ident(column)}, 1, length($path) + 1) = $path || '/')" }
+
+/// Points everything Nanime knows about a path at its new one, and saves that the change is done, together.
+priv fn commit_plan(operation: str, plan: Plan, user: User, now: i64) needs { sql.Db } fails { Refused, sql.Error } {
+    for m in plan.moves { for k in KEPT {
+        if k.2 != "" && sql"SELECT COUNT(*) FROM ${sql.ident(k.0)} WHERE ${under_path(k.1, m.to)}".scalar<i64>()? > 0 {
+            fail refused(409, "Nanime still has ${k.2} recorded for a missing item at “${m.to}”. Choose a different name or location.")
+        }
+    } }
+    let _ = sql"DELETE FROM media_scan_tracks WHERE source_rel NOT IN (SELECT source_rel FROM media_scans)".exec()?
+    for m in plan.moves {
+        let _ = sql"DELETE FROM media_scans WHERE ${under_path("source_rel", m.to)}".exec()?
+        // The scan rows are copied before their tracks move, since each track must always name a scan.
+        let _ = sql"INSERT INTO media_scans (source_rel, status, file_size, modified_at, duration, format_name, video_codec, width, height, audio_bytes, subtitle_bytes, scanned_at, error, created_at, updated_at) SELECT ${m.to} || substr(source_rel, length(${m.from}) + 1), status, file_size, modified_at, duration, format_name, video_codec, width, height, audio_bytes, subtitle_bytes, scanned_at, error, created_at, updated_at FROM media_scans WHERE ${under_path("source_rel", m.from)}".exec()?
+        for k in KEPT { if k.0 != "media_scans" {
+            let c = sql.ident(k.1)
+            let _ = sql"UPDATE ${sql.ident(k.0)} SET $c = ${m.to} || substr($c, length(${m.from}) + 1) WHERE ${under_path(k.1, m.from)}".exec()?
+        } }
+        let _ = sql"DELETE FROM media_scans WHERE ${under_path("source_rel", m.from)}".exec()?
+        if has_internal_segment(m.to) { let _ = sql"DELETE FROM media_library WHERE ${under_path("rel", m.from)}".exec()? } else {
+            let _ = sql"DELETE FROM media_library WHERE ${under_path("rel", m.to)}".exec()?
+            for row in sql"SELECT rel FROM media_library WHERE ${under_path("rel", m.from)}".query_as<RelRow>()? {
+                let rel = "${m.to}${row.rel[m.from.len()..]}"
+                let _ = sql"UPDATE media_library SET rel = $rel, name = ${base_name(rel)}, folder = ${parent_path(rel) ?? ""} WHERE rel = ${row.rel}".exec()?
+            }
+        }
+        record_move(operation, m.from, m.to, now)?
+    }
+    let action = match plan.kind { "create-folder" => "folder-created", "move" => "files-moved", "rename" => "files-renamed", "revert" => "files-reverted", _ => "files-trashed" }
+    let subject = if plan.entries.len() == 1 { plan.entries[0].from.clone() ?? plan.entries[0].to.clone() } else { "${plan.entries.len()} items" }
+    let note = std.json.encode(Note { kind: "files", operation: operation.clone(), what: plan.kind.clone(), entries: plan.entries.clone(), mappings: [], reverts: plan.reverts.clone() })
+    let _ = sql"INSERT INTO library_activity_log (actor_user_id, actor_username, action, subject, next_state, created_at) VALUES (${user.id}, ${user.username}, $action, $subject, $note, $now)".exec()?
+    if plan.reverts is .Some(old) { let _ = sql"UPDATE library_file_operations SET reverted_by_operation_id = $operation, updated_at = $now WHERE id = $old AND reverted_by_operation_id IS NULL".exec()? }
+    mark_operation(operation, "committed", .None, now)?
+}
+
+/// Saves how a failed change ended, and says so.
+priv fn settle(operation: str, status: u16, why: str, undone: bool) -> Refused needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    mark_operation(operation, if undone { "rolled-back" } else { "recovery-required" }, .Some(why.clone()), now_ms())?
+    if undone { return refused(status, "The change failed and was rolled back; nothing was changed. ($why)") }
+    refused(503, "The change failed and could not be fully rolled back. Affected items stay locked until Nanime recovers them on restart. ($why)")
+}
+
+priv fn carry_out(root: str, operation: str, plan: Plan, user: User) needs { C, Scans, sql.Db, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Refused, sql.Error } {
+    Scans.begin_change()
+    defer Scans.end_change()
+    let now = now_ms()
+    let _ = sql"INSERT INTO library_file_operations (id, kind, status, actor_user_id, actor_username, steps, progress, reverts_operation_id, created_at, updated_at) VALUES ($operation, ${plan.kind}, 'pending', ${user.id}, ${user.username}, ${std.json.encode(plan.steps)}, '[]', ${plan.reverts}, $now, $now)".exec()?
+    let marks = match (try run_steps(root, operation, plan.steps)) { .Ok(m) => m.clone(), .Err(f) => fail settle(operation, f.status, f.why, f.undone)? }
+    let failure: Option<Refused> = try { sql.tx_write({ tx => provide { sql.InTx(tx.id()) } { commit_plan(operation, plan, user, now_ms())? } })?; .None } catch {
+        Refused { status, why } => .Some(Refused { status, why }),
+        _ => .Some(refused(500, "The change couldn't be saved")),
+    }
+    if failure is .Some(f) { fail settle(operation, f.status, f.why, undo_all(root, plan.steps, marks))? }
+}
+
+pub enum Wanted {
+    Folder { parent: Option<Ref>, name: str }
+    Rename { item: Ref, name: str }
+    Move { items: Vec<Ref>, target: Option<Ref> }
+    Trash { items: Vec<Ref> }
+    Revert { operation: str }
+}
+
+priv fn plan_for(root: str, locks: Locks, wanted: Wanted, operation: str) -> Plan needs { sql.Db, std.sys.Fs } fails { Refused, sql.Error } {
+    match wanted {
+        .Folder { parent, name } => plan_folder(root, locks, parent, name)?,
+        .Rename { item, name } => plan_rename(root, locks, item, name)?,
+        .Move { items, target } => plan_move(root, locks, items, target)?,
+        .Trash { items } => plan_trash(root, locks, items, operation)?,
+        .Revert { operation: old } => plan_revert(root, locks, old)?,
+    }
+}
+
+/// Runs one change: plans it, checks the locks again, claims its paths, and moves the files.
+pub fn change_files(site: Site, user: User, wanted: Wanted) -> Result
+    needs { C, Gate, Scans, sql.Db, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup } fails { Refused, sql.Error, std.os.Errno }
+{
+    take_turn()
+    defer Gate.leave()
+    let operation = uuid_from(std.sys.Random.bytes(16)?)
+    let plan = plan_for(site.media_root, current_locks(site)?, wanted, operation)?
+    let paths: Vec<str> = []
+    for s in plan.steps { let both: Vec<Option<str>> = [s.from.clone(), .Some(s.to.clone())]; for p in both { if p is .Some(path) && !has_internal_segment(path) { paths.push(path.clone()) } } }
+    // Claimed before the last look at the locks, so a job that starts in between is seen or refused.
+    let claim = claim_paths(paths, false)?
+    defer Gate.release(claim)
+    let locks = current_locks(site)?
+    for s in plan.steps { let both: Vec<Option<str>> = [s.from.clone(), .Some(s.to.clone())]; for p in both { if p is .Some(path) && !has_internal_segment(path) { if s.kind == "mkdir" { refuse_path_locked(locks, path)? } else { refuse_locked(locks, path)? } } } }
+    carry_out(site.media_root, operation, plan, user)?
+    Result { operation, kind: plan.kind.clone(), entries: plan.entries.clone(), revertible: plan.kind == "move" || plan.kind == "rename" || plan.kind == "trash" }
+}
+
+priv fn valid_ref(r: Ref) -> bool { r.path != "" && js_len(r.path) <= 4096 && r.id != "" && js_len(r.id) <= 64 }
+priv fn valid_refs(given: Vec<Ref>) -> bool { given.len() >= 1 && given.len() <= 500 && !given.any({ r => !valid_ref(r) }) }
+priv fn valid_optional(r: Option<Ref>) -> bool { match r { .Some(v) => valid_ref(v), .None => true } }
+priv fn valid_new_name(name: str) -> bool { name != "" && js_len(name) <= 255 }
+
+priv fn files_action(r: Request, user: User, site: Site) -> Result
+    needs { C, Gate, Scans, sql.Db, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup } fails { Refused, sql.Error, std.os.Errno }
+{
+    let action = r.path[19..].clone()
+    match action {
+        "folders" => { let b = body_as<FolderBody>(r)?; if !valid_new_name(b.name) || !valid_optional(b.parent) { fail invalid() }; change_files(site, user, .Folder { parent: b.parent.clone(), name: b.name.clone() })? }
+        "rename" => { let b = body_as<RenameBody>(r)?; if !valid_new_name(b.name) || !valid_ref(b.item) { fail invalid() }; change_files(site, user, .Rename { item: b.item.clone(), name: b.name.clone() })? }
+        "move" => { let b = body_as<MoveBody>(r)?; if !valid_refs(b.items) || !valid_optional(b.target) { fail invalid() }; change_files(site, user, .Move { items: b.items.clone(), target: b.target.clone() })? }
+        "trash" => { let b = body_as<TrashBody>(r)?; if !valid_refs(b.items) { fail invalid() }; change_files(site, user, .Trash { items: b.items.clone() })? }
+        _ => {
+            if !action.starts_with("operations/") || !action.ends_with("/revert") || action.len() != 54 { fail refused(404, "That change can't be found, so it can't be undone.") }
+            let old = action[11..47].clone()
+            change_files(site, user, .Revert { operation: old })?
+        }
+    }
+}
+
+pub fn files_reply(r: Request, user: User, site: Site) -> Reply
+    needs { C, Gate, Scans, sql.Db, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup, std.sys.Stdio }
+{
+    let reply = try {
+        if r.path == "/api/library/files" {
+            if !(r.method is .Get) { return Reply.text(405, "Method not allowed") }
+            let locks = current_locks(site)?
+            let items: Vec<Item> = []
+            let used: Map<str, bool> = Map.new()
+            take_turn()
+            defer Gate.leave()
+            list_folder(site.media_root, .None, .None, locks, mut used, mut items)
+            Reply.json(Listing { items, ownership: locks.ownership.clone(), at: now_ms() })
+        } else {
+            if !(r.method is .Post) { return Reply.text(405, "Method not allowed") }
+            Reply.json(files_action(r, user, site)?)
+        }
+    } catch {
+        Refused { status, why } => Reply.json_as(status, Said { message: why }),
+        _ => { std.sys.Stdio.eprintln("nanime: a library file request failed"); Reply.json_as(500, Said { message: "The library could not be read or changed. Refresh to check its current state before retrying." }) }
+    }
+    reply.with("cache-control", "no-store")
+}

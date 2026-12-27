@@ -1,0 +1,227 @@
+/// Turns a file manager request into exact steps, checked against the library as it is now.
+namespace nanime.server
+
+@derive(std.Json)
+pub struct Ref { pub path: str, pub id: str }
+@derive(std.Json, std.Eq)
+pub struct Moved { pub from: Option<str>, pub to: str }
+pub struct PathMove { pub from: str, pub to: str }
+pub struct Plan { pub kind: str, pub steps: Vec<Step>, pub moves: Vec<PathMove>, pub entries: Vec<Moved>, pub reverts: Option<str> = .None }
+
+priv struct Part { path: str, name: str, dir: bool, id: str }
+priv struct Source { part: Part, sidecars: Vec<Part> }
+
+priv fn ending(name: str) -> str { let e = extension(name); name[name.len() - e.len()..].clone() }
+priv fn stem(name: str) -> str { name[..name.len() - extension(name).len()].clone() }
+pub fn is_subtitle(name: str) -> bool { let ends: Vec<str> = [".ass", ".idx", ".srt", ".ssa", ".sub", ".sup", ".vtt"]; ends.contains(extension(name)) }
+/// Files other parts of Nanime are still writing beside a video.
+priv fn is_temporary(name: str) -> bool { let n = std.text.ascii_lower_str(name); n.starts_with(".nanime-subtitle-") || n.contains(".nanime-audio-") || n.contains(".nanime-prune-") }
+
+priv fn names_in(root: str, folder: Option<str>) -> Vec<std.sys.DirEntry> needs { std.sys.Fs } fails { Refused } {
+    std.sys.Fs.list(match folder { .Some(f) => "$root/$f", .None => root.clone() }) ?? fail refused(500, "The folder couldn't be read")
+}
+
+priv fn checked(root: str, r: Ref) -> std.sys.Stat needs { std.sys.Fs } fails { Refused } {
+    let found = resolve_existing(root, r.path)?
+    if !same_entry(r.id, found.stat) { fail refused(409, "“${base_name(r.path)}” changed since the list was loaded. Refresh and try again.") }
+    found.stat
+}
+
+/// The subtitles that go with a video. "Ep 1.5.en.ass" belongs to "Ep 1.5.mkv", not to "Ep 1.mkv".
+pub fn sidecar_names(video: str, names: Vec<str>) -> Vec<str> {
+    if !is_video(video) { return [] }
+    let own = stem(video)
+    names.filter { n =>
+        is_subtitle(n) && n.starts_with("$own.") && !names.any({ v => is_video(v) && stem(v).len() > own.len() && n.starts_with("${stem(v)}.") })
+    }
+}
+
+test "subtitles go with the video whose whole name they start with" {
+    let names: Vec<str> = ["Ep 1.mkv", "Ep 1.5.mkv", "Ep 1.en.ass", "Ep 1.5.en.ass", "Ep 1.txt", "Ep 10.srt"]
+    assert sidecar_names("Ep 1.mkv", names) == ["Ep 1.en.ass"] && sidecar_names("Ep 1.5.mkv", names) == ["Ep 1.5.en.ass"]
+}
+
+/// A folder with a link, a pipe or an unfinished write inside can't be moved safely.
+priv fn inspect(root: str, top: str, folder: str) needs { std.sys.Fs } fails { Refused } {
+    for e in names_in(root, .Some(folder.clone()))? {
+        let path = "$folder/${e.name}"
+        if e.kind is .Symlink { fail refused(400, "“${base_name(top)}” contains a symbolic link (“$path”), so it can't be changed safely.") }
+        if is_internal_name(e.name) || is_temporary(e.name) { fail refused(423, "Nanime is still writing a temporary file inside “${base_name(top)}”. Try again shortly.") }
+        if e.kind is .Dir { inspect(root, top, path)?; continue }
+        if !(e.kind is .File) { fail refused(400, "“$path” is not a regular file or folder (for example a pipe or socket), so Nanime doesn't manage it.") }
+    }
+}
+
+priv fn prepare_sources(root: str, locks: Locks, given: Vec<Ref>) -> Vec<Source> needs { std.sys.Fs } fails { Refused } {
+    if given.is_empty() { fail refused(400, "Choose at least one item.") }
+    // Anything inside another chosen folder already goes with it.
+    let top: Vec<Ref> = []
+    for r in given { if !top.any({ t => t.path == r.path }) && !given.any({ o => o.path != r.path && same_or_inside(r.path, o.path) }) { top.push(r.clone()) } }
+    let out: Vec<Source> = []
+    for r in top {
+        let st = checked(root, r)?
+        let dir = st.kind is .Dir
+        if !dir && !(st.kind is .File) { fail refused(400, "“${r.path}” is not a regular file or folder (for example a pipe or socket), so Nanime doesn't manage it.") }
+        refuse_locked(locks, r.path)?
+        let name = base_name(r.path)
+        let sidecars: Vec<Part> = []
+        if dir { inspect(root, r.path, r.path)? } else {
+            let parent = parent_path(r.path)
+            let beside = names_in(root, parent)?.map({ e => e.name.clone() })
+            if beside.any({ n => is_temporary(n) }) { fail refused(423, "Nanime is still writing a temporary file next to “$name”. Try again shortly.") }
+            for n in sidecar_names(name, beside) {
+                let path = child_path(parent, n)
+                let s = std.sys.Fs.stat("$root/$path") ?? continue
+                if !(s.kind is .File) || top.any({ t => t.path == path }) { continue }
+                refuse_locked(locks, path)?
+                sidecars.push(Part { path, name: n.clone(), dir: false, id: entry_id(s) })
+            }
+        }
+        out.push(Source { part: Part { path: r.path.clone(), name, dir, id: entry_id(st) }, sidecars })
+    }
+    out
+}
+
+/// Ignores case, so "Season 1" and "season 1" never sit side by side. `leaving` are names about to be free.
+pub fn refuse_collisions(names: Vec<str>, existing: Vec<str>, leaving: Vec<str>) fails { Refused } {
+    let seen: Vec<str> = []
+    let free = leaving.map { n => std.text.lower(n) }
+    for name in names {
+        let key = std.text.lower(name)
+        let there = existing.find { e => std.text.lower(e) == key }
+        if seen.contains(key) || (there.is_some() && !free.contains(key)) { fail refused(409, "“${there ?? name.clone()}” already exists there. Nothing was overwritten.") }
+        seen.push(key)
+    }
+}
+
+test "names clash whatever their case, unless the other one is leaving" {
+    assert (try refuse_collisions(["season 1"], ["Season 1"], [])).is_err()
+    assert (try refuse_collisions(["season 1"], ["Season 1"], ["Season 1"])).is_ok()
+    assert (try refuse_collisions(["a", "A"], [], [])).is_err()
+}
+
+priv fn move_step(p: Part, to: str) -> Step { Step { kind: if p.dir { "move-folder" } else { "move-file" }, from: .Some(p.path.clone()), to: to.clone(), id: .Some(p.id.clone()) } }
+
+priv fn Plan.add(mut plan: Plan, locks: Locks, p: Part, to: str) fails { Refused } {
+    if !has_internal_segment(to) { refuse_locked(locks, to)? }
+    plan.steps.push(move_step(p, to))
+    plan.moves.push(PathMove { from: p.path.clone(), to: to.clone() })
+}
+
+priv fn target_folder(root: str, target: Option<Ref>) -> Option<str> needs { std.sys.Fs } fails { Refused } {
+    let .Some(t) = target else { return .None }
+    if !(checked(root, t)?.kind is .Dir) { fail refused(400, "“${base_name(t.path)}” is not a folder.") }
+    .Some(t.path.clone())
+}
+
+pub fn plan_move(root: str, locks: Locks, given: Vec<Ref>, target: Option<Ref>) -> Plan needs { std.sys.Fs } fails { Refused } {
+    let to = target_folder(root, target)?
+    let sources = prepare_sources(root, locks, given)?
+    let plan = Plan { kind: "move", steps: [], moves: [], entries: [] }
+    let names: Vec<str> = []
+    for s in sources {
+        if to is .Some(t) && same_or_inside(t, s.part.path) { fail refused(400, "Can't move “${s.part.name}” into itself or one of its own folders.") }
+        if parent_path(s.part.path) == to { fail refused(400, "“${s.part.name}” is already in that folder.") }
+        names.push(s.part.name.clone())
+        for c in s.sidecars { names.push(c.name.clone()) }
+    }
+    refuse_collisions(names, names_in(root, to)?.map({ e => e.name.clone() }), [])?
+    for s in sources {
+        plan.add(locks, s.part, child_path(to, s.part.name))?
+        for c in s.sidecars { plan.add(locks, c, child_path(to, c.name))? }
+        plan.entries.push(Moved { from: .Some(s.part.path.clone()), to: child_path(to, s.part.name) })
+    }
+    plan
+}
+
+pub fn plan_rename(root: str, locks: Locks, item: Ref, name: str) -> Plan needs { std.sys.Fs } fails { Refused } {
+    if name_problem(name) is .Some(why) { fail refused(400, why) }
+    let s = prepare_sources(root, locks, [item.clone()])?[0].clone()
+    if !s.part.dir && extension(s.part.name) != extension(name) { fail refused(400, if extension(s.part.name) == "" { "Renaming can't add a file extension." } else { "Keep the ${ending(s.part.name)} extension." }) }
+    if name == s.part.name { fail refused(400, "That is already its name.") }
+    let parent = parent_path(s.part.path)
+    let old = stem(s.part.name)
+    let names: Vec<str> = [name.clone()]
+    let leaving: Vec<str> = [s.part.name.clone()]
+    for c in s.sidecars { names.push("${stem(name)}${c.name[old.len()..]}"); leaving.push(c.name.clone()) }
+    refuse_collisions(names, names_in(root, parent)?.map({ e => e.name.clone() }), leaving)?
+    let plan = Plan { kind: "rename", steps: [], moves: [], entries: [Moved { from: .Some(s.part.path.clone()), to: child_path(parent, name) }] }
+    plan.add(locks, s.part, child_path(parent, name))?
+    for i in 0..s.sidecars.len() { plan.add(locks, s.sidecars[i], child_path(parent, names[i + 1]))? }
+    plan
+}
+
+pub const TRASH: str = ".nanime-trash"
+priv fn mkdir_step(to: str) -> Step { Step { kind: "mkdir", from: .None, to: to.clone() } }
+
+pub fn plan_trash(root: str, locks: Locks, given: Vec<Ref>, operation: str) -> Plan needs { std.sys.Fs } fails { Refused } {
+    let sources = prepare_sources(root, locks, given)?
+    let plan = Plan { kind: "trash", steps: [], moves: [], entries: [] }
+    match (try std.sys.Fs.stat("$root/$TRASH")) {
+        .Ok(st) => if !(st.kind is .Dir) { fail refused(500, "Nanime's trash folder is not a real folder inside the library, so nothing can be moved to it safely.") },
+        .Err(_) => plan.steps.push(mkdir_step(TRASH)),
+    }
+    let bin = "$TRASH/$operation"
+    plan.steps.push(mkdir_step(bin))
+    for i in 0..sources.len() {
+        let s = sources[i].clone()
+        let slot = "$bin/${i + 1}"
+        plan.steps.push(mkdir_step(slot))
+        plan.add(locks, s.part, "$slot/${s.part.name}")?
+        for c in s.sidecars { plan.add(locks, c, "$slot/${c.name}")? }
+        plan.entries.push(Moved { from: .Some(s.part.path.clone()), to: "$slot/${s.part.name}" })
+    }
+    plan
+}
+
+pub fn plan_folder(root: str, locks: Locks, parent: Option<Ref>, name: str) -> Plan needs { std.sys.Fs } fails { Refused } {
+    if name_problem(name) is .Some(why) { fail refused(400, why) }
+    let folder = target_folder(root, parent)?
+    refuse_collisions([name.clone()], names_in(root, folder)?.map({ e => e.name.clone() }), [])?
+    let path = child_path(folder, name)
+    refuse_path_locked(locks, path)?
+    Plan { kind: "create-folder", steps: [mkdir_step(path)], moves: [], entries: [Moved { from: .None, to: path.clone() }] }
+}
+
+@derive(sql.Row)
+priv struct UndoRow { kind: str, status: str, steps: str, progress: Option<str>, reverted_by_operation_id: Option<str> }
+
+/// The exact opposite of a finished change. Everything must still be the same entry, and its old place free.
+pub fn plan_revert(root: str, locks: Locks, operation: str) -> Plan needs { sql.Db, std.sys.Fs } fails { Refused, sql.Error } {
+    let missing = refused(404, "That change can't be found, so it can't be undone.")
+    let found = sql"SELECT kind, status, steps, progress, reverted_by_operation_id FROM library_file_operations WHERE id = $operation".query_opt<UndoRow>()?
+    let .Some(o) = found else { fail missing }
+    if o.status != "committed" { fail missing }
+    if o.reverted_by_operation_id.is_some() { fail refused(409, "That change was already undone.") }
+    if o.kind != "move" && o.kind != "rename" && o.kind != "trash" { fail refused(400, "That kind of change can't be undone.") }
+    let old = std.json.decode<Vec<Step>>(o.steps) ?? fail missing
+    let marks = read_marks(o.progress, old.len()) ?? fail missing
+    let plan = Plan { kind: "revert", steps: [], moves: [], entries: [], reverts: .Some(operation.clone()) }
+    for n in 0..old.len() {
+        let i = old.len() - 1 - n
+        // The trash folder stays, because other changes may be using it.
+        if old[i].kind == "mkdir" && old[i].to == TRASH { continue }
+        let made: Option<str> = match marks[i] { .Some(m) => m.created.clone(), .None => .None }
+        let back = inverse(old[i], made) ?? continue
+        if back.from is .Some(from) { plan.moves.push(PathMove { from: from.clone(), to: back.to.clone() }) }
+        plan.steps.push(back)
+    }
+    for s in old { if s.from is .Some(from) { plan.entries.push(Moved { from: .Some(s.to.clone()), to: from.clone() }) } }
+    for s in plan.steps {
+        let .Some(from) = s.from.clone() else { continue }
+        for path in [from.clone(), s.to.clone()] { if !has_internal_segment(path) { refuse_locked(locks, path)? } }
+        let changed = refused(409, "“${base_name(from)}” has changed since then, so this can't be undone automatically.")
+        let st = std.sys.Fs.stat("$root/$from") ?? fail changed
+        if st.kind is .Symlink || !same_entry(s.id.clone() ?? "", st) { fail changed }
+        if st.kind is .Dir { inspect(root, from, from)? }
+        let parent = parent_path(s.to)
+        if parent is .Some(p) {
+            let there = try std.sys.Fs.stat("$root/$p")
+            if !(there is .Ok(d) && d.kind is .Dir) { fail refused(409, "The original folder “${base_name(p)}” no longer exists, so this can't be undone.") }
+        }
+        let leaving: Vec<str> = []
+        for m in plan.moves { if parent_path(m.from) == parent { leaving.push(base_name(m.from)) } }
+        refuse_collisions([base_name(s.to)], names_in(root, parent)?.map({ e => e.name.clone() }), leaving)?
+    }
+    plan
+}
