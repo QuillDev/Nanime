@@ -274,17 +274,15 @@ fn App.season_tabs(s: App, mut v: ui.View<Msg>, p: Player, w: f32) {
     let .Some(at) = s.lib.locate(p.rel) else { return }
     let show = s.lib.shows[at.0]
     if show.seasons.len() < 2 { return }
-    v.scroll("tabs", ui.Box { w: .Fixed(w), h: .Fixed(44.0), style: v.style(ui.Style { scroll_x: true }) }) { mut v =>
-        v.row("items", ui.Box { w: .Hug, h: .Fixed(44.0), gap: 8.0, align: .Center, pad: ui.Insets.xy(6.0, 0.0) }) { mut v =>
-            for i in 0..show.seasons.len() {
-                let font = sized_font(14.0, 1)
-                let name = lines(mut v, show.seasons[i].title, font, 190.0, 1)
-                let wide = v.measure_text(name[0], font) + 2.0
-                area(mut v, show.seasons[i].key, show.seasons[i].title, ui.Box { w: .Hug, h: .Fixed(36.0), align: .Center, pad: ui.Insets.xy(10.0, 0.0) }, 8.0, .None, .Tab(i)) { mut v =>
-                    v.col("tab", ui.Box { w: .Fixed(wide), gap: 6.0 }) { mut v =>
-                        words(mut v, "label", name[0], 14.0, 1, white(1.0))
-                        v.rect("line", ui.Box { w: .Fixed(wide), h: .Fixed(2.0), style: v.style(ui.Style { bg: .Some(if i == p.tab { rgb(PINK) } else { ui.Color.clear() }), radius: 1.0 }) })
-                    }
+    nako.ui.strip(mut v, "tabs", ui.Box { w: .Fixed(w), h: .Fixed(44.0), gap: 8.0, align: .Center, pad: ui.Insets.xy(6.0, 0.0) }) { mut v =>
+        for i in 0..show.seasons.len() {
+            let font = sized_font(14.0, 1)
+            let name = lines(mut v, show.seasons[i].title, font, 190.0, 1)
+            let wide = v.measure_text(name[0], font) + 2.0
+            area(mut v, show.seasons[i].key, show.seasons[i].title, ui.Box { w: .Hug, h: .Fixed(36.0), align: .Center, pad: ui.Insets.xy(10.0, 0.0) }, 8.0, .None, .Tab(i)) { mut v =>
+                v.col("tab", ui.Box { w: .Fixed(wide), gap: 6.0 }) { mut v =>
+                    words(mut v, "label", name[0], 14.0, 1, white(1.0))
+                    v.rect("line", ui.Box { w: .Fixed(wide), h: .Fixed(2.0), style: v.style(ui.Style { bg: .Some(if i == p.tab { rgb(PINK) } else { ui.Color.clear() }), radius: 1.0 }) })
                 }
             }
         }
