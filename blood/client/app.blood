@@ -103,6 +103,8 @@ pub enum Msg {
     LeaveForbidden
     TurnPage(u64)
     Drag(f32)
+    /// How far a finger holds a phone's sheet down, or that it let go.
+    PullSheet(Option<f32>)
     EditAccount { step: Step, id: u64, name: str, off: bool }
     AccountStep(Step)
     AccountTyped(ui.FieldChange)
@@ -224,6 +226,7 @@ pub struct App {
     phone: bool = false
     television: bool = false
     pub safe: Safe = Safe {}
+    sheet_pull: Option<f32> = .None
     /// What the host should move the keyboard to next.
     pub focus: Option<ui.Id> = .None
     /// The control the keyboard is on, when that shows.
@@ -284,6 +287,7 @@ pub fn App.pointed(mut s: App, x: f32, y: f32) -> bool {
 }
 
 pub fn App.on(mut s: App, msg: Msg) {
+    if msg is .CloseSettings || msg is .CloseMatch || msg is .CloseEditor || msg is .CloseFile || msg is .KeepDownload || msg is .CloseVideo { s.sheet_pull = .None }
     match msg {
         .Arrow(key) => { s.player_arrow(key); return }
         .Press => { s.player_enter(); return }
@@ -360,6 +364,7 @@ pub fn App.on(mut s: App, msg: Msg) {
         .RunJob(job) => { s.run_job(job, true); return }
         .TurnPage(n) => { s.admin.page = n; s.ask_file_times(); return }
         .Drag(x) => { s.admin.slide = x; return }
+        .PullSheet(y) => { s.sheet_pull = y; return }
         .EditAccount { step, id, name, off } => { s.edit_account(step, id, name, off); return }
         .AccountStep(step) => { s.admin.slide = 0.0; s.admin.editor.step = .Some(step); return }
         .AccountTyped(change) => { let _ = s.admin.editor.input.apply_change(change); return }
