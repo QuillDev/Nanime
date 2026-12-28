@@ -381,11 +381,9 @@ fn App.admin_page(s: App, mut v: ui.View<Msg>) {
                     s.admin_body(mut v, b)
                 }
             } else {
-                v.scroll("tabs", ui.Box { w: .Fixed(s.w - s.safe.left - s.safe.right), h: .Fixed(54.0), style: v.style(ui.Style { scroll_x: true }) }) { mut v =>
-                    v.row("items", ui.Box { w: .Hug, h: .Fixed(54.0), gap: 4.0, align: .Center, pad: ui.Insets.xy(10.0, 0.0) }) { mut v =>
-                        let all: [Desktab; 8] = [.System, .Find, .Downloads, .History, .Files, .Videos, .Users, .Agents]
-                        for tab in all { s.tab_link(mut v, tab, false) }
-                    }
+                nako.ui.strip(mut v, "tabs", ui.Box { w: .Fixed(s.w - s.safe.left - s.safe.right), h: .Fixed(54.0), gap: 4.0, align: .Center, pad: ui.Insets.xy(10.0, 0.0) }) { mut v =>
+                    let all: [Desktab; 8] = [.System, .Find, .Downloads, .History, .Files, .Videos, .Users, .Agents]
+                    for tab in all { s.tab_link(mut v, tab, false) }
                 }
                 rule(mut v, "beneath", s.w - s.safe.left - s.safe.right)
                 s.admin_body(mut v, b)
