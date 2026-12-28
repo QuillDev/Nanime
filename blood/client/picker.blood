@@ -54,22 +54,21 @@ fn App.picker_button(s: App, mut v: ui.View<Msg>, key: str, name: str, what: Pic
     for one in s.options(what) { if one.id == now { shown = one.label.clone() } }
     let short = lines(mut v, shown, sized_font(13.0, 0), 200.0, 1)
     let button = v.scope_id().child(key).child("hit")
-    v.stack(key, ui.Box { w: .Hug, h: .Fixed(30.0), style: v.style(ui.Style { opacity: if off { 0.45 } else { 1.0 } }) }) { mut v =>
-        v.row("face", ui.Box { w: .Hug, h: .Fixed(30.0), align: .Center, gap: 6.0, style: v.style(ui.Style { bg: .Some(rgb(0x111114)), radius: 15.0, border_w: 1.0, border: .Some(rgb(LINE)), pad: ui.Insets.xy(12.0, 0.0) }) }) { mut v =>
-            words(mut v, "name", if short.len() > 0 { short[0].clone() } else { "" }, 13.0, 0, white(1.0))
-            glyph(mut v, DOWN, 12.0, quiet())
-        }
-        if !off { hit(mut v, "$name: $shown", 15.0, white(0.06), white(0.1), .OpenPicker { what, button }) }
-    }
+    menu_button(mut v, key, "$name: $shown", if short.len() > 0 { short[0].clone() } else { "" }, !off, .OpenPicker { what, button })
+}
+
+/// The pill that opens a list.
+fn menu_button(mut v: ui.View<Msg>, key: str, label: str, text: str, enabled: bool, msg: Msg) {
+    let look = ui.Style { border_w: 1.0, border: .Some(rgb(LINE)), hover_bg: .Some(rgb(0x1f1f22)), pressed_bg: .Some(rgb(0x29292c)), ..round(30.0, 12.0, .Some(rgb(0x111114)), white(1.0), 13.0) }
+    nako.ui.menu_button(mut v, key, label, text, nako.ui.Icon {}, icon(DOWN, 12.0, quiet()), 30.0, ui.Style { font: sized_font(13.0, 0), ..look }, enabled, msg.clone())
 }
 
 fn App.picker_panel(s: App, mut v: ui.View<Msg>) {
     let .Some(p) = s.admin.picker else { return }
     let .Some(at) = p.at else { return }
-    let query = std.text.lower(p.query.value.trim())
     let all = s.options(p.what)
     let long = all.len() > 8
-    let shown = [one.clone() for one in all if std.text.lower(one.label).contains(query)]
+    let shown = [all[i].clone() for i in nako.ui.matching([one.label.clone() for one in all], p.query.value)]
     let now = s.picked(p.what)
     let wide = std.num.min(280.0, s.w - 16.0)
     let h = std.num.min(shown.len().to_f32() * 36.0, 288.0)
@@ -81,14 +80,9 @@ fn App.picker_panel(s: App, mut v: ui.View<Msg>) {
         v.scroll("options", ui.Box { h: .Fixed(std.num.max(h, 36.0)) }) { mut v =>
             if shown.len() == 0 { menu_row(mut v, "none", "No matches.", true, .ClosePicker) }
             for one in shown {
-                let look = v.style(ui.Style { focus_ink: .Some(rgb(PINK)), radius: 8.0, hover_bg: .Some(white(0.1)), pressed_bg: .Some(white(0.16)), pad: ui.Insets.xy(12.0, 0.0), opacity: if one.off { 0.45 } else { 1.0 } })
-                let name = lines(mut v, if one.about.is_empty() { one.label.clone() } else { "${one.label} · ${one.about}" }, sized_font(14.0, 1), wide - 70.0, 1)
-                v.row("option ${one.id}", ui.Box { h: .Fixed(36.0), align: .Center, style: look }) { mut v =>
-                    if !one.off { v.on_click(.ChooseOption(one.id.clone())) }
-                    v.describe(if one.off { ui.DISABLED } else { ui.SELECTABLE | (if one.id == now { ui.SELECTED } else { 0 }) }, one.label)
-                    words(mut v, "label", if name.len() > 0 { name[0].clone() } else { "" }, 14.0, 1, white(1.0))
-                    v.spacer("gap", .Fill, .Fixed(1.0))
-                    if one.id == now { glyph(mut v, CHECK, 16.0, rgb(PINK)) }
+                let name = if one.about.is_empty() { one.label.clone() } else { "${one.label} · ${one.about}" }
+                nako.ui.pick_row(mut v, "option ${one.id}", one.label, 36.0, one.id == now, menu_look(), icon(CHECK, 16.0, rgb(PINK)), !one.off, Msg.ChooseOption(one.id.clone())) { mut v =>
+                    v.text_box("label", name, .Fill, .Fixed(21.0), v.style(ui.Style { font: sized_font(14.0, 1), color: .Some(white(1.0)) }))
                 }
             }
         }
@@ -113,17 +107,9 @@ pub fn App.placed(mut s: App, at: Option<ui.Rect>) -> bool {
     true
 }
 
+fn ticks() -> nako.ui.TickLook { nako.ui.TickLook { fill: pink(), mark: .Some(black(1.0)), edge: .Some(rgb(0x71717a)), text: .Some(white(1.0)), font: sized_font(14.0, 0), hover: .Some(white(0.04)), down: .Some(white(0.08)) } }
+
 /// A box to tick, with its words beside it.
 fn tick_box(mut v: ui.View<Msg>, key: str, name: str, on: bool, part: bool, off: bool, w: f32, msg: Msg) {
-    v.stack(key, ui.Box { w: .Fixed(w), style: v.style(ui.Style { opacity: if off { 0.45 } else { 1.0 } }) }) { mut v =>
-        v.row("face", ui.Box { w: .Fixed(w), align: .Center, gap: 10.0, pad: ui.Insets.xy(0.0, 8.0) }) { mut v => v.decorative(); tick_mark(mut v, on, part); if w > 40.0 { note(mut v, "label", name, w - 28.0, 0xffffff) } }
-        if !off { hit(mut v, name, 6.0, white(0.04), white(0.08), msg); v.describe(ui.SELECTABLE | (if on { ui.SELECTED } else { 0 }), "") }
-    }
-}
-
-fn tick_mark(mut v: ui.View<Msg>, on: bool, part: bool) {
-    let full = on || part
-    v.row("box", ui.Box { w: .Fixed(18.0), h: .Fixed(18.0), align: .Center, justify: .Center, style: v.style(ui.Style { radius: 5.0, bg: .Some(if full { rgb(PINK) } else { ui.Color.clear() }), border_w: 1.0, border: .Some(rgb(if full { PINK } else { 0x71717a })) }) }) { mut v =>
-        if on { glyph(mut v, CHECK, 13.0, black(1.0)) } else if part { glyph(mut v, "M5 12h14", 13.0, black(1.0)) }
-    }
+    nako.ui.tick_box(mut v, key, name, if w > 40.0 { name } else { "" }, if on { .On } else if part { .Part } else { .Off }, ticks(), !off, msg.clone(), .Fixed(w))
 }

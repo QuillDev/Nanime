@@ -200,16 +200,13 @@ fn match_row(mut v: ui.View<Msg>, one: Match, w: f32, busy: bool) {
     if one.episodes is .Some(n) { parts.push(if n == 1 { "1 episode" } else { "$n episodes" }) }
     let at = ui.Box { w: .Fixed(w), align: .Center, gap: 8.0, pad: ui.Insets.xy(6.0, 12.0) }
     let room = w - 36.0
-    v.stack("match${one.id}", ui.Box { w: .Fixed(w) }) { mut v =>
-        v.row("face", at) { mut v =>
-            v.col("words", ui.Box { w: .Fixed(room), gap: 4.0 }) { mut v =>
-                label(mut v, "name", name, room)
-                if name != one.title.romaji { note(mut v, "romaji", one.title.romaji, room, MUTED_INK) }
-                if parts.len() > 0 { small(mut v, "about", std.text.join(parts, " · "), room) }
-            }
-            glyph(mut v, RIGHT, 16.0, rgb(MUTED_INK))
+    nako.ui.press(mut v, "match${one.id}", "Match $name", at, ui.Style { radius: 8.0, hover_bg: .Some(white(0.1)), pressed_bg: .Some(white(0.16)), pad: at.pad, focus_ink: pink() }, !busy, Msg.LinkMatch { id: one.id, manual: false }) { mut v =>
+        v.col("words", ui.Box { w: .Fixed(room), gap: 4.0 }) { mut v =>
+            label(mut v, "name", name, room)
+            if name != one.title.romaji { note(mut v, "romaji", one.title.romaji, room, MUTED_INK) }
+            if parts.len() > 0 { small(mut v, "about", std.text.join(parts, " · "), room) }
         }
-        if !busy { hit(mut v, "Match $name", 8.0, white(0.1), white(0.16), .LinkMatch { id: one.id, manual: false }) }
+        glyph(mut v, RIGHT, 16.0, rgb(MUTED_INK))
     }
 }
 
@@ -232,9 +229,9 @@ fn App.match_dialog(s: App, mut v: ui.View<Msg>) {
     let m = s.admin.matcher
     let w = s.inside(570.0)
     let name = m.key[(m.key.find(":") ?? 0) + 1..m.key.len()].clone()
-    s.dialog(mut v, "match", "Match metadata", "", 570.0, .CloseMatch, { mut v =>
+    s.dialog(mut v, "match", "Match metadata", "", 570.0, .CloseMatch, false, { mut v =>
         note(mut v, "name", name, w, MUTED_INK)
-        v.row("providers", ui.Box { gap: 22.0 }) { mut v => tab_choice(mut v, "AniList", !m.tv, .MatchProvider(false)); tab_choice(mut v, "TVmaze", m.tv, .MatchProvider(true)) }
+        choices(mut v, "providers", ["AniList", "TVmaze"], if m.tv { 1 } else { 0 }) { i => Msg.MatchProvider(i == 1) }
         let wide = tool_width(mut v, "Search", true)
         v.row("search", ui.Box { w: .Fixed(w), align: .Center, gap: 10.0 }) { mut v =>
             typing(mut v, "query", "Show title", "Show title", m.query, w - wide - 10.0, false, m.linking, .MatchSearch) { move change => Msg.MatchTyped { at: .Query, change } }

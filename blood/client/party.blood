@@ -362,21 +362,11 @@ fn party_press(mut v: ui.View<Msg>, key: str, label: str, primary: bool, w: f32,
 
 fn aside(mut v: ui.View<Msg>, key: str, text: str, w: f32, ink: ui.Color) { paragraph(mut v, key, text, 14.0, 1, ink, w, 18.0, 0) }
 
-fn link_look(mut v: ui.View<Msg>, empty: bool) -> ui.StyleId {
-    v.style(ui.Style { font: sized_font(13.0, 0), radius: 18.0, bg: .Some(rgb(0x09090b)), border_w: 0.5, border: .Some(white(0.08)), pad: ui.Insets.xy(14.0, 13.0), color: .Some(if empty { ui.Color.clear() } else { rgb(0xfafafa) }), caret_ink: .Some(rgb(0xfafafa)) })
-}
-
 fn App.party_start(s: App, mut v: ui.View<Msg>, w: f32) {
-    let empty = s.party.input.value.is_empty()
     aside(mut v, "about", "Friends with an account here can join and watch along.", w, white(0.84))
     party_press(mut v, "create", if s.party.busy { "Connecting…" } else { "Start a party" }, true, w, "", .StartParty)
     v.col("label", ui.Box { pad: pads(0.0, 10.0, 0.0, 0.0) }) { mut v => words(mut v, "text", "Party invite link", 14.0, 1, white(1.0)) }
-    v.stack("field", ui.Box.fixed(w, 44.0)) { mut v =>
-        let look = link_look(mut v, empty)
-        v.text_field("invite", "Party invite link", s.party.input, .{ h: .Fixed(44.0), style: look }) { move change => Msg.InviteTyped(change) }
-        v.on_key(.Enter, ui.Mods {}, .JoinParty)
-        if empty { v.row("hint", ui.Box { w: .Hug, h: .Fill, align: .Center, pad: pads(14.0, 0.0, 0.0, 0.0) }) { mut v => v.decorative(); words(mut v, "text", "Paste an invite link", 13.0, 0, rgb(0x63636e)) } }
-    }
+    typing(mut v, "field", "Party invite link", "Paste an invite link", s.party.input, w, false, false, .JoinParty, { move change => Msg.InviteTyped(change) }, 44.0)
     party_press(mut v, "join", "Join party", false, w, "", .JoinParty)
 }
 
@@ -412,8 +402,7 @@ fn App.party_actions(s: App, mut v: ui.View<Msg>, w: f32) {
         }
         if p.following() && s.player is .Some(_) { party_press(mut v, "enable", "Video not playing? Start it here", false, w, "", .StartFollowing) }
         if p.copied == .Some(false) || s.player is .None {
-            let look = link_look(mut v, false)
-            v.text_field("link", "Invite link", p.link, .{ w: .Fixed(w), h: .Fixed(44.0), style: look }) { move change => Msg.LinkTouched(change) }
+            nako.ui.entry(mut v, "link", "Invite link", "", p.link, box_look(44.0), { move change => Msg.LinkTouched(change) }, .Fixed(w))
         }
         let half = (w - 10.0) / 2.0
         v.row("line", ui.Box { gap: 10.0 }) { mut v =>
@@ -444,7 +433,7 @@ fn App.party_panel(s: App, mut v: ui.View<Msg>) {
                 v.row("head", ui.Box { align: .Center, pad: pads(10.0, 0.0, 0.0, 12.0) }) { mut v =>
                     words(mut v, "title", "Watch together", 22.0, HEADING, white(1.0))
                     v.spacer("gap", .Fill, .Fixed(1.0))
-                    press(mut v, "close", "Close", .Fixed(44.0), 44.0, 0.0, .None, .CloseParty) { mut v => glyph(mut v, CROSS, 22.0, white(1.0)) }
+                    close_button(mut v, 44.0, 22.0, .CloseParty)
                 }
                 v.scroll("list", ui.Box { h: .Fill }) { mut v =>
                     v.col("body", ui.Box { gap: 14.0, pad: ui.Insets.xy(10.0, 4.0) }) { mut v =>

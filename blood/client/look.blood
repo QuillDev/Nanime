@@ -21,31 +21,26 @@ fn words(mut v: ui.View<Msg>, key: str, text: str, size: f32, face: u8, ink: ui.
     v.text(key, text, v.style(ui.Style { font: sized_font(size, face), color: .Some(ink) }))
 }
 
-/// Something round to press, with whatever `body` draws inside.
-fn press(mut v: ui.View<Msg>, key: str, label: str, w: ui.Sizing, h: f32, pad: f32, fill: Option<ui.Color>, msg: Msg, body: |mut ui.View<Msg>| -> ()) {
-    let look = v.style(ui.Style { radius: h / 2.0, bg: fill, pad: ui.Insets.xy(pad, 0.0) })
-    v.stack(key, ui.Box { w, h: .Fixed(h) }) { mut v =>
-        v.row("face", ui.Box { w, h: .Fixed(h), gap: 9.0, align: .Center, justify: .Center, style: look }) { mut v => body(mut v) }
-        hit(mut v, label, h / 2.0, if fill is .None { white(0.12) } else { black(0.1) }, if fill is .None { white(0.22) } else { black(0.2) }, msg)
-    }
+/// A round surface filled with `fill`, and how it looks under the pointer and held down.
+fn round(h: f32, pad: f32, fill: Option<ui.Color>, ink: ui.Color, size: f32) -> ui.Style {
+    let (over, down) = if fill is .Some(own) { (ui.Color.over_srgb(own, black(1.0), 0.1), ui.Color.over_srgb(own, black(1.0), 0.2)) } else { (white(0.12), white(0.22)) }
+    ui.Style { radius: h / 2.0, bg: fill, hover_bg: .Some(over), pressed_bg: .Some(down), pad: ui.Insets.xy(pad, 0.0), color: .Some(ink), font: sized_font(size, 1), focus_ink: .Some(rgb(PINK)) }
 }
 
-/// What takes the press, over what is drawn. A screen reader says its label, which is never seen and set too small to widen what it covers.
-fn hit(mut v: ui.View<Msg>, label: str, radius: f32, over: ui.Color, down: ui.Color, msg: Msg) {
-    let look = v.style(ui.Style { font: sized_font(1.0, 0), radius, bg: .Some(ui.Color.clear()), hover_bg: .Some(over), pressed_bg: .Some(down), color: .Some(ui.Color.clear()), focus_ink: .Some(rgb(PINK)) })
-    v.button_box("hit", label, .Fill, .Fill, look, msg.clone())
+fn icon(path: str, size: f32, ink: ui.Color) -> nako.ui.Icon { nako.ui.Icon { path: path.clone(), size, ink: .Some(ink) } }
+
+/// Something round to press, with whatever `body` draws inside.
+@inline
+fn press(mut v: ui.View<Msg>, key: str, label: str, w: ui.Sizing, h: f32, pad: f32, fill: Option<ui.Color>, msg: Msg, body: |mut ui.View<Msg>| -> ()) {
+    nako.ui.press(mut v, key, label, ui.Box { w, h: .Fixed(h), gap: 9.0, align: .Center, justify: .Center }, round(h, pad, fill, white(1.0), 13.0), true, msg.clone()) { mut v => body(mut v) }
 }
+
+fn close_button(mut v: ui.View<Msg>, size: f32, mark: f32, msg: Msg) { nako.ui.icon_action(mut v, "close", "Close", icon(CROSS, mark, white(1.0)), round(size, 0.0, .None, white(1.0), 13.0), msg.clone(), size) }
 
 /// A row with nothing to press, which a remote stops on to scroll the list.
 fn resting(mut v: ui.View<Msg>) -> ui.StyleId { v.style(ui.Style { focus_look: .Fill, pressed_bg: .Some(white(0.15)), radius: 8.0 }) }
 
-fn glyph(mut v: ui.View<Msg>, path: str, size: f32, ink: ui.Color) {
-    let k = size / 24.0
-    let style = ui.canvas.StrokeStyle { width: 1.9 * k, ink, caps: ui.CAP_ROUND }
-    v.canvas_static("glyph", ui.Size { w: size, h: size }) { mut c =>
-        for one in nako.ui.path_segments(path) { c.line(ui.canvas.Pt.new(one.x0 * k, one.y0 * k), ui.canvas.Pt.new(one.x1 * k, one.y1 * k), style) }
-    }
-}
+fn glyph(mut v: ui.View<Msg>, path: str, size: f32, ink: ui.Color) { icon(path, size, ink).draw(mut v) }
 
 const REWIND: str = "M3 2.5V7h4.5M3 7l2.5-2A9.5 9.5 0 1 1 2.5 12"
 const FORWARD: str = "M21 2.5V7h-4.5M21 7l-2.5-2A9.5 9.5 0 1 0 21.5 12"

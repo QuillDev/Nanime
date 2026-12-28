@@ -479,7 +479,7 @@ fn App.track_tick(s: App, mut v: ui.View<Msg>, key: str, name: str, at: Vec<(str
 
 fn App.prune_body(s: App, mut v: ui.View<Msg>, subs: bool, w: f32) {
     let d = s.admin.videos
-    v.row("kinds", ui.Box { gap: 16.0 }) { mut v => tab_choice(mut v, "Audio", !subs, .PruneVideos(false)); tab_choice(mut v, "Subtitles", subs, .PruneVideos(true)) }
+    choices(mut v, "kinds", ["Audio", "Subtitles"], if subs { 1 } else { 0 }) { i => Msg.PruneVideos(i == 1) }
     let groups: Vec<TrackGroup> = []
     for path in d.ticked {
         let .Some(own) = d.tracks.get_view(track_key(path, subs)) else { note(mut v, "wait", "Loading tracks…", w, MUTED_INK); return }
@@ -542,7 +542,7 @@ fn App.video_dialog(s: App, mut v: ui.View<Msg>, what: VideoAsk) {
         }
     }
     let w = s.inside(wide)
-    s.dialog(mut v, "video", title, about, wide, .CloseVideo, { mut v =>
+    s.dialog(mut v, "video", title, about, wide, .CloseVideo, true, { mut v =>
         match what {
             .Delete => path_list(mut v, d.ticked, w)
             .Prune { subs } => s.prune_body(mut v, subs, w)

@@ -86,13 +86,9 @@ fn App.match_key(s: App, rel: str) -> str {
     ""
 }
 
-fn menu_row(mut v: ui.View<Msg>, key: str, label: str, off: bool, msg: Msg) {
-    let look = v.style(ui.Style { focus_ink: .Some(rgb(PINK)), radius: 8.0, hover_bg: .Some(white(0.1)), pressed_bg: .Some(white(0.16)), pad: ui.Insets.xy(12.0, 0.0), opacity: if off { 0.45 } else { 1.0 } })
-    v.row(key, ui.Box { h: .Fixed(36.0), align: .Center, style: look }) { mut v =>
-        if off { v.describe(ui.DISABLED, "") } else { v.on_click(msg.clone()) }
-        words(mut v, "label", label, 14.0, 1, white(1.0))
-    }
-}
+fn menu_look() -> ui.Style { ui.Style { focus_ink: .Some(rgb(PINK)), radius: 8.0, hover_bg: .Some(white(0.1)), pressed_bg: .Some(white(0.16)), pad: ui.Insets.xy(12.0, 0.0), font: sized_font(14.0, 1), color: .Some(white(1.0)) } }
+
+fn menu_row(mut v: ui.View<Msg>, key: str, label: str, off: bool, msg: Msg) { nako.ui.menu_item(mut v, key, label, nako.ui.Icon {}, 36.0, menu_look(), msg.clone(), !off) }
 
 fn App.menu_panel(s: App, mut v: ui.View<Msg>) {
     let .Some(menu) = s.lib.menu else { return }

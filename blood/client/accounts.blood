@@ -276,9 +276,9 @@ fn App.output_dialog(s: App, mut v: ui.View<Msg>) {
     let w = s.inside(570.0)
     let title = if prompt { "Agent setup" } else if e.reset { "Password reset link" } else { "Setup link" }
     let about = if prompt { Step.Prompt.about() } else if e.reset { "Share this link privately. It works once and expires in an hour." } else { Step.Link.about() }
-    s.dialog(mut v, "output", title, about, 570.0, .CloseEditor, { mut v =>
+    s.dialog(mut v, "output", title, about, 570.0, .CloseEditor, true, { mut v =>
         label(mut v, "name", e.name, w)
-        if prompt { v.row("agents", ui.Box { gap: 22.0 }) { mut v => for i in 0..AGENTS.len() { tab_choice(mut v, AGENTS[i], e.agent == i, .PickAgent(i)) } } }
+        if prompt { choices(mut v, "agents", AGENTS, e.agent) { i => Msg.PickAgent(i) } }
         copy_box(mut v, e.text(s.origin), w)
         if e.copied == .Some(false) {
             note(mut v, "failed", "Copy failed. Select the text and copy it manually.", w, AMBER)
@@ -297,7 +297,7 @@ fn App.account_dialog(s: App, mut v: ui.View<Msg>) {
     let w = s.inside(420.0)
     let final = step is .Delete || step is .Revoke || step is .Cancel
     let go = match step { .Invite => "Create link", .NewKey => "Create key", .Reset => "Create reset link", _ => step.title() }
-    s.dialog(mut v, "account", step.title(), step.about(), 420.0, .CloseEditor, { mut v =>
+    s.dialog(mut v, "account", step.title(), step.about(), 420.0, .CloseEditor, !(step is .Manage), { mut v =>
         if !(step is .Invite) && !(step is .NewKey) { label(mut v, "name", e.name, w) }
         if step is .Manage {
             for one in [Step.Password, Step.Reset, Step.Deactivate, Step.Reactivate, Step.Delete] {
@@ -322,14 +322,7 @@ fn App.account_dialog(s: App, mut v: ui.View<Msg>) {
 }
 
 fn switch_row(mut v: ui.View<Msg>, name: str, on: bool, w: f32, msg: Msg) {
-    v.stack(name, ui.Box.fixed(w, 40.0)) { mut v =>
-        v.row("face", ui.Box { w: .Fixed(w), h: .Fixed(40.0), align: .Center, justify: .SpaceBetween }) { mut v =>
-            v.decorative()
-            words(mut v, "label", name, 14.0, 0, white(1.0))
-            let look = ui.Style { radius: 11.0, bg: .Some(rgb(if on { PINK } else { 0x3f3f46 })), pad: ui.Insets.xy(2.0, 0.0) }
-            nako.ui.switch(mut v, "track", "", on, nako.ui.SwitchLook { size: ui.Size { w: 36.0, h: 22.0 }, knob: ui.Size { w: 18.0, h: 18.0 }, ink: .Some(white(1.0)), look }, Option<Msg>.None)
-        }
-        hit(mut v, name, 8.0, white(0.04), white(0.08), msg)
-        v.describe_switch(on)
-    }
+    let look = nako.ui.SwitchLook { size: ui.Size { w: 36.0, h: 22.0 }, knob: ui.Size { w: 18.0, h: 18.0 }, ink: .Some(white(1.0)), look: ui.Style { radius: 11.0, bg: .Some(rgb(if on { PINK } else { 0x3f3f46 })), pad: ui.Insets.xy(2.0, 0.0) } }
+    let row = ui.Style { radius: 8.0, hover_bg: .Some(white(0.04)), pressed_bg: .Some(white(0.08)), font: sized_font(14.0, 0), color: .Some(white(1.0)), focus_ink: pink() }
+    nako.ui.switch_row(mut v, name, name, 40.0, on, look, row, true, msg.clone(), .Fixed(w))
 }

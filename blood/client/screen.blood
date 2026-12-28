@@ -249,7 +249,7 @@ fn Player.sheet(p: Player, mut v: ui.View<Msg>, s: App, panel: Panel, w: f32) {
             v.row("head", ui.Box { align: .Center, pad: ui.Insets { left: 10.0, top: 0.0, right: 0.0, bottom: 12.0 } }) { mut v =>
                 words(mut v, "title", match panel { .Episodes => "Episodes", .Tracks => "Audio & subtitles", .Speed => "Playback speed" }, 22.0, HEADING, white(1.0))
                 v.spacer("gap", .Fill, .Fixed(1.0))
-                press(mut v, "close", "Close", .Fixed(44.0), 44.0, 0.0, .None, .Close) { mut v => glyph(mut v, CROSS, 22.0, white(1.0)) }
+                close_button(mut v, 44.0, 22.0, .Close)
             }
             if panel is .Episodes { s.season_tabs(mut v, p, inner - 28.0) }
             // Each season keeps its own place in the list.

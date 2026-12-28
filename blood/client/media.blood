@@ -107,11 +107,9 @@ fn App.uploaded(mut s: App, got: Uploaded) {
 }
 
 /// A round button with an edge and no fill.
-fn edged(mut v: ui.View<Msg>, key: str, name: str, label: str, icon: str, off: bool, msg: Msg) {
-    v.stack(key, ui.Box { w: .Hug, h: .Fixed(34.0), style: v.style(ui.Style { opacity: if off { 0.45 } else { 1.0 } }) }) { mut v =>
-        v.row("face", ui.Box { w: .Hug, h: .Fixed(34.0), align: .Center, gap: 8.0, style: v.style(ui.Style { radius: 17.0, border_w: 1.0, border: .Some(rgb(LINE)), pad: ui.Insets.xy(16.0, 0.0) }) }) { mut v => if !icon.is_empty() { glyph(mut v, icon, 15.0, white(1.0)) }; words(mut v, "label", label, 13.0, 1, white(1.0)) }
-        if !off { hit(mut v, name, 17.0, white(0.08), white(0.14), msg) }
-    }
+fn edged(mut v: ui.View<Msg>, key: str, name: str, label: str, mark: str, off: bool, msg: Msg) {
+    let look = ui.Style { border_w: 1.0, border: .Some(rgb(LINE)), ..round(34.0, 16.0, .None, white(1.0), 13.0) }
+    nako.ui.action(mut v, key, label, 34.0, look, !off, msg.clone(), icon(mark, 15.0, white(1.0)), 8.0, .Hug, name)
 }
 
 fn App.add_bar(s: App, mut v: ui.View<Msg>, b: Bench) {
@@ -148,10 +146,7 @@ fn App.download_actions(s: App, mut v: ui.View<Msg>, d: Download, title: str) {
     v.row("actions", ui.Box { w: .Hug, align: .Center, gap: 4.0 }) { mut v =>
         let label = if d.stopped() { "Resume" } else { "Pause" }
         edged(mut v, "steer", "$label $title", label, "", busy, .Steer { id: d.id.clone(), action: std.text.lower(label) })
-        v.stack("remove", ui.Box { w: .Hug, h: .Fixed(34.0), style: v.style(ui.Style { opacity: if busy { 0.45 } else { 1.0 } }) }) { mut v =>
-            v.row("face", ui.Box { w: .Hug, h: .Fixed(34.0), align: .Center, pad: ui.Insets.xy(16.0, 0.0) }) { mut v => words(mut v, "label", "Remove", 13.0, 1, quiet()) }
-            if !busy { hit(mut v, "Remove $title", 17.0, white(0.08), white(0.14), .AskRemoval(d.id.clone())) }
-        }
+        nako.ui.action(mut v, "remove", "Remove", 34.0, round(34.0, 16.0, .None, quiet(), 13.0), !busy, Msg.AskRemoval(d.id.clone()), nako.ui.Icon {}, 8.0, .Hug, "Remove $title")
     }
 }
 
@@ -190,7 +185,7 @@ fn App.downloads_tab(s: App, mut v: ui.View<Msg>, b: Bench) {
 fn App.removal_dialog(s: App, mut v: ui.View<Msg>, r: Removal) {
     let m = s.admin.media
     let w = s.inside(460.0)
-    s.dialog(mut v, "removal", "Remove download?", "", 460.0, .KeepDownload, { mut v =>
+    s.dialog(mut v, "removal", "Remove download?", "", 460.0, .KeepDownload, true, { mut v =>
         label(mut v, "name", r.name, w)
         note(mut v, "about", if r.torrent { "This stops the download and removes it from qBittorrent." } else { "This stops the download and deletes the unfinished file." }, w, MUTED_INK)
         if r.torrent { tick_box(mut v, "files", "Also delete downloaded files", r.files, false, m.pending, w, .RemovalFiles) }
