@@ -33,7 +33,7 @@ pub fn admit_writer(paths: Vec<str>, siblings: bool) -> u64 needs { Gate, sql.Db
 }
 
 /// Removes the torrents that hold any of `files` from qBittorrent, leaving the files. False when that can't be sure to have worked.
-pub fn detach_torrents(q: Qbit, files: Vec<str>) -> bool needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup } {
+pub fn detach_torrents(q: Qbit, files: Vec<str>) -> bool needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, tls.Tls, http.HostLookup } {
     let .Available(list) = torrents_owned(q) else { return false }
     let hashes: Vec<str> = []
     for t in list { if files.any({ f => same_or_inside(f, t.path) }) { hashes.push(t.hash.clone()) } }
@@ -46,7 +46,7 @@ pub fn detach_torrents(q: Qbit, files: Vec<str>) -> bool needs { std.sys.Fs, std
 pub fn preview_folder(site: Site, abs: str) -> str { "${site.cache}/trickplay/${token_hash(abs)}" }
 
 priv fn delete_media(r: Request, user: User, site: Site) -> Reply
-    needs { Gate, Scans, sql.Db, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup } fails { Refused, sql.Error }
+    needs { Gate, Scans, sql.Db, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, tls.Tls, http.HostLookup } fails { Refused, sql.Error }
 {
     let b = std.json.decode_bytes<PathsBody>(r.body) ?? fail refused(400, "Choose media to delete")
     let rels: Vec<str> = []
@@ -76,7 +76,7 @@ priv fn delete_media(r: Request, user: User, site: Site) -> Reply
 
 /// Everything under `/api/media/`, `/api/storage`, and changes to tracks. The caller has checked for an admin.
 pub fn admin_reply(r: Request, user: User, site: Site) -> Reply
-    needs { C, Uploads, Transfers, Memory, Gate, Scans, sql.Db, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Process, http.HostLookup } fails { Refused, sql.Error, std.os.Errno }
+    needs { C, Uploads, Transfers, Memory, Gate, Scans, sql.Db, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, tls.Tls, std.sys.Process, http.HostLookup } fails { Refused, sql.Error, std.os.Errno }
 {
     if under(r.path, "/api/media/uploads") { return uploads_reply(r, user, site)? }
     match (r.method, r.path) {

@@ -63,7 +63,7 @@ priv fn file_download(j: FileJob, live: Option<Live>) -> Download {
     }
 }
 
-priv fn list_downloads(site: Site) -> Reply needs { Transfers, sql.Db, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup } fails { sql.Error } {
+priv fn list_downloads(site: Site) -> Reply needs { Transfers, sql.Db, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, tls.Tls, http.HostLookup } fails { sql.Error } {
     let out: Vec<Download> = []
     let error: Option<str> = .None
     if site.qbit.url != "" {
@@ -112,7 +112,7 @@ test "links become downloads only when they are web links to videos" {
 }
 
 priv fn add_downloads(r: Request, site: Site) -> Reply
-    needs { Transfers, Gate, Memory, sql.Db, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup } fails { Refused, sql.Error, std.os.Errno }
+    needs { Transfers, Gate, Memory, sql.Db, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, tls.Tls, http.HostLookup } fails { Refused, sql.Error, std.os.Errno }
 {
     let what = refused(400, "Choose up to 500 torrents or video links")
     let b = std.json.decode_bytes<AddBody>(r.body) ?? fail what
@@ -135,7 +135,7 @@ priv fn add_downloads(r: Request, site: Site) -> Reply
 
 /// A new show's folder is made first, so its season can download straight into it. The first refusal stops the rest.
 pub fn add_magnets(magnets: Vec<str>, folder: str, site: Site)
-    needs { Transfers, Gate, Memory, sql.Db, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup } fails { Refused, sql.Error, std.os.Errno }
+    needs { Transfers, Gate, Memory, sql.Db, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, tls.Tls, http.HostLookup } fails { Refused, sql.Error, std.os.Errno }
 {
     if magnets.is_empty() { return }
     if folder != "" && make_folders(site.media_root, [folder.clone()]).is_none() { fail refused(400, "The show folder can't be used") }
@@ -143,7 +143,7 @@ pub fn add_magnets(magnets: Vec<str>, folder: str, site: Site)
 }
 
 /// Version 5 of qBittorrent renamed pause and resume, so the new name is tried first.
-priv fn toggle_torrent(q: Qbit, hash: str, name: str, old: str) -> bool needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup } {
+priv fn toggle_torrent(q: Qbit, hash: str, name: str, old: str) -> bool needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, tls.Tls, http.HostLookup } {
     let form = form_text([("hashes", hash.clone())])
     let answer = ask_qbit(q, "/api/v2/torrents/$name", .Some(form.clone())) ?? return false
     if answer.status != 404 { return answer.is_ok() }
@@ -151,7 +151,7 @@ priv fn toggle_torrent(q: Qbit, hash: str, name: str, old: str) -> bool needs { 
 }
 
 priv fn control_download(r: Request, site: Site) -> Reply
-    needs { Transfers, Gate, sql.Db, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup } fails { Refused, sql.Error }
+    needs { Transfers, Gate, sql.Db, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, tls.Tls, http.HostLookup } fails { Refused, sql.Error }
 {
     let missing = refused(404, "Not found")
     let parts = r.path[15..].clone().split("/")
@@ -177,7 +177,7 @@ priv fn control_download(r: Request, site: Site) -> Reply
 
 /// A magnet or a torrent file, sent as a form.
 priv fn torrent_reply(r: Request, site: Site) -> Reply
-    needs { Transfers, Gate, Memory, sql.Db, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup } fails { Refused, sql.Error, std.os.Errno }
+    needs { Transfers, Gate, Memory, sql.Db, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, tls.Tls, http.HostLookup } fails { Refused, sql.Error, std.os.Errno }
 {
     if r.path != "/api/torrents" { fail refused(404, "Not found") }
     if !(r.method is .Post) { fail refused(405, "Method not allowed") }
@@ -196,7 +196,7 @@ priv fn torrent_reply(r: Request, site: Site) -> Reply
 
 /// Everything under `/api/downloads` and `/api/torrents`. The caller has checked for an admin.
 pub fn downloads_reply(r: Request, site: Site) -> Reply
-    needs { Transfers, Gate, Memory, sql.Db, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup } fails { Refused, sql.Error, std.os.Errno }
+    needs { Transfers, Gate, Memory, sql.Db, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, tls.Tls, http.HostLookup } fails { Refused, sql.Error, std.os.Errno }
 {
     if under(r.path, "/api/torrents") { return torrent_reply(r, site)? }
     if r.path != "/api/downloads" { return control_download(r, site)? }

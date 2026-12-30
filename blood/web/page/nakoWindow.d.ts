@@ -1,5 +1,7 @@
 interface NativeWindow<Exports> {
   readonly wasm: Exports;
+  readonly signal: AbortSignal;
+  readonly fail: (error: Error) => void;
   readonly wake: () => void;
   readonly run: (step: () => boolean) => void;
 }

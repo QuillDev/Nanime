@@ -13,7 +13,7 @@ test "signed-out visitors reach the app itself and nothing else" {
     assert !is_protected("/") && !is_protected("/assets/app.js") && !is_protected("/streams")
 }
 
-priv fn route(r: Request, site: Site) -> Reply needs { C, sql.Db, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.TlsRoots, http.HostLookup, std.sys.Stdio, Gate, Scans, Tries, Web, Memory, Chores, Uploads, Transfers, std.sys.Process, Hls, nako_tls.C, nako_tls.Native, std.tasks.Tasks } fails { Refused, SiteDown, std.sys.IoError, sql.Error, std.os.Errno, std.crypto.Argon2Error } {
+priv fn route(r: Request, site: Site) -> Reply needs { C, sql.Db, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.TlsRoots, tls.Tls, http.HostLookup, std.sys.Stdio, Gate, Scans, Tries, Web, Memory, Chores, Uploads, Transfers, std.sys.Process, Hls, nako_tls.C, nako_tls.Native, std.tasks.Tasks } fails { Refused, SiteDown, std.sys.IoError, sql.Error, std.os.Errno, std.crypto.Argon2Error } {
     if !origin_allowed(r, site.origin) { fail refused(403, "Forbidden") }
     if r.path.starts_with("/api/auth/anilist/") && anilist_auth_reply(r, site)? is .Some(reply) { return reply.clone() }
     if r.path.starts_with("/api/auth/") { return auth_reply(r, site)? }
@@ -73,7 +73,7 @@ priv fn route(r: Request, site: Site) -> Reply needs { C, sql.Db, std.sys.Fs, st
 }
 
 /// Answers one request. Whatever goes wrong, the client gets a reply.
-pub fn answer(r: Request, site: Site) -> Reply needs { C, sql.Db, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.TlsRoots, http.HostLookup, std.sys.Stdio, Gate, Scans, Tries, Web, Memory, Chores, Uploads, Transfers, std.sys.Process, Hls, nako_tls.C, nako_tls.Native, std.tasks.Tasks } {
+pub fn answer(r: Request, site: Site) -> Reply needs { C, sql.Db, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.TlsRoots, tls.Tls, http.HostLookup, std.sys.Stdio, Gate, Scans, Tries, Web, Memory, Chores, Uploads, Transfers, std.sys.Process, Hls, nako_tls.C, nako_tls.Native, std.tasks.Tasks } {
     let reply = try { route(r, site)? } catch {
         Refused { status, why } => Reply.text(status, why),
         SiteDown { source, why, status, retry } => SiteDown { source, why, status, retry }.reply(),

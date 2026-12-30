@@ -108,7 +108,7 @@ pub fn scans_reply(r: Request, site: Site) -> Reply needs { sql.Db, std.sys.Fs, 
 
 /// Rewrites a video without some of its streams and removes subtitle files beside it. On failure everything stays.
 priv fn drop_tracks(rel: str, abs: str, streams: Vec<i64>, files: Vec<str>, site: Site)
-    needs { C, sql.Db, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Process, http.HostLookup } fails { Refused, sql.Error, std.os.Errno }
+    needs { C, sql.Db, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, tls.Tls, std.sys.Process, http.HostLookup } fails { Refused, sql.Error, std.os.Errno }
 {
     let mark = uuid_from(std.sys.Random.bytes(16)?)
     let made = "$abs.nanime-prune-$mark${ending(base_name(abs))}"
@@ -151,7 +151,7 @@ priv struct PruneBody { operations: Vec<PruneItem> }
 priv struct Pruned { processed: u64 }
 
 pub fn drop_audio(r: Request, site: Site) -> Reply
-    needs { C, Gate, Memory, sql.Db, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Process, http.HostLookup } fails { Refused, sql.Error, std.os.Errno }
+    needs { C, Gate, Memory, sql.Db, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, tls.Tls, std.sys.Process, http.HostLookup } fails { Refused, sql.Error, std.os.Errno }
 {
     let bad = refused(400, "Choose a valid audio track")
     let b = std.json.decode_bytes<AudioDrop>(r.body) ?? fail bad
@@ -168,7 +168,7 @@ pub fn drop_audio(r: Request, site: Site) -> Reply
 }
 
 pub fn prune_tracks(r: Request, site: Site) -> Reply
-    needs { C, Gate, Memory, sql.Db, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Process, http.HostLookup } fails { Refused, sql.Error, std.os.Errno }
+    needs { C, Gate, Memory, sql.Db, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, tls.Tls, std.sys.Process, http.HostLookup } fails { Refused, sql.Error, std.os.Errno }
 {
     let bad = refused(400, "One or more track selections are invalid")
     let b = std.json.decode_bytes<PruneBody>(r.body) ?? fail bad

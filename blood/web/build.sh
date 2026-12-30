@@ -2,7 +2,7 @@
 # Builds the browser client into dist/. --sample adds a made-up clip.
 set -euo pipefail
 cd "$(dirname "$0")/.."
-export BLOOD="${BLOOD:-$HOME/.blood/toolchains/v0.0.24/blood}"
+export BLOOD="${BLOOD:-$HOME/.blood/toolchains/v0.0.27/blood}"
 "$BLOOD" pkg fetch
 rm -rf web/generated
 nako-native/scripts/build-wasm.sh web web/generated nanime.wasm

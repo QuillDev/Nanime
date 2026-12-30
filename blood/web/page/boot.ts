@@ -99,6 +99,9 @@ async function start(onError: (error: Error) => void): Promise<void> {
       return;
     }
     for (const { kind, json } of waiting.splice(0)) {
+      if (page.signal.aborted) {
+        return;
+      }
       host[kind](json);
     }
   }
@@ -112,10 +115,18 @@ async function start(onError: (error: Error) => void): Promise<void> {
     file: "nanime.wasm", transparent: true, ready: loadFonts(), onError,
     imports: { nanime_send: listen("run"), nako_stream_send: listen("order") },
   });
-  const app = openApp(page.wasm, from);
-  host = connect(page, app);
-  deliver();
-  page.run(() => app.turn());
+  launch(page, from, (app) => {
+    host = connect(page, app);
+    deliver();
+  });
+}
+
+function launch(page: Window, from: string, ready: (app: App) => void): void {
+  const app = openApp(page, from);
+  if (app) {
+    ready(app);
+    page.run(app.turn);
+  }
 }
 
 const fail = startup();

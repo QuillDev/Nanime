@@ -1,3 +1,5 @@
+import type { NativeWindow } from "nako-window";
+
 /** The app's module, called with bytes instead of pointers. */
 interface Exports {
   readonly memory: WebAssembly.Memory;
@@ -23,25 +25,43 @@ export interface App {
   readonly turn: () => boolean;
 }
 
-export function openApp(wasm: Exports, from: string): App {
+export function openApp(page: NativeWindow<Exports>, from: string): App | undefined {
+  const { wasm, signal } = page;
+  // A trap retires the instance, including blood_free. Late requests and input must not re-enter it.
+  function call<T>(use: () => T): T | undefined {
+    if (signal.aborted) {
+      return undefined;
+    }
+    try {
+      return use();
+    } catch (error) {
+      page.fail(error instanceof Error ? error : new Error(String(error)));
+      return undefined;
+    }
+  }
   const encoder = new TextEncoder();
   function lend<T>(bytes: Uint8Array, use: (at: number, size: number) => T): T {
     const at = wasm.blood_alloc(Math.max(1, bytes.length), 16) >>> 0;
     new Uint8Array(wasm.memory.buffer, at, bytes.length).set(bytes);
     const result = use(at, bytes.length);
-    wasm.blood_free(at, Math.max(1, bytes.length));
+    if (!signal.aborted) {
+      wasm.blood_free(at, Math.max(1, bytes.length));
+    }
     return result;
   }
-  const id = lend(encoder.encode(from), (at, size) => wasm.nanime_open(innerWidth, innerHeight, performance.now(), at, size));
+  const id = call(() => lend(encoder.encode(from), (at, size) => wasm.nanime_open(innerWidth, innerHeight, performance.now(), at, size)));
+  if (id === undefined) {
+    return undefined;
+  }
   return {
-    event(json) { lend(encoder.encode(json), (at, size) => { wasm.nanime_event(id, performance.now(), at, size); }); },
-    reply({ id: request, status, body }) { lend(body, (at, size) => { wasm.nanime_reply(id, performance.now(), request, status, at, size); }); },
+    event(json) { call(() => lend(encoder.encode(json), (at, size) => { wasm.nanime_event(id, performance.now(), at, size); })); },
+    reply({ id: request, status, body }) { call(() => lend(body, (at, size) => { wasm.nanime_reply(id, performance.now(), request, status, at, size); })); },
     art(key, { data, width, height }) {
-      lend(encoder.encode(key), (name, nameSize) => {
+      call(() => lend(encoder.encode(key), (name, nameSize) => {
         lend(new Uint8Array(data.buffer), (at, size) => { wasm.nanime_art(id, width, height, name, nameSize, at, size); });
-      });
+      }));
     },
-    pointer: (x, y) => wasm.nanime_pointer(id, x, y, performance.now()) === 1,
-    turn: () => wasm.nanime_turn(id, innerWidth, innerHeight, performance.now()) === 1,
+    pointer: (x, y) => call(() => wasm.nanime_pointer(id, x, y, performance.now())) === 1,
+    turn: () => call(() => wasm.nanime_turn(id, innerWidth, innerHeight, performance.now())) === 1,
   };
 }

@@ -3,7 +3,7 @@
 set -euo pipefail
 cd "$(dirname "$0")/../blood"
 export ANDROID_HOME=${ANDROID_HOME:-$HOME/.local/share/android-toolchain/sdk}
-export BLOOD=${BLOOD:-$HOME/.blood/toolchains/v0.0.24/blood}
+export BLOOD=${BLOOD:-$HOME/.blood/toolchains/v0.0.27/blood}
 abi=arm64-v8a
 release=0
 native_only=0
