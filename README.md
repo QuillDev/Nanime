@@ -97,8 +97,8 @@ the sign-in screen once; the app remembers it and your session across restarts.
 After the [web setup](setup.md), local Android builds need Linux x86-64, JDK 21,
 Android SDK 37 and NDK 29. `android/build.sh` builds an arm64 debug APK. Add
 `--sample` for the synthetic clip or `--armv7` for 32-bit ARM. `--release` builds
-one APK for both architectures (Android 11+). Stock Blood 0.0.24 lacks the TV
-target, so the build applies `patches/blood-0.0.24-armv7.patch` to its own copy
+one APK for both architectures (Android 11+). Stock Blood 0.0.27 lacks the TV
+target, so the build applies `patches/blood-0.0.27-armv7.patch` to its own copy
 of that release, kept in `~/.cache/nanime-blood-armv7` until the patch, Blood or
 Clang changes. It leaves the installed compiler unchanged.
 

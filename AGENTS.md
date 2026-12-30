@@ -96,7 +96,7 @@ approve. Build native Android libraries and APKs with `android/build.sh` (both
 
 ## Blood builds
 
-Use Blood 0.0.24 and `git submodule update --init --recursive`. The browser
+Use Blood 0.0.27 and `git submodule update --init --recursive`. The browser
 entry point is in `blood/web/`, the Android one in `blood/android/`. Build with
 `bun run build`, `bun run build:server` for the server alone, or `android/build.sh` (arm64 by default). For
 32-bit ARM, `--armv7` builds an isolated compiler with the missing target.

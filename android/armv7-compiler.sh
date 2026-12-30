@@ -1,11 +1,11 @@
 #!/usr/bin/env bash
-# Stock Blood 0.0.24 has no 32-bit Android target. Prints the folder of a patched copy and its standard library, built once.
+# Stock Blood 0.0.27 has no 32-bit Android target. Prints the folder of a patched copy and its standard library, built once.
 # --key prints only what that copy was built from, as a hash.
 set -euo pipefail
 cd "$(dirname "$0")/.."
-revision=41b020de0f8213cccfbd1d538d937ca0eb4b9c1a
-patch=$PWD/patches/blood-0.0.24-armv7.patch
-BLOOD=$(realpath "$(command -v "${BLOOD:-$HOME/.blood/toolchains/v0.0.24/blood}")")
+revision=635fdfc3b31d20361847ba01d5da6d3fd8193937
+patch=$PWD/patches/blood-0.0.27-armv7.patch
+BLOOD=$(realpath "$(command -v "${BLOOD:-$HOME/.blood/toolchains/v0.0.27/blood}")")
 unset BLOOD_STD_STORE BLOOD_ARMV7 BLOOD_ARMV7_STD_STORE
 inputs() {
   sha256sum <android/armv7-compiler.sh

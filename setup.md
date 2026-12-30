@@ -7,7 +7,7 @@ with Git available.
 
 - Linux on x86-64 (AVX2)
 - [Bun](https://bun.sh/) 1.4.0, to build
-- [Blood](https://github.com/anomalyco/blood/releases/tag/v0.0.24) 0.0.24 in `~/.blood/toolchains/v0.0.24` (or set `BLOOD` to its executable), Clang, `wasm-ld` and OpenSSL 3 development files (`libssl-dev`)
+- [Blood](https://github.com/anomalyco/blood/releases/tag/v0.0.27) 0.0.27 in `~/.blood/toolchains/v0.0.27` (or set `BLOOD` to its executable), Clang, `wasm-ld` and OpenSSL 3 development files (`libssl-dev`)
 - `ffmpeg` and `ffprobe` on `PATH`
 - A directory containing your media
 

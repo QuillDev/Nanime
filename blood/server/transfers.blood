@@ -304,7 +304,7 @@ priv fn finish(id: str) needs { Transfers, Gate, Chores, sql.Db } fails { sql.Er
 
 /// Gives a source's torrent to qBittorrent. The job's own hold goes first, because the torrent holds the whole folder.
 priv fn give_torrent(j: FileJob, magnet: str, site: Site)
-    needs { Transfers, Gate, Memory, Chores, sql.Db, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup } fails { Broken, sql.Error }
+    needs { Transfers, Gate, Memory, Chores, sql.Db, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, tls.Tls, http.HostLookup } fails { Broken, sql.Error }
 {
     give_up_claim(j.id)
     let why: Option<str> = try { add_magnets([magnet.clone()], j.show_folder, site)?; .None } catch { Refused { why, .. } => .Some(why), _ => .Some("The torrent couldn't be added") }
@@ -329,7 +329,7 @@ priv fn fetch_file(j: FileJob, tracks: Vec<TrackLink>, site: Site)
 }
 
 priv fn run_file(j: FileJob, site: Site)
-    needs { Plugins, Memory, Transfers, Gate, Scans, std.sys.Fs, std.sys.TlsRoots } fails { Broken, sql.Error }
+    needs { Plugins, Memory, Transfers, Gate, Scans, std.sys.Fs, std.sys.TlsRoots, tls.Tls } fails { Broken, sql.Error }
 {
     let .Some(source) = j.source_id else { fetch_file(j, [], site)?; return }
     let found = try { find_episode(source, j.episode_url ?? "", site)? } catch { Refused { why, .. } => fail broken(why), _ => ? }
@@ -342,7 +342,7 @@ priv fn run_file(j: FileJob, site: Site)
 
 /// Takes the oldest queued download, if there is one, and sees it through.
 priv fn next_file(site: Site) -> bool
-    needs { Plugins, Memory, Transfers, Gate, Scans, std.sys.Fs, std.sys.TlsRoots } fails { sql.Error }
+    needs { Plugins, Memory, Transfers, Gate, Scans, std.sys.Fs, std.sys.TlsRoots, tls.Tls } fails { sql.Error }
 {
     for j in sql"SELECT ${sql.frag(FILE_JOB)} FROM download_jobs WHERE state = 'queued' ORDER BY added_at, rowid".query_as<FileJob>()? {
         if !Transfers.begin(j.id, j.received.to_u64(), j.size.to_u64(), now_ms()) { continue }
@@ -361,7 +361,7 @@ priv fn next_file(site: Site) -> bool
 
 /// One of the threads that download. The rest of the queue waits its turn.
 pub fn run_downloads(site: Site)
-    needs { nako_tls.C, nako_tls.Native, nako_sqlite.C, Memory, Transfers, Gate, Scans, Chores, std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio, http.HostLookup, std.tasks.Tasks }
+    needs { nako_tls.C, nako_tls.Native, nako_sqlite.C, Memory, Transfers, Gate, Scans, Chores, std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.TlsRoots, tls.Tls, std.sys.Stdio, http.HostLookup, std.tasks.Tasks }
 {
     try {
         provide { nako_sqlite.Open(site.database) } {

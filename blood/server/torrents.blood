@@ -26,7 +26,7 @@ priv fn qbit_request(q: Qbit, method: http.Method, path: str, cookie: str) -> ht
 }
 
 /// Signs in when a password is set, then sends `form`, or asks without one. None when it can't be reached.
-pub fn ask_qbit(q: Qbit, path: str, form: Option<str>) -> Option<http.ClientResponse> needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup } {
+pub fn ask_qbit(q: Qbit, path: str, form: Option<str>) -> Option<http.ClientResponse> needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, tls.Tls, http.HostLookup } {
     let body: Option<(str, Vec<u8>)> = match form { .Some(f) => .Some((WEB_FORM.clone(), std.bytes.of_str(f))), .None => .None }
     send_qbit(q, path, body)
 }
@@ -34,7 +34,7 @@ priv const WEB_FORM: str = "application/x-www-form-urlencoded"
 
 /// The same with a body of any kind.
 pub fn send_qbit(q: Qbit, path: str, body: Option<(str, Vec<u8>)>) -> Option<http.ClientResponse>
-    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, tls.Tls, http.HostLookup }
 {
     if q.url == "" { return .None }
     provide { http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }) } {
@@ -72,7 +72,7 @@ priv fn real_payload_path(path: str) -> str needs { std.sys.Fs } {
 }
 
 /// Every torrent qBittorrent lists. One entry without a path makes the whole answer unusable.
-pub fn torrents_owned(q: Qbit) -> Owned needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup } {
+pub fn torrents_owned(q: Qbit) -> Owned needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, tls.Tls, http.HostLookup } {
     if q.url == "" { return .Unconfigured }
     let answer = ask_qbit(q, "/api/v2/torrents/info", .None) ?? return .Unavailable
     if !answer.is_ok() { return .Unavailable }

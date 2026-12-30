@@ -11,7 +11,7 @@ The current Linux deployment uses `nanime.service` as user `quill`, with
 runtime `/home/quill/.local/share/nanime-runtime/1.4.0/bun`. Its private environment
 files are `~/.config/nanime/host.env` and `~/.config/nanime/qbittorrent.env`; do not
 print their contents. The public origin is `https://tv.nako.bot`. Building
-requires Blood 0.0.24, Clang, `wasm-ld`, `libssl-dev` and the pinned submodules (see
+requires Blood 0.0.27, Clang, `wasm-ld`, `libssl-dev` and the pinned submodules (see
 [setup](setup.md)).
 
 The server is the native binary `build/nanime-server`, no longer `bun run server/app.ts`.

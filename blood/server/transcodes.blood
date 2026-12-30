@@ -203,7 +203,7 @@ priv fn add_jobs(paths: Vec<str>, preset: str, taken: Vec<str>, site: Site) -> V
 
 /// Puts the optimized copy where the original was.
 priv fn promote(j: JobRow, site: Site) -> Reply
-    needs { Gate, Scans, Chores, sql.Db, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup } fails { Refused, sql.Error }
+    needs { Gate, Scans, Chores, sql.Db, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, tls.Tls, http.HostLookup } fails { Refused, sql.Error }
 {
     let claim = admit_writer([j.source_rel.clone()], true)?
     defer Gate.release(claim)
@@ -226,7 +226,7 @@ priv fn promote(j: JobRow, site: Site) -> Reply
 priv fn job_reply(id: str, status: u16) -> Reply needs { sql.Db } fails { Refused, sql.Error } { Reply.json_as(status, (job_by_id(id)? ?? fail refused(404, "Transcode job not found")).view()) }
 
 priv fn change_job(r: Request, site: Site) -> Reply
-    needs { Gate, Scans, Chores, Memory, sql.Db, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup } fails { Refused, sql.Error }
+    needs { Gate, Scans, Chores, Memory, sql.Db, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, tls.Tls, http.HostLookup } fails { Refused, sql.Error }
 {
     let parts = r.path[16..].clone().split("/")
     let j = job_by_id(parts[0])? ?? fail refused(404, "Transcode job not found")
@@ -252,7 +252,7 @@ priv fn is_preset(p: str) -> bool { p == "compatibility" || p == "space-saver" }
 
 /// Everything under `/api/transcodes`. The caller has checked for an admin.
 pub fn transcodes_reply(r: Request, site: Site) -> Reply
-    needs { Gate, Scans, Chores, Memory, sql.Db, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup } fails { Refused, sql.Error, std.os.Errno }
+    needs { Gate, Scans, Chores, Memory, sql.Db, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, tls.Tls, http.HostLookup } fails { Refused, sql.Error, std.os.Errno }
 {
     match (r.method, r.path) {
         (.Get, "/api/transcodes") => Reply.json([j.view() for j in all_jobs()?]),

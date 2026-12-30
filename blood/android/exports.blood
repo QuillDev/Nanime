@@ -1,4 +1,4 @@
-/// Blood 0.0.24 exposes only the root package's JNI symbols from a cdylib.
+/// Blood 0.0.27 exposes only the root package's JNI symbols from a cdylib.
 namespace nanime.android
 
 @export("Java_moe_quill_nativeui_BloodView_runApp")

@@ -2,7 +2,7 @@
 # Builds the server into build/nanime-server. Needs Clang and OpenSSL's development files.
 set -euo pipefail
 cd "$(dirname "$0")/.."
-BLOOD="${BLOOD:-$HOME/.blood/toolchains/v0.0.24/blood}"
+BLOOD="${BLOOD:-$HOME/.blood/toolchains/v0.0.27/blood}"
 "$BLOOD" pkg fetch
 bash sqlite/fetch.sh
 bash quickjs/fetch.sh

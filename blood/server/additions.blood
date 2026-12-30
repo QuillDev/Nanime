@@ -70,7 +70,7 @@ priv fn refresh_additions(list: Vec<Torrent>, read: u64) needs { Transfers, Gate
 
 /// Everything qBittorrent holds, with additions it hasn't listed yet.
 pub fn torrent_ownership(site: Site) -> Owned
-    needs { Transfers, Gate, Memory, sql.Db, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup } fails { sql.Error }
+    needs { Transfers, Gate, Memory, sql.Db, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, tls.Tls, http.HostLookup } fails { sql.Error }
 {
     let read = Transfers.next_read()
     let owned = torrents_owned(site.qbit)
@@ -104,7 +104,7 @@ test "only BitTorrent magnets are taken" {
 
 /// Hands a torrent to qBittorrent and waits until it shows up there.
 pub fn add_torrent(t: NewTorrent, folder: str, site: Site)
-    needs { Transfers, Gate, Memory, sql.Db, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup } fails { Refused, sql.Error, std.os.Errno }
+    needs { Transfers, Gate, Memory, sql.Db, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, tls.Tls, http.HostLookup } fails { Refused, sql.Error, std.os.Errno }
 {
     if t is .Magnet(link) && !valid_magnet(link, read_url, form_fields) { fail refused(400, "Enter a valid BitTorrent magnet link") }
     if site.qbit.url == "" { fail refused(502, "Could not reach qBittorrent") }
