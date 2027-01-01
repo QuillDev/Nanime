@@ -88,19 +88,19 @@ pub struct AudioChoice { pub language: str, pub label: str }
 @derive(std.Json)
 pub struct SubtitleChoice { pub mode: str, @std.Json(omit_empty: true) pub language: Option<str>, @std.Json(omit_empty: true) pub label: Option<str> }
 @derive(std.Json)
-pub struct Choices { pub audio: Option<AudioChoice>, pub subtitle: Option<SubtitleChoice> }
+pub struct Choices { pub audio: Option<AudioChoice>, pub subtitle: Option<SubtitleChoice>, pub seasonNames: bool = false }
 @derive(sql.Row)
-priv struct ChoiceRow { show: str, audio_language: Option<str>, audio_label: Option<str>, subtitle_mode: Option<str>, subtitle_language: Option<str>, subtitle_label: Option<str> }
+priv struct ChoiceRow { show: str, audio_language: Option<str>, audio_label: Option<str>, subtitle_mode: Option<str>, subtitle_language: Option<str>, subtitle_label: Option<str>, season_names: i64 }
 
 priv fn ChoiceRow.choices(r: ChoiceRow) -> Choices {
     let audio: Option<AudioChoice> = if r.audio_language is .Some(language) && r.audio_label is .Some(label) { .Some(AudioChoice { language: language.clone(), label: label.clone() }) } else { .None }
     let mode: str = r.subtitle_mode.clone() ?? ""
     let whole = mode == "track" && r.subtitle_language.is_some() && r.subtitle_label.is_some()
     let subtitle: Option<SubtitleChoice> = if mode == "off" { .Some(SubtitleChoice { mode, language: .None, label: .None }) } else if whole { .Some(SubtitleChoice { mode, language: r.subtitle_language.clone(), label: r.subtitle_label.clone() }) } else { .None }
-    Choices { audio, subtitle }
+    Choices { audio, subtitle, seasonNames: r.season_names != 0 }
 }
 
-priv const CHOICE: str = "show, audio_language, audio_label, subtitle_mode, subtitle_language, subtitle_label"
+priv const CHOICE: str = "show, audio_language, audio_label, subtitle_mode, subtitle_language, subtitle_label, season_names"
 
 priv fn choices_for(user: i64, show: str) -> Option<Choices> needs { sql.Db } fails { sql.Error } {
     let row = sql"SELECT ${sql.frag(CHOICE)} FROM user_show_preferences WHERE user_id = $user AND show = $show".query_opt<ChoiceRow>()?
@@ -141,6 +141,8 @@ pub fn shows_reply(r: Request, user: User) -> Reply needs { sql.Db, std.sys.Cloc
     let named: Option<str> = match sent.get_view("show") { .Some(v) => v.as_str(), .None => .None }
     let show = track_text(named ?? "", 500)?
     let now = choices_for(id, show)? ?? Choices { audio: .None, subtitle: .None }
+    let names = match sent.get_view("seasonNames") { .Some(value) => value.as_bool() ?? fail invalid(), .None => now.seasonNames }
+    let season_names: i64 = if names { 1 } else { 0 }
     // Leaving one out keeps it. Null clears it.
     let audio = match sent.get_view("audio") { .Some(v) => sent_audio(v)?, .None => now.audio.clone() }
     let subtitle = match sent.get_view("subtitle") { .Some(v) => sent_subtitle(v)?, .None => now.subtitle.clone() }
@@ -149,6 +151,6 @@ pub fn shows_reply(r: Request, user: User) -> Reply needs { sql.Db, std.sys.Cloc
     let mode: Option<str> = match subtitle { .Some(s) => .Some(s.mode.clone()), .None => .None }
     let language: Option<str> = match subtitle { .Some(s) => s.language.clone(), .None => .None }
     let label: Option<str> = match subtitle { .Some(s) => s.label.clone(), .None => .None }
-    let _ = sql"INSERT INTO user_show_preferences (user_id, show, audio_language, audio_label, subtitle_mode, subtitle_language, subtitle_label, updated_at) VALUES ($id, $show, $audio_language, $audio_label, $mode, $language, $label, ${now_ms()}) ON CONFLICT(user_id, show) DO UPDATE SET audio_language = excluded.audio_language, audio_label = excluded.audio_label, subtitle_mode = excluded.subtitle_mode, subtitle_language = excluded.subtitle_language, subtitle_label = excluded.subtitle_label, updated_at = excluded.updated_at".exec()?
-    Reply.json(SavedChoice { show, preference: Choices { audio, subtitle } })
+    let _ = sql"INSERT INTO user_show_preferences (user_id, show, audio_language, audio_label, subtitle_mode, subtitle_language, subtitle_label, season_names, updated_at) VALUES ($id, $show, $audio_language, $audio_label, $mode, $language, $label, $season_names, ${now_ms()}) ON CONFLICT(user_id, show) DO UPDATE SET audio_language = excluded.audio_language, audio_label = excluded.audio_label, subtitle_mode = excluded.subtitle_mode, subtitle_language = excluded.subtitle_language, subtitle_label = excluded.subtitle_label, season_names = excluded.season_names, updated_at = excluded.updated_at".exec()?
+    Reply.json(SavedChoice { show, preference: Choices { audio, subtitle, seasonNames: names } })
 }

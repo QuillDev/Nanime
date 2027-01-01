@@ -73,6 +73,7 @@ pub struct Season {
     pub anilist_id: Option<i64>
     pub total: Option<i64>
     pub media_title: str
+    pub named_title: str
     pub title: str
     pub cover: Option<str>
     pub from: u64
@@ -81,6 +82,7 @@ pub struct Season {
 
 pub struct Show {
     pub key: str
+    pub show_seasons: bool
     pub seasons: Vec<Season>
     pub media: Media
     pub episodes: Vec<Episode>
@@ -90,13 +92,14 @@ pub struct Show {
 }
 
 /// The patterns names are read with, compiled once for a whole library.
-struct Names { tag: regex.Matcher, season: regex.Matcher, part: regex.Matcher, numbered: regex.Matcher, code: regex.Matcher, episode: regex.Matcher, stream: regex.Matcher }
+struct Names { tag: regex.Matcher, season: regex.Matcher, suffix: regex.Matcher, part: regex.Matcher, numbered: regex.Matcher, code: regex.Matcher, episode: regex.Matcher, stream: regex.Matcher }
 
 fn Names.new() -> Names fails { regex.Refused } {
     let o = regex.CompileOptions {}
     Names {
         tag: regex.Matcher.compile(r"(?i:\(Season\s+(\d+)(?:\s*(?:pt\.?|part)\s*(\d+))?\))|\sS(0*\d{1,2})(?:[^\dE]|$)", o)?
         season: regex.Matcher.compile(r"(?i)(?:season|s)\s*(\d+)|(\d+)(?:st|nd|rd|th)\s+season|第\s*(\d+)\s*期", o)?
+        suffix: regex.Matcher.compile(r"(?i):?\s+(?:season\s+\d+|\d+(?:st|nd|rd|th)\s+season)(?:\s+part\s+\d+)?$", o)?
         part: regex.Matcher.compile(r"(?i)\b(?:part|pt\.?)\s*(\d+)", o)?
         numbered: regex.Matcher.compile(r"^(\d{1,4})\.\s+(\S.*)$", o)?
         code: regex.Matcher.compile(r"(?i)s(\d+)e(\d+)", o)?
@@ -141,7 +144,38 @@ fn Names.folder(n: Names, folder: str) -> (str, str) {
 }
 
 struct Pile { key: str, show: str, name: str, order: Option<i64>, media: Option<str>, files: Vec<u64> }
-struct Shelf { key: str, piles: Vec<Pile> }
+struct Shelf { key: str, piles: Vec<Pile>, primary: str }
+
+fn Names.series_name(n: Names, media: Media) -> str {
+    let name = media.name()
+    if !media.is_movie() && n.suffix.captures(name) is .Some(parts) && parts.get(0) is .Some(span) && span.lo > 0 { return name[0..span.lo].trim() }
+    name
+}
+
+fn Names.series_keys(n: Names, metadata: Map<str, Media>) -> Map<str, str> {
+    let mains = Map.new<str, str>()
+    let seasons = Map.new<str, str>()
+    for key in metadata.keys_view() {
+        if !key.starts_with("show:") { continue }
+        let .Some(media) = metadata.get_view(key) else { continue }
+        if media.is_movie() || media.provider == "tvmaze" { continue }
+        let name = n.series_name(media)
+        let series = "${media.provider}:$name"
+        if name == media.name() {
+            let main = if mains.contains(series) { "" } else { key.clone() }
+            mains.insert(series, main)
+        } else {
+            if seasons.get_view(series) is .Some(old) && metadata.get_view(old) is .Some(previous) && (number(n.season, previous.name()) ?? 1) <= (number(n.season, media.name()) ?? 1) { continue }
+            seasons.insert(series, key.clone())
+        }
+    }
+    for series in mains.keys_view() {
+        if seasons.contains(series) && mains.get_view(series) is .Some(key) {
+            if key.is_empty() { let _ = seasons.remove(series) } else { seasons.insert(series.clone(), key.to_owned()) }
+        }
+    }
+    seasons
+}
 
 fn Names.season_number(n: Names, name: str, show: str, media: Option<view Media>) -> Option<i64> {
     let own = number(n.numbered, name)
@@ -162,6 +196,7 @@ fn Names.shelve(n: Names, entries: [Entry], metadata: Map<str, Media>) -> Vec<Sh
     let names = folders.keys()
     names.sort()
     let shelves: Vec<Shelf> = []
+    let series = n.series_keys(metadata)
     for folder in names {
         let (show, name) = n.folder(folder)
         let root = "show:$show"
@@ -169,16 +204,25 @@ fn Names.shelve(n: Names, entries: [Entry], metadata: Map<str, Media>) -> Vec<Sh
         let from: Option<str> = .None
         for one in ["season:$key", key.clone()] { if from is .None && metadata.contains(one) { from = .Some(one.clone()) } }
         if from is .None && metadata.get_view(root) is .Some(m) && m.provider == "tvmaze" { from = .Some(root.clone()) }
-        let shelf_key = if metadata.get_view(root) is .Some(m) { m.identity() } else { root.clone() }
+        let primary = root.clone()
+        if metadata.get_view(root) is .Some(m) && !m.is_movie() {
+            if series.get_view("${m.provider}:${n.series_name(m)}") is .Some(parent) {
+                primary = parent.to_owned()
+                let folder_order = n.season_number(name, show, .None)
+                if from.is_none() && (folder_order.is_none() || folder_order == .Some(number(n.season, m.name()) ?? 1)) { from = .Some(root.clone()) }
+            }
+        }
+        let shelf_key = if metadata.get_view(primary) is .Some(m) { m.identity() } else { root.clone() }
         let pile_key = key.clone()
         let order: Option<i64> = .None
         if from is .Some(at) && metadata.get_view(at) is .Some(m) {
             if m.provider != "tvmaze" { pile_key = m.identity() }
             order = n.season_number(name, show, .Some(m))
+            if order.is_none() && at == root && m.provider != "tvmaze" { order = .Some(1) }
         } else { order = n.season_number(name, show, .None) }
         let s = shelves.len()
         for i in 0..shelves.len() { if shelves[i].key == shelf_key { s = i } }
-        if s == shelves.len() { shelves.push(Shelf { key: shelf_key, piles: [] }) }
+        if s == shelves.len() { shelves.push(Shelf { key: shelf_key, piles: [], primary }) }
         let p = shelves[s].piles.len()
         for i in 0..shelves[s].piles.len() { if shelves[s].piles[i].key == pile_key { p = i } }
         if p == shelves[s].piles.len() { shelves[s].piles.push(Pile { key: pile_key, show, name, order, media: from.clone(), files: [] }) }
@@ -287,32 +331,38 @@ fn catalog(entries: [Entry], metadata: Map<str, Media>) -> Vec<Show> {
     let shows: Vec<Show> = []
     for shelf in n.shelve(entries, metadata) {
         let first = shelf.piles[0]
-        let root = "show:${first.show}"
-        let has_root = metadata.contains(root)
-        let from: Option<str> = if has_root { .Some(root.clone()) } else { .None }
-        if shelf.piles.len() == 1 && first.media is .Some(at) && metadata.get_view(at) is .Some(m) && (!has_root || !m.is_movie()) { from = .Some(at.clone()) }
-        let .Some(at) = from else { continue }
+        let at = shelf.primary.clone()
+        if !metadata.contains(at) { for pile in shelf.piles { if pile.media is .Some(key) { at = key.clone(); break } } }
         let .Some(primary) = metadata.get_view(at) else { continue }
+        let kept = primary.to_owned()
+        kept.streaming_episodes = []
+        let show_seasons = shelf.piles.len() > 1 || (first.order ?? 1) > 1 || (first.media.is_some() && first.key != primary.identity() && primary.provider != "tvmaze")
+        let series = n.series_name(primary)
+        if series != primary.name() {
+            kept.title.english = .Some(series)
+            show_seasons = true
+        }
         let search = "${primary.name()} ${primary.title.romaji} ${primary.title.native ?? ""}"
         let added: i64 = 0
         let episodes: Vec<Episode> = []
         let seasons: Vec<Season> = []
         for pile in shelf.piles {
+            if !metadata.contains(shelf.primary) && pile.media.is_none() { continue }
             for f in pile.files { search.push("\n"); search.push(entries[f].rel); added = std.num.max(added, entries[f].added_at ?? 0) }
             let own: Option<view Media> = if pile.media is .Some(key) { metadata.get_view(key) } else { .None }
+            if own is .Some(matched) { search.push("\n"); search.push(matched.name()) }
             let title = n.season_title(pile, own, primary)
+            let named_title = if n.numbered.captures(pile.name) is .Some(parts) { parts.text(pile.name, 2) ?? title.clone() } else if own is .Some(match_media) && match_media.provider != "tvmaze" && !match_media.name().is_empty() { match_media.name() } else { title.clone() }
             let media = if own is .Some(m) { m.clone() } else { primary.clone() }
             let cover = media.cover()
             let start = episodes.len()
             n.season_episodes(pile, media, entries, mut episodes)
             seasons.push(Season {
                 key: pile.key.clone(), provider: media.provider.clone(), site_url: media.site_url.clone(), anilist_id: media.anilist_id, total: media.total(),
-                media_title: media.name(), title, cover: if cover is .Some(_) { cover } else { primary.cover() }, from: start, to: episodes.len(),
+                media_title: media.name(), title, named_title, cover: if cover is .Some(_) { cover } else { primary.cover() }, from: start, to: episodes.len(),
             })
         }
-        let kept: Media = primary.to_owned()
-        kept.streaming_episodes = []
-        shows.push(Show { key: shelf.key.clone(), seasons, media: kept, episodes, added, search: std.text.lower(search) })
+        shows.push(Show { key: shelf.key.clone(), show_seasons, seasons, media: kept, episodes, added, search: std.text.lower(search) })
     }
     shows.sort_by { a, b => std.text.lower(a.media.name()).cmp(std.text.lower(b.media.name())) }
     shows

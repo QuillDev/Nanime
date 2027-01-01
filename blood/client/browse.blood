@@ -63,7 +63,7 @@ pub fn App.wants(s: App) -> Vec<Wanted> {
         let show = s.lib.shows[i]
         let season = show.seasons[s.lib.current(show)]
         out.push(l.hero_art(show, 0, true))
-        if show.seasons.len() > 1 { for one in show.seasons { out.push(season_art(show, one, if l.wide() { 44.0 } else { 36.0 })) } }
+        if show.show_seasons { for one in show.seasons { out.push(season_art(show, one, if l.wide() { 44.0 } else { 36.0 })) } }
         for j in season.from..season.to { out.push(still_art(show.episodes[j], l.still())) }
     } else {
         let features = s.lib.features()
@@ -122,7 +122,7 @@ fn facts(show: Show, detail: bool) -> str {
     let m = show.media
     let parts: Vec<str> = []
     if m.year() is .Some(y) { parts.push("$y") }
-    if m.is_movie() { parts.push("Movie") } else if detail { parts.push("${show.episodes.len()} episodes") } else if m.episodes is .Some(n) { parts.push("$n eps") }
+    if m.is_movie() { parts.push("Movie") } else if detail { parts.push("${show.episodes.len()} episodes") } else if show.show_seasons { parts.push("${show.episodes.len()} eps") } else if m.episodes is .Some(n) { parts.push("$n eps") }
     if detail && m.average_score is .Some(n) { parts.push("$n% score") }
     std.text.join(parts, "  ·  ")
 }
@@ -384,6 +384,13 @@ fn App.tile(s: App, mut v: ui.View<Msg>, i: u64, w: f32) {
     }
 }
 
+fn App.season_switch(s: App, mut v: ui.View<Msg>, show: Show, width: f32) {
+    switch_row(mut v, "Show season names", s.lib.named(show), width, .SeasonNames)
+    if s.lib.labels_error is .Some(key) && (key.is_empty() || key == show.episodes[0].show) {
+        words(mut v, "error", if key.is_empty() { "Could not load season names." } else { "Could not save season names." }, 13.0, 0, rgb(0xfbbf24))
+    }
+}
+
 fn App.show_page(s: App, mut v: ui.View<Msg>, l: Layout, index: u64) {
     let show = s.lib.shows[index]
     let picked = s.lib.current(show)
@@ -391,17 +398,22 @@ fn App.show_page(s: App, mut v: ui.View<Msg>, l: Layout, index: u64) {
     let next = season.from
     for i in season.from..season.to { if !s.lib.is_done(show.episodes[i].rel) { next = i; break } }
     s.hero(mut v, l, Feature { show: index, episode: next, saved: .None }, true, 0)
-    let many = show.seasons.len() > 1
-    let title = if many { season.title.clone() } else if show.media.is_movie() { "Movie" } else { "Episodes" }
+    let title = if show.show_seasons { s.lib.season_label(show, season) } else if show.media.is_movie() { "Movie" } else { "Episodes" }
     if l.wide() {
         v.row("body", ui.Box { gap: 32.0, pad: pads(l.edge, 16.0, l.edge, 0.0) }) { mut v =>
-            if many { v.col("seasons", ui.Box { w: .Fixed(230.0), gap: 10.0, pad: ui.Insets.xy(0.0, 6.0) }) { mut v => for i in 0..show.seasons.len() { s.season_item(mut v, show, i, picked, 230.0, 44.0) } } }
-            s.episode_list(mut v, l, show, season, title, if many { l.inner() - 262.0 } else { l.inner() })
+            if show.show_seasons { v.col("seasons", ui.Box { w: .Fixed(230.0), gap: 10.0 }) { mut v =>
+                s.season_switch(mut v, show, 230.0)
+                for i in 0..show.seasons.len() { s.season_item(mut v, show, i, picked, 230.0, 44.0) }
+            } }
+            s.episode_list(mut v, l, show, season, title, if show.show_seasons { l.inner() - 262.0 } else { l.inner() })
         }
     } else {
         v.col("body", ui.Box { gap: 20.0, pad: pads(0.0, 16.0, 0.0, 0.0) }) { mut v =>
             if l.narrow() { v.col("info", ui.Box { pad: ui.Insets.xy(l.edge, 0.0) }) { mut v => s.about(mut v, show, l.inner()) } }
-            if many { strip(mut v, "seasons", l, l.edge, 82.0, 10.0) { mut v => for i in 0..show.seasons.len() { s.season_item(mut v, show, i, picked, 156.0, 36.0) } } }
+            if show.show_seasons {
+                v.col("labels", ui.Box { pad: ui.Insets.xy(l.edge, 0.0) }) { mut v => s.season_switch(mut v, show, l.inner()) }
+                strip(mut v, "seasons", l, l.edge, 82.0, 10.0) { mut v => for i in 0..show.seasons.len() { s.season_item(mut v, show, i, picked, if s.lib.named(show) { 206.0 } else { 156.0 }, 36.0) } }
+            }
             v.col("episodes", ui.Box { pad: ui.Insets.xy(l.edge, 0.0) }) { mut v => s.episode_list(mut v, l, show, season, title, l.inner()) }
         }
     }
@@ -423,10 +435,11 @@ fn App.season_item(s: App, mut v: ui.View<Msg>, show: Show, i: u64, picked: u64,
     for j in season.from..season.to { if s.lib.is_done(show.episodes[j].rel) { seen += 1 } }
     let all = season.to - season.from
     let room = w - 26.0 - cover - (if seen == all { 26.0 } else { 0.0 })
-    area(mut v, season.key, season.title, ui.Box { w: .Fixed(w), align: .Center, gap: 10.0, pad: ui.Insets.all(8.0) }, 12.0, if i == picked { .Some(white(0.14)) } else { .None }, .Season(i)) { mut v =>
+    let label = s.lib.season_label(show, season)
+    area(mut v, season.key, label, ui.Box { w: .Fixed(w), align: .Center, gap: 10.0, pad: ui.Insets.all(8.0) }, 12.0, if i == picked { .Some(white(0.14)) } else { .None }, .Season(i)) { mut v =>
         s.picture(mut v, season_art(show, season, cover), cover, cover * 1.5, 6.0)
         v.col("info", ui.Box { w: .Fixed(room), gap: 6.0 }) { mut v =>
-            heading_text(mut v, "title", season.title, if w > 200.0 { 17.0 } else { 15.0 }, room, 2)
+            heading_text(mut v, "title", label, if cover > 36.0 { 17.0 } else { 15.0 }, room, 2)
             if seen > 0 && seen < all { bar(mut v, "seen", room, seen.to_f32() / all.to_f32()) }
         }
         if seen == all { glyph(mut v, CHECK, 16.0, rgb(PINK)) }

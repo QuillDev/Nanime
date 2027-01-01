@@ -12,6 +12,7 @@ export type SubtitleTrackPreference =
   | { readonly mode: "track"; readonly language: string; readonly label: string };
 
 export interface ShowTrackPreference {
+  readonly seasonNames: boolean;
   readonly audio: AudioTrackPreference | null;
   readonly subtitle: SubtitleTrackPreference | null;
 }
