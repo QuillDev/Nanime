@@ -321,6 +321,12 @@ test("per-show audio and subtitle preferences persist per user and steer subsequ
     json: { show: "Clip Show", audio: { language: "jpn", label: "JPN · Mono" } },
   });
   expect(saveAudio.status).toBe(200);
+  const names = await target().request("/api/show-preferences", {
+    method: "PUT",
+    cookie: viewer,
+    json: { show: "Clip Show", seasonNames: true },
+  });
+  expect(names.status).toBe(200);
   const saveSubtitle = await target().request("/api/show-preferences", {
     method: "PUT",
     cookie: viewer,
@@ -329,7 +335,7 @@ test("per-show audio and subtitle preferences persist per user and steer subsequ
   expect(saveSubtitle.status).toBe(200);
 
   const expected: ShowTrackPreferences = {
-    "Clip Show": { audio: { language: "jpn", label: "JPN · Mono" }, subtitle: { mode: "off" } },
+    "Clip Show": { audio: { language: "jpn", label: "JPN · Mono" }, subtitle: { mode: "off" }, seasonNames: true },
   };
   expect(await json<ShowTrackPreferences>("/api/show-preferences")).toEqual(expected);
   // Another signed-in user (admin) keeps their own empty preferences.

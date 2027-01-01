@@ -20,6 +20,8 @@ pub struct Library {
     pub error: str = ""
     pub selected: Option<u64> = .None
     pub season: Option<u64> = .None
+    labels: Map<str, Labels> = Map.new<str, Labels>()
+    labels_error: Option<str> = .None
     pub filter: Filter = .All
     pub sort: Sort = .Added
     pub page: u64 = 0
@@ -37,6 +39,27 @@ pub struct Library {
     revision: str = ""
     /// For admins: shows with no match, and how many files each has.
     unmatched: Vec<(str, u64)> = []
+}
+
+@derive(Copy, std.Json)
+struct Labels { seasonNames: bool = false }
+
+fn Library.named(l: Library, show: Show) -> bool {
+    if l.labels.get_view(show.episodes[0].show) is .Some(pref) { pref.seasonNames } else { false }
+}
+
+fn Library.season_label(l: Library, show: Show, season: Season) -> str {
+    if l.named(show) { season.named_title.clone() } else { season.title.clone() }
+}
+
+fn App.toggle_names(mut s: App) {
+    let .Some(index) = s.lib.selected else { return }
+    let show = s.lib.shows[index].episodes[0].show.clone()
+    for request in s.asked { if request.want is .SeasonLabels || (request.want is .LabelsSaved { show: key, .. } && key == show) { return } }
+    let names = !s.lib.named(s.lib.shows[index])
+    s.lib.labels_error = .None
+    let body = std.json.encode(Prefer { show: show.clone(), seasonNames: .Some(names) })
+    s.ask("PUT", "/api/show-preferences", .Some(body), .LabelsSaved { show, names })
 }
 
 fn Library.leave_search(mut l: Library) { l.search = false; l.query = ui.TextField {}; l.page = 0 }
@@ -150,6 +173,7 @@ pub fn App.load(mut s: App) {
     s.ask("GET", "/api/list", .None, .Entries)
     s.ask("GET", "/api/metadata", .None, .Metadata)
     s.ask("GET", "/api/progress", .None, .Progress)
+    s.ask("GET", "/api/show-preferences", .None, .SeasonLabels)
 }
 
 fn App.library_in(mut s: App, want: Want, status: u32, body: [u8]) {

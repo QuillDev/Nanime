@@ -30,6 +30,7 @@ pub enum Msg {
     Slide(u64)
     Pick(u64)
     Season(u64)
+    SeasonNames
     Filter(Filter)
     Sort(Sort)
     Play { rel: str }
@@ -325,6 +326,7 @@ pub fn App.on(mut s: App, msg: Msg) {
         .Slide(i) => { s.lib.slide = i; return }
         .Pick(i) => { s.lib.selected = .Some(i); s.lib.season = .None; if !s.at.is_none() { s.landing = .Some(ui.key("browse").child("show").child("page").child("body").child("hero").child("copy").child("actions").child("play").child("hit")) }; return }
         .Season(i) => { s.lib.season = .Some(i); return }
+        .SeasonNames => { s.toggle_names(); return }
         .Filter(f) => { s.lib.filter = f; s.lib.page = 0; return }
         .Sort(o) => { s.lib.sort = o; s.lib.page = 0; return }
         .Play { rel } => { s.choose(rel); return }
