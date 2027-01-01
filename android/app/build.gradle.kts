@@ -54,7 +54,7 @@ android {
 
     sourceSets {
         named("main") {
-            java.directories.add("../../blood/nako-native/android-view/src")
+            java.directories.add("../../blood/nako-native/platform/android/view/src")
             java.directories.add("../../blood/nako-native/platform/android/stream/src")
             jniLibs.directories.add("../../blood/android/build/lib")
             assets.directories.add("../../blood/assets/startup")
