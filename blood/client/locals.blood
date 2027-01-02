@@ -1,0 +1,329 @@
+/// Episodes saved on this device, to watch without the server.
+namespace nanime
+
+@derive(std.Json)
+struct Local {
+    rel: str
+    name: str
+    detail: str
+    still: Option<str> = .None
+    /// The server's copy: its id, and once it is made its address, size and voice.
+    key: str = ""
+    path: str = ""
+    size: u64 = 0
+    audio: i64 = -1
+    /// How much of the copy the server has made.
+    part: f64 = 0.0
+    got: u64 = 0
+    done: bool = false
+    /// Why it stopped: `network`, `space` or `failed`.
+    error: str = ""
+    /// The pictures and subtitles kept with it.
+    paths: Vec<str> = []
+}
+
+pub struct Locals {
+    /// Whether this device can save episodes.
+    able: bool = false
+    /// Whether the host has said what was saved before.
+    ready: bool = false
+    items: Vec<Local> = []
+    asking: Option<u32> = .None
+    ask_at: f64 = 0.0
+    /// When to try again after the connection was lost.
+    retry_at: f64 = 0.0
+    /// The copies the host has been told to fetch.
+    sent: Vec<str> = []
+}
+
+/// What the library needs to open without the server.
+priv const ACCOUNT: [str; 5] = ["/api/auth/me", "/api/list", "/api/metadata", "/api/progress", "/api/show-preferences"]
+
+/// Asks the host what `user` saved. It answers with `LocalsNews`.
+@derive(std.Json)
+struct RecallLocals { op: str = "recallLocals", user: u64 }
+@derive(std.Json)
+struct KeepLocals { op: str = "keepLocals", user: u64, items: Option<str> }
+@derive(std.Json)
+struct FetchLocal { op: str = "fetchLocal", key: str, path: str, size: u64, title: str }
+@derive(std.Json)
+struct DropLocal { op: str = "dropLocal", key: str }
+/// Keeps the replies to `paths`, for when the server can't be reached.
+@derive(std.Json)
+struct Stock { op: str = "stock", paths: Vec<str> }
+@derive(std.Json)
+struct Unstock { op: str = "unstock", paths: Vec<str> }
+
+@derive(std.Json)
+struct LocalFile { key: str, got: u64 = 0, done: bool = false, error: str = "" }
+@derive(std.Json)
+struct LocalsKept { user: u64, able: bool, items: Option<str> = .None, files: Vec<LocalFile> = [] }
+@derive(std.Json)
+struct LocalsNews { locals: LocalsKept }
+@derive(std.Json)
+struct LocalNews { local: LocalFile }
+@derive(std.Json)
+struct Reached { offline: bool }
+
+@derive(std.Json)
+struct CopyAsk { path: str }
+@derive(std.Json) @std.Json(rename_all: "camelCase")
+struct CopyState { id: str, status: str, progress: f64, size_bytes: Option<u64> = .None, media_url: Option<str> = .None, audio_index: i64 = -1 }
+
+fn Locals.find(l: Locals, rel: str) -> Option<u64> {
+    for i in 0..l.items.len() { if l.items[i].rel == rel { return .Some(i) } }
+    .None
+}
+
+fn Locals.saved(l: Locals, rel: str) -> bool { if l.find(rel) is .Some(i) { l.items[i].done } else { false } }
+
+/// Whether the server still has something to make, or a lost connection is worth another try.
+pub fn App.saving(s: App) -> bool {
+    for one in s.locals.items { if (one.path.is_empty() && one.error.is_empty()) || one.error == "network" { return true } }
+    false
+}
+
+fn App.local_tick(mut s: App) { if s.now >= s.locals.retry_at { s.resume_locals() } else { s.tend_locals() } }
+
+/// The saved copy to play, unless it has another voice than the one picked. Without the server it is all there is.
+fn App.local_key(s: App, p: Player) -> Option<str> {
+    let .Some(i) = s.locals.find(p.rel) else { return .None }
+    let one = s.locals.items[i]
+    if !one.done { return .None }
+    if !s.offline && p.tracks.voice() is .Some(voice) && voice.to_i64() != one.audio { return .None }
+    .Some(one.key.clone())
+}
+
+fn App.recall_locals(mut s: App) { if s.user is .Some(user) { put(RecallLocals { user: user.id }, mut s.out) } }
+
+fn App.keep_locals(mut s: App) {
+    let .Some(user) = s.user else { return }
+    let items: Option<str> = if s.locals.items.len() == 0 { .None } else { .Some(std.json.encode<Vec<Local>>(s.locals.items)) }
+    put(KeepLocals { user: user.id, items }, mut s.out)
+}
+
+fn account_paths() -> Vec<str> { [one.clone() for one in ACCOUNT] }
+
+fn App.locals_in(mut s: App, kept: LocalsKept) {
+    let .Some(user) = s.user else { return }
+    if user.id != kept.user || s.locals.ready { return }
+    for one in stored(kept.items) {
+        let item = std.json.decode<Local>(one.encode()) catch { std.json.Bad { .. } => continue }
+        item.got = 0
+        item.done = false
+        if item.error == "network" { item.error = "" }
+        for file in kept.files { if !item.key.is_empty() && file.key == item.key { item.got = file.got; item.done = file.done } }
+        s.locals.items.push(item)
+    }
+    s.locals.able = kept.able
+    s.locals.ready = true
+    if s.locals.items.len() > 0 { put(Stock { paths: account_paths() }, mut s.out) }
+    s.join_library()
+    s.tend_locals()
+}
+
+fn App.local_in(mut s: App, file: LocalFile) {
+    for i in 0..s.locals.items.len() {
+        if s.locals.items[i].key != file.key { continue }
+        s.locals.items[i].got = file.got
+        s.locals.items[i].done = file.done
+        if file.error.is_empty() && !file.done { continue }
+        s.locals.items[i].error = file.error.clone()
+        if file.error == "network" { s.locals.retry_at = s.now + 10000.0 }
+        s.locals.sent = [key.clone() for key in s.locals.sent if key != file.key]
+        s.keep_locals()
+    }
+}
+
+/// Has the host keep the progress the server has now, so opening without it starts from there.
+fn App.keep_progress(mut s: App) { if s.locals.items.len() > 0 { s.ask("GET", "/api/progress", .None, .LocalProgress) } }
+
+/// The connection came back, or may have.
+fn App.resume_locals(mut s: App) {
+    for i in 0..s.locals.items.len() { if s.locals.items[i].error == "network" { s.locals.items[i].error = "" } }
+    s.locals.retry_at = s.now + 10000.0
+    s.tend_locals()
+}
+
+/// Has the host fetch every copy that is made, and the server make the rest in order.
+fn App.tend_locals(mut s: App) {
+    if !s.locals.ready || s.offline { return }
+    for one in s.locals.items.clone() {
+        if one.path.is_empty() || one.done || !one.error.is_empty() || s.locals.sent.contains(one.key) { continue }
+        s.locals.sent.push(one.key.clone())
+        put(FetchLocal { key: one.key.clone(), path: one.path.clone(), size: one.size, title: "${one.name} ${one.detail}".trim() }, mut s.out)
+    }
+    if s.locals.asking is .Some(_) || s.now < s.locals.ask_at { return }
+    let next: Option<Local> = .None
+    for one in s.locals.items { if next is .None && one.key.is_empty() && one.error.is_empty() { next = .Some(one.clone()) } }
+    // The server makes them one at a time, so only the first is worth asking about.
+    for one in s.locals.items { if next is .None && one.path.is_empty() && one.error.is_empty() { next = .Some(one.clone()) } }
+    let .Some(one) = next else { return }
+    if one.key.is_empty() { s.ask("POST", "/api/offline-media", .Some(std.json.encode<CopyAsk>(CopyAsk { path: one.rel.clone() })), .LocalMade { rel: one.rel.clone() }) }
+    else { s.ask("GET", "/api/offline-media/${one.key}", .None, .LocalMade { rel: one.rel.clone() }) }
+    s.locals.asking = .Some(s.next_id)
+}
+
+fn App.local_made(mut s: App, rel: str, status: u32, body: [u8]) {
+    s.locals.asking = .None
+    if status == 0 || status == 429 || status >= 500 { s.locals.ask_at = s.now + 10000.0; return }
+    let .Some(i) = s.locals.find(rel) else { s.tend_locals(); return }
+    let got: Option<CopyState> = if status == 200 || status == 202 { try std.json.decode_bytes<CopyState>(body) } else { .None }
+    let one = s.locals.items[i].clone()
+    let fresh = one.key.is_empty()
+    if got is .Some(c) && c.status != "failed" {
+        one.key = c.id.clone()
+        one.part = c.progress
+        one.audio = c.audio_index
+        if c.media_url is .Some(url) { one.path = url.clone(); one.size = c.size_bytes ?? 0 }
+    } else { one.key = ""; one.error = "failed" }
+    let made = !one.path.is_empty()
+    let changed = made || fresh || !one.error.is_empty()
+    s.locals.items[i] = move one
+    if changed { s.keep_locals() }
+    if made { s.ask("GET", "/api/subtitles?path=${escaped(rel)}", .None, .LocalCaptions { rel: rel.clone() }) }
+    if !changed { s.locals.ask_at = s.now + 2000.0 }
+    s.tend_locals()
+}
+
+/// Keeps more replies with a saved episode.
+fn App.stock(mut s: App, rel: str, paths: [str]) {
+    let .Some(i) = s.locals.find(rel) else { return }
+    for path in paths { if !s.locals.items[i].paths.contains(path) { s.locals.items[i].paths.push(path.clone()) } }
+    put(Stock { paths: [path.clone() for path in paths] }, mut s.out)
+    s.keep_locals()
+}
+
+fn App.local_captions(mut s: App, rel: str, status: u32, body: [u8]) {
+    if status != 200 || s.locals.find(rel) is .None { return }
+    let failed = false
+    let query = "path=${escaped(rel)}"
+    let paths: Vec<str> = ["/api/media-info?$query", "/api/subtitles?$query"]
+    for t in read_tracks(body, mut failed) {
+        for kind in ["", "/styled", "/fonts"] { paths.push("/subtitle$kind?$query&index=${t.index}") }
+        s.ask("GET", "/subtitle/fonts?$query&index=${t.index}", .None, .LocalFonts { rel: rel.clone() })
+    }
+    s.stock(rel, paths)
+}
+
+fn App.local_fonts(mut s: App, rel: str, status: u32, body: [u8]) {
+    let fonts: Option<Vec<i32>> = if status == 200 { try std.json.decode_bytes<Vec<i32>>(body) } else { .None }
+    if fonts is .Some(all) && all.len() > 0 { s.stock(rel, ["/subtitle/font?path=${escaped(rel)}&index=$i" for i in all]) }
+}
+
+/// The open show's episodes a menu is about.
+fn App.menu_span(s: App, episode: Option<u64>) -> (u64, u64) {
+    let .Some(index) = s.lib.selected else { return (0, 0) }
+    if episode is .Some(i) { return (i, i + 1) }
+    let show = s.lib.shows[index]
+    let season = show.seasons[s.lib.current(show)]
+    (season.from, season.to)
+}
+
+fn App.download(mut s: App, episode: Option<u64>) {
+    let .Some(index) = s.lib.selected else { return }
+    if !s.locals.able { return }
+    let (from, to) = s.menu_span(episode)
+    let show = s.lib.shows[index]
+    let l = s.layout()
+    let items: Vec<Local> = []
+    for i in from..to {
+        let e = show.episodes[i]
+        if s.locals.find(e.rel) is .Some(_) { continue }
+        let paths: Vec<str> = [l.hero_art(show, i, false).path, l.hero_art(show, i, true).path, cover_art(show, 1.0).path, season_art(show, show.seasons[show.season_of(i)], 1.0).path, still_art(e, 1.0).path, panel_art(e, 1.0).path]
+        items.push(Local { rel: e.rel.clone(), name: show.media.name(), detail: if e.code.is_empty() { "" } else { short_code(e.code) }, still: e.still.clone(), paths })
+    }
+    put(Stock { paths: account_paths() }, mut s.out)
+    for one in items { put(Stock { paths: one.paths.clone() }, mut s.out); s.locals.items.push(one.clone()) }
+    for i in from..to { let rel = s.lib.shows[index].episodes[i].rel.clone(); if s.locals.find(rel) is .Some(at) { s.again(at) } }
+    s.keep_locals()
+    s.tend_locals()
+}
+
+/// Starts a stopped download over. What already arrived is kept.
+fn App.again(mut s: App, at: u64) {
+    if s.locals.items[at].error.is_empty() { return }
+    s.locals.items[at].error = ""
+    s.locals.items[at].key = ""
+    s.locals.items[at].path = ""
+    s.locals.items[at].part = 0.0
+}
+
+fn App.retry_local(mut s: App, rel: str) {
+    if s.locals.find(rel) is .Some(at) { s.again(at) }
+    s.keep_locals()
+    s.tend_locals()
+}
+
+fn App.undownload(mut s: App, rels: Vec<str>) {
+    let gone: Vec<Local> = [one.clone() for one in s.locals.items if rels.contains(one.rel)]
+    s.locals.items = [one.clone() for one in s.locals.items if !rels.contains(one.rel)]
+    let paths: Vec<str> = if s.locals.items.len() == 0 { account_paths() } else { [] }
+    for one in gone {
+        if !one.key.is_empty() { put(DropLocal { key: one.key.clone() }, mut s.out) }
+        s.locals.sent = [key.clone() for key in s.locals.sent if key != one.key]
+        for path in one.paths {
+            let shared = paths.contains(path)
+            for other in s.locals.items { if other.paths.contains(path) { shared = true } }
+            if !shared { paths.push(path.clone()) }
+        }
+    }
+    put(Unstock { paths }, mut s.out)
+    s.keep_locals()
+    s.tend_locals()
+}
+
+fn percent(part: f64) -> str { "${nako.ui.digits(std.num.clamp(part, 0.0, 1.0) * 100.0, 0, false)}%" }
+
+fn Local.said(one: Local) -> str {
+    if one.done { return "Downloaded" }
+    match one.error { "" => {}, "network" => return "Waiting for a connection", "space" => return "Not enough space", _ => return "Download failed" }
+    if one.key.is_empty() || (one.path.is_empty() && one.part == 0.0) { return "Waiting" }
+    if one.path.is_empty() { return "Preparing ${percent(one.part)}" }
+    "Downloading ${percent(one.got.to_f64() / std.num.max(one.size, 1).to_f64())}"
+}
+
+/// Saving or removing what a menu is about.
+fn App.local_row(s: App, mut v: ui.View<Msg>, show: Show, episode: Option<u64>) {
+    let (from, to) = s.menu_span(episode)
+    let (here, done) = (true, true)
+    for i in from..to {
+        let .Some(at) = s.locals.find(show.episodes[i].rel) else { here = false; continue }
+        if !s.locals.items[at].error.is_empty() { here = false }
+        if !s.locals.items[at].done { done = false }
+    }
+    if !here { menu_row(mut v, "download", if episode is .Some(_) { "Download" } else { "Download season" }, s.offline, .Download { episode }); return }
+    let label = if done { if episode is .Some(_) { "Remove download" } else { "Remove downloads" } } else if episode is .Some(_) { "Cancel download" } else { "Cancel downloads" }
+    menu_row(mut v, "download", label, false, .Undownload { rels: [show.episodes[i].rel.clone() for i in from..to] })
+}
+
+fn App.downloads_section(s: App, mut v: ui.View<Msg>, d: Desk) {
+    let size: u64 = 0
+    for one in s.locals.items { size += one.got }
+    s.section(mut v, d, .Downloads, "Downloads", if size > 0 { sized(size) } else { "" }) { mut v =>
+        if s.locals.items.len() == 0 { note(mut v, "none", "No episodes saved on this device.", d.w - 40.0, MUTED_INK) }
+        let thumb = d.thumb()
+        let gap: f32 = if d.narrow { 8.0 } else { 14.0 }
+        for i in 0..s.locals.items.len() {
+            let one = s.locals.items[i]
+            let stopped = !one.error.is_empty()
+            let again = if stopped { v.measure_text("Retry", sized_font(13.0, 1)) + 42.0 } else { 0.0 }
+            let wide = d.w - 28.0 - 40.0 - gap - (if stopped { again + gap } else { 0.0 })
+            let room = wide - thumb - gap
+            let title = "${one.name} ${one.detail}".trim()
+            v.row_at("local", i, ui.Box { w: .Fixed(d.w - 28.0), align: .Center, gap }) { mut v =>
+                area(mut v, "play", "Play $title", ui.Box { w: .Fixed(wide), align: .Center, gap }, 8.0, .None, .Play { rel: one.rel.clone() }) { mut v =>
+                    s.picture(mut v, local_art(one, thumb), thumb, thumb * 0.5625, 6.0)
+                    v.col("words", ui.Box { w: .Fixed(room), gap: 2.0 }) { mut v =>
+                        paragraph(mut v, "name", title, 14.0, 0, white(1.0), room, 19.0, 1)
+                        paragraph(mut v, "what", if one.done { sized(one.size) } else { one.said() }, 13.0, 0, rgb(if stopped { AMBER } else { MUTED_INK }), room, 17.0, 1)
+                    }
+                }
+                if stopped { pill(mut v, "again", "Retry", .None, quiet(), false, .RetryLocal { rel: one.rel.clone() }) }
+                icon_press(mut v, "remove", if one.done { "Remove $title" } else { "Cancel $title" }, CROSS, .None, .Undownload { rels: [one.rel.clone()] })
+            }
+        }
+    }
+}
+
+fn local_art(one: Local, w: f32) -> Wanted { wanted(one.still, 320, one.rel, w, w * 0.5625) }

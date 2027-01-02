@@ -3,6 +3,7 @@ package dev.nanime.android.shell
 import android.content.SharedPreferences
 import android.os.Handler
 import android.os.Looper
+import android.os.SystemClock
 import androidx.core.content.edit
 import dev.nanime.android.BuildConfig
 import okhttp3.Call
@@ -18,10 +19,13 @@ import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
 import okhttp3.Response
 import java.io.IOException
+import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 
 private const val MAX_REPLY = 16L * 1024 * 1024
 private const val SESSION_COOKIE = "nanime_session"
+private val keeper = Executors.newSingleThreadExecutor()
+private const val AWAY_MS = 30_000L
 private val main = Handler(Looper.getMainLooper())
 
 internal data class SavedCookie(
@@ -148,6 +152,8 @@ internal data class Reply(
     val status: Int = 0,
     val data: ByteArray = byteArrayOf(),
     val headers: Headers = Headers.EMPTY,
+    /** The server couldn't be reached, so this is what it said before. */
+    val kept: Boolean = false,
 )
 
 internal class Session private constructor(
@@ -155,6 +161,7 @@ internal class Session private constructor(
     val base: HttpUrl,
     television: Boolean,
     store: SessionStore,
+    private val kept: KeptReplies,
     onSessionSaved: () -> Unit,
 ) {
     companion object {
@@ -162,22 +169,27 @@ internal class Session private constructor(
             origin: String,
             television: Boolean,
             store: SessionStore,
+            kept: KeptReplies,
             onSessionSaved: () -> Unit = {},
-        ): Session? = ServerOrigin.parse(origin)?.let { create(it, television, store, onSessionSaved) }
+        ): Session? = ServerOrigin.parse(origin)?.let { create(it, television, store, kept, onSessionSaved) }
 
         fun create(
             origin: ServerOrigin,
             television: Boolean,
             store: SessionStore,
+            kept: KeptReplies,
             onSessionSaved: () -> Unit = {},
         ): Session? {
             val base = origin.url.toHttpUrlOrNull() ?: return null
-            return Session(origin, base, television, store, onSessionSaved)
+            return Session(origin, base, television, store, kept, onSessionSaved)
         }
     }
 
     private val cookieJar = SessionCookieJar(origin, base, store, onSessionSaved)
-    private val agent = buildString {
+    /** When the server last couldn't be reached, or 0. */
+    @Volatile
+    private var awayAt = 0L
+    val agent = buildString {
         append("NanimeAndroid/").append(BuildConfig.VERSION_NAME)
         if (television) {
             append(" NanimeTV/").append(BuildConfig.VERSION_NAME)
@@ -227,10 +239,21 @@ internal class Session private constructor(
             done(Reply())
             return null
         }
+        val keeps = method == "GET" && kept.has(request.url)
         val call = client.newCall(request)
+        // Every request would otherwise wait for its own timeout.
+        if (keeps && awayAt > 0 && SystemClock.elapsedRealtime() - awayAt < AWAY_MS) {
+            client.dispatcher.executorService.execute {
+                val reply = remembered(request)
+                main.post { if (!call.isCanceled()) done(reply) }
+            }
+            return call
+        }
         call.enqueue(object : Callback {
             override fun onFailure(call: Call, e: IOException) {
-                main.post { if (!call.isCanceled()) done(Reply()) }
+                if (!call.isCanceled()) awayAt = SystemClock.elapsedRealtime()
+                val reply = if (keeps) remembered(request) else Reply()
+                main.post { if (!call.isCanceled()) done(reply) }
             }
 
             override fun onResponse(call: Call, response: Response) {
@@ -242,9 +265,41 @@ internal class Session private constructor(
                         Reply()
                     }
                 }
-                main.post { if (!call.isCanceled()) done(reply) }
+                val answer = if (keeps) settle(request, reply) else reply
+                if (!answer.kept) awayAt = 0
+                main.post { if (!call.isCanceled()) done(answer) }
             }
         })
         return call
+    }
+
+    private fun remembered(request: Request): Reply = kept.read(request.url)?.let { Reply(200, it, kept = true) } ?: Reply()
+
+    /** Keeps the newer reply, or falls back to the old one when a proxy answers for a server that is down. */
+    private fun settle(request: Request, reply: Reply): Reply {
+        when (reply.status) {
+            200 -> kept.write(request.url, reply.data)
+            401 -> kept.remove(request.url)
+            0, 502, 503, 504 -> return remembered(request).takeIf(Reply::kept) ?: reply
+        }
+        return reply
+    }
+
+    /** Keeps replies that aren't kept yet, one after the other. */
+    fun stock(paths: List<String>) = keeper.execute {
+        for (path in paths) {
+            val url = base.resolve(path)?.takeUnless(kept::has) ?: continue
+            try {
+                client.newCall(Request.Builder().url(url).build()).execute().use {
+                    if (it.code == 200 && !it.body.source().request(MAX_REPLY + 1)) kept.write(url, it.body.bytes())
+                }
+            } catch (_: IOException) {
+                // The next time the app opens it is asked for again.
+            }
+        }
+    }
+
+    fun unstock(paths: List<String>) = keeper.execute {
+        for (path in paths) base.resolve(path)?.let(kept::remove)
     }
 }

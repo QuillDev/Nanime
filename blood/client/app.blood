@@ -51,6 +51,10 @@ pub enum Msg {
     Menu { button: ui.Id, episode: Option<u64> }
     CloseMenu
     Mark { episode: Option<u64>, watched: bool }
+    Download { episode: Option<u64> }
+    Undownload { rels: Vec<str> }
+    RetryLocal { rel: str }
+    LocalTick
     RetryMarks
     Visit { url: str }
     Refresh
@@ -202,6 +206,9 @@ pub struct App {
     /// Different every time the app starts, so save ids never repeat.
     pub seed: str = ""
     saves: Saves = Saves {}
+    locals: Locals = Locals {}
+    /// The server can't be reached, so only what is saved here is on show.
+    offline: bool = false
     /// What the address asks for, until the library is here to show it.
     arrival: Option<Page> = .None
     /// What the address says now.
@@ -265,7 +272,10 @@ pub fn App.event(mut s: App, json: str) {
     if json.starts_with("{\"copiedInvite\"") { let got = std.json.decode<Copied>(json) catch { std.json.Bad { .. } => return }; if s.party.open && s.party.active() { s.party.copied = .Some(got.copiedInvite) }; return }
     if json.starts_with("{\"uploadEvent\"") { let got = std.json.decode<UploadNews>(json) catch { std.json.Bad { .. } => return }; s.uploaded(got.uploadEvent); return }
     if json.starts_with("{\"copiedText\"") { let got = std.json.decode<CopiedText>(json) catch { std.json.Bad { .. } => return }; s.copied_out(got); return }
-    if json == "{\"online\":true}" { s.saves.retry_at = .None; s.resend(); return }
+    if json.starts_with("{\"locals\"") { let got = std.json.decode<LocalsNews>(json) catch { std.json.Bad { .. } => return }; s.locals_in(got.locals); return }
+    if json.starts_with("{\"local\"") { let got = std.json.decode<LocalNews>(json) catch { std.json.Bad { .. } => return }; s.local_in(got.local); return }
+    if json.starts_with("{\"offline\"") { let now = std.json.decode<Reached>(json) catch { std.json.Bad { .. } => return }; s.reached(now.offline); return }
+    if json == "{\"online\":true}" { s.saves.retry_at = .None; s.resend(); s.resume_locals(); return }
     let .Some(status) = nako.native.stream_status(json) else { let _ = s.phone_event(json); return }
     let now = s.now
     if s.player is .Some(p) && p.opened && p.id == status.id {
@@ -301,6 +311,10 @@ pub fn App.on(mut s: App, msg: Msg) {
         .Menu { button, episode } => { s.lib.menu = .Some(Menu { button, episode }); return }
         .CloseMenu => { s.sheet_pull = .None; s.lib.menu = .None; return }
         .Mark { episode, watched } => { s.lib.menu = .None; s.mark(episode, watched); return }
+        .Download { episode } => { s.lib.menu = .None; s.download(episode); return }
+        .Undownload { rels } => { s.lib.menu = .None; s.undownload(rels); return }
+        .RetryLocal { rel } => { s.retry_local(rel); return }
+        .LocalTick => { s.local_tick(); return }
         .RetryMarks => { s.send_mark(); return }
         .Visit { url } => { s.lib.menu = .None; put(Visit { url: url.clone() }, mut s.out); return }
         .Reload => { s.load(); return }
@@ -469,7 +483,7 @@ pub fn App.on(mut s: App, msg: Msg) {
         .Scrim => p.tap(now)
         .Back => if p.panel is .Some(_) { p.dismiss(now) } else { p.tell(.Close(p.id), mut s.orders); s.player = .None; return }
         .Toggle => p.toggle(now, mut s.orders)
-        .Retry => { s.next_id += 1; p.id = s.next_id; p.launch(now, !s.party.following() || p.follow_play, mut s.orders) }
+        .Retry => { s.next_id += 1; p.id = s.next_id; p.local = s.local_key(p); p.launch(now, !s.party.following() || p.follow_play, mut s.orders) }
         .Skip(by) => p.seek(p.position + by, now, mut s.orders)
         .Scrub { part, done } => {
             let to = part.to_f64() * p.length()
@@ -488,7 +502,7 @@ pub fn App.on(mut s: App, msg: Msg) {
         .Tab(i) => { p.tab = i; p.wake(now) }
         .Close => p.dismiss(now)
         .Rate(rate) => { p.dismiss(now); p.set_rate(rate, mut s.orders) }
-        .Voice(index) => { p.dismiss(now); p.keep_voice(index, mut s); if p.tracks.voice() != .Some(index) { p.tracks.audio = .Some(index); s.next_id += 1; p.id = s.next_id; p.launch(now, p.playing, mut s.orders) } }
+        .Voice(index) => { p.dismiss(now); p.keep_voice(index, mut s); if p.tracks.voice() != .Some(index) { p.tracks.audio = .Some(index); s.next_id += 1; p.id = s.next_id; p.local = s.local_key(p); p.launch(now, p.playing, mut s.orders) } }
         .Caption(index) => { p.dismiss(now); p.keep_caption(index, mut s); p.tracks.subtitle = index; p.caption = ""; p.tell(.Captions { id: p.id, track: named(index) }, mut s.orders) }
         .Fullscreen => { p.wake(now); p.tell(.Fullscreen(p.id), mut s.orders) }
         _ => return

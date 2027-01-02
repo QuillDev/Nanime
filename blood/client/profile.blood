@@ -2,7 +2,7 @@
 namespace nanime
 
 @derive(Copy, Eq)
-pub enum Section { Playback, AniList, History, Device }
+pub enum Section { Playback, Downloads, AniList, History, Device }
 
 @derive(std.Json) @std.Json(rename_all: "camelCase")
 struct Linked { name: str, avatar_url: Option<str> = .None }
@@ -179,6 +179,7 @@ fn App.sign_out(mut s: App) {
 
 /// Forgets everything about whoever was signed in. Pictures stay, since the window still holds them.
 fn App.logged_out(mut s: App) {
+    if s.locals.items.len() > 0 { put(Unstock { paths: account_paths() }, mut s.out) }
     let art = std.mem.replace(mut s.art, Art {})
     let out = std.mem.replace(mut s.out, [])
     s = App { w: s.w, h: s.h, now: s.now, next_id: s.next_id, origin: s.origin.clone(), seed: s.seed.clone(), hidden: s.hidden, is_android: s.is_android, phone: s.phone, television: s.television, safe: s.safe, art: move art, out: move out }
@@ -241,6 +242,7 @@ fn App.profile_wants(s: App) -> Vec<Wanted> {
     if s.banner() is .Some(src) { out.push(wanted(.Some(src), 1280, "", s.w, d.top() + s.safe.top)) }
     if s.linked() is .Some(l) && l.avatar_url is .Some(_) { out.push(wanted(l.avatar_url, 160, "", d.face(), d.face())) }
     for one in s.lib.recent() { let e = s.lib.shows[one.0].episodes[one.1]; out.push(wanted(e.still, 480, e.rel, d.tile, d.tile * 0.5625)) }
+    if s.account.open is .Some(.Downloads) { for one in s.locals.items { out.push(local_art(one, d.thumb())) } }
     if s.account.open is .Some(.History) { for i in 0..std.num.min(s.account.limit, s.account.events.len()) { out.push(s.thumb_art(s.account.events[i].rel, d.thumb())) } }
     out
 }
@@ -449,6 +451,7 @@ fn App.profile_page(s: App, mut v: ui.View<Msg>) {
                         s.recent_tiles(mut v, d)
                         rule(mut v, "first", d.w)
                         s.playback_section(mut v, d)
+                        if s.locals.able { s.downloads_section(mut v, d) }
                         s.anilist_section(mut v, d)
                         s.history_section(mut v, d)
                         s.section(mut v, d, .Device, "Sign in a device", "") { mut v => s.device_controls(mut v, std.num.min(d.w - 28.0, 410.0)) }

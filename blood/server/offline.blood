@@ -11,6 +11,7 @@ priv struct CopyView {
     @std.Json(rename: "sourceSizeBytes") source_size: i64
     @std.Json(rename: "sizeBytes") size: Option<i64>
     duration: f64
+    @std.Json(rename: "audioIndex") audio: i64
     @std.Json(rename: "mimeType") kind: str
     @std.Json(rename: "mediaUrl") url: Option<str>
     error: Option<str>
@@ -24,7 +25,7 @@ priv fn copy_by_id(id: str) -> Option<CopyRow> needs { sql.Db } fails { sql.Erro
 
 priv fn CopyRow.reply(c: CopyRow, status: u16) -> Reply {
     let url: Option<str> = if c.status == "ready" { .Some("/offline-media/${c.id}/media") } else { .None }
-    Reply.json_as(status, CopyView { id: c.id.clone(), path: c.source_rel.clone(), status: c.status.clone(), progress: c.progress, speed: c.speed, source_size: c.source_size, size: c.size_bytes, duration: c.duration, kind: c.mime_type.clone(), url, error: c.error.clone(), created_at: c.created_at, updated_at: c.updated_at }).with("cache-control", "no-store")
+    Reply.json_as(status, CopyView { id: c.id.clone(), path: c.source_rel.clone(), status: c.status.clone(), progress: c.progress, speed: c.speed, source_size: c.source_size, size: c.size_bytes, duration: c.duration, audio: c.audio_index, kind: c.mime_type.clone(), url, error: c.error.clone(), created_at: c.created_at, updated_at: c.updated_at }).with("cache-control", "no-store")
 }
 
 priv fn copy_path(c: CopyRow, site: Site) -> Option<str> { if c.output_name == .Some("${c.id}.mp4") { .Some("${site.media_root}/.nanime-offline/${c.id}.mp4") } else { .None } }

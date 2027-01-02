@@ -9,6 +9,7 @@ import androidx.media3.common.MimeTypes
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.datasource.AssetDataSource
 import androidx.media3.datasource.DataSource
+import androidx.media3.datasource.FileDataSource
 import androidx.media3.datasource.okhttp.OkHttpDataSource
 import moe.quill.platform.StreamHost
 import okhttp3.Call
@@ -29,6 +30,7 @@ private val codecs by lazy {
 internal class Streams(
     private val context: Context,
     private val session: () -> Session?,
+    private val local: (String) -> Uri,
     private val subtitles: SurfaceView,
     private val resize: (Float) -> Unit,
     private val toggleFullscreen: () -> Unit,
@@ -36,6 +38,7 @@ internal class Streams(
     private class Episode(source: String) {
         private val json = JSONObject(source)
         val sample = json.getBoolean("sample")
+        val local: String? = if (json.isNull("local")) null else json.getString("local")
         val path = "path=${Uri.encode(json.getString("rel"))}"
         val audio = if (json.isNull("audio")) "" else "&audio=${json.getInt("audio")}"
         val direct = json.getBoolean("direct") && audio.isEmpty()
@@ -54,6 +57,7 @@ internal class Streams(
     }
 
     override fun data(): DataSource.Factory {
+        if (source.isNotEmpty() && Episode(source).local != null && !indirect) return FileDataSource.Factory()
         // The sample never gets the signed-in client.
         val http = session()?.takeUnless { source.isNotEmpty() && Episode(source).sample }
         return if (http == null) DataSource.Factory { AssetDataSource(context) } else OkHttpDataSource.Factory(http.client)
@@ -71,6 +75,7 @@ internal class Streams(
         var call: Call? = null
         when {
             episode.sample -> answer.found(StreamHost.Found("asset:///sample.mp4".toUri(), false, 0, true, null))
+            episode.local != null && !indirect -> answer.found(StreamHost.Found(local(episode.local), false, 0, true, null))
             server == null -> answer.failed(401)
             episode.direct && !indirect ->
                 answer.found(StreamHost.Found(address(server, "/stream?${episode.path}"), false, 0, true, null))

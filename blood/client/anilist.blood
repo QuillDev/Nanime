@@ -210,7 +210,7 @@ fn App.list_second(s: App, mut v: ui.View<Msg>) {
 
 fn App.list_controls(s: App, mut v: ui.View<Msg>, season: Season, w: f32) {
     let t = s.tracker
-    if season.anilist_id is .None || t.connected == .Some(false) { return }
+    if s.offline || season.anilist_id is .None || t.connected == .Some(false) { return }
     if t.account_failed || (!t.loaded && !t.error.is_empty()) {
         v.row("list", ui.Box { align: .Center, gap: 10.0 }) { mut v =>
             words(mut v, "why", "Could not load AniList.", 13.0, 1, rgb(MUTED_INK))

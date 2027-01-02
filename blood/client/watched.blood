@@ -61,6 +61,7 @@ fn App.mark_in(mut s: App, ticket: u32, status: u32, body: [u8]) {
     let title = s.lib.batch.title.clone()
     let _ = try s.lib.batch.left.remove(0)
     if s.lib.batch.left.len() > 0 { s.send_mark(); return }
+    s.keep_progress()
     if !last.watched || !s.finished(last.anilist_media_id, last.episode, last.total_episodes, title) { s.refresh_list() }
 }
 
@@ -103,11 +104,12 @@ fn App.menu_panel(s: App, mut v: ui.View<Msg>) {
     let label = if one { if done { "Mark as unwatched" } else { "Mark as watched" } } else if done { "Mark season as unwatched" } else { "Mark season as watched" }
     let site: Option<str> = if !one && season.site_url is .Some(url) && url.starts_with("https://") { .Some(url.clone()) } else { .None }
     let edits = s.is_admin()
-    let h: f32 = (if site is .Some(_) { 84.0 } else { 48.0 }) + (if edits { if one { 36.0 } else { 72.0 } } else { 0.0 })
+    let h: f32 = (if site is .Some(_) { 84.0 } else { 48.0 }) + (if edits { if one { 36.0 } else { 72.0 } } else { 0.0 }) + (if s.locals.able { 36.0 } else { 0.0 })
     let y = nako.ui.menu_top(at, h, s.h - s.safe.bottom)
     let look = ui.Style { bg: .Some(rgb(0x18181b)), radius: 14.0, border_w: 1.0, border: .Some(white(0.1)), pad: ui.Insets.all(6.0), shadow_blur: 18.0, shadow_dy: 6.0, shadow_alpha: 0.5 }
     nako.ui.popup(mut v, "menu", at.x + at.w - 240.0, y, 240.0, true, .None, look, Msg.CloseMenu) { mut v =>
         menu_row(mut v, "mark", label, s.lib.batch.sending is .Some(_) || s.saves.pending.len() > 0, .Mark { episode: menu.episode, watched: !done })
+        if s.locals.able { s.local_row(mut v, show, menu.episode) }
         if site is .Some(url) { menu_row(mut v, "site", if season.provider == "tvmaze" { "View on TVmaze" } else { "View on AniList" }, false, .Visit { url: url.clone() }) }
         if edits && !one { menu_row(mut v, "match", "Change metadata match", false, .Match { key: s.match_key(show.episodes[season.from].rel), title: season.media_title.clone() }) }
         if edits {

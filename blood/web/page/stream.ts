@@ -4,6 +4,7 @@ import { markCodecUnplayable } from "./lib/hevcPlayback.ts";
 import { hlsUrl, leasedHlsUrl, type HlsPlaybackLease } from "./lib/hlsApi.ts";
 import { ConversionNeededError, createSessionRenewal, releaseSafely, sessionDetails } from "./lib/managedHlsPlayback.ts";
 import { convertedStreamPreferred } from "./lib/streamPreference.ts";
+import { localUrl } from "./locals.ts";
 import { streamUrl, subtitleUrl } from "./lib/urls.ts";
 import { streamHost, type Found, type Problem } from "nako-stream";
 
@@ -13,7 +14,7 @@ const HLS_SESSION_IDLE_MS = 60 * 1000;
 /** Sessions without an active encoder stay warm across pauses. */
 const HLS_WARM_IDLE_MS = 15 * 60 * 1000;
 
-const episode = z.object({ rel: z.string(), sample: z.boolean(), direct: z.boolean(), audio: z.int32().nullable() });
+const episode = z.object({ rel: z.string(), sample: z.boolean(), direct: z.boolean(), audio: z.int32().nullable(), local: z.string().nullable() });
 const read = (source: string): z.infer<typeof episode> => episode.parse(JSON.parse(source));
 
 const NEEDS_CONVERSION = "This video needs conversion on the server before it can play.";
@@ -45,6 +46,7 @@ function playbackChoices() {
   const converted = new Set<string>();
   const retried = new Set<string>();
   return {
+    failed: (source: string): boolean => converted.has(source),
     direct: (source: string): boolean => !converted.has(source) && !convertedStreamPreferred(),
     /** Whether a failed video is worth trying another way, which happens once. */
     fallBack({ kind, source, found }: Problem<NanimeFound>): boolean {
@@ -74,9 +76,13 @@ export function nanimeStreams(event: (json: string) => void): (json: string) => 
     event,
     hls: loadHls,
     async resolve({ source, position, signal }) {
-      const { rel, sample, direct, audio } = read(source);
+      const { rel, sample, direct, audio, local } = read(source);
       if (sample) {
         return { url: "/sample.mp4", hls: false };
+      }
+      if (local !== null && !choices.failed(source)) {
+        const url = await localUrl(local);
+        return { url, hls: false, release() { URL.revokeObjectURL(url); } };
       }
       if (direct && audio === null && choices.direct(source)) {
         return { url: streamUrl(rel), hls: false };

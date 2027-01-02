@@ -5,7 +5,7 @@ namespace nanime
 struct Http { op: str = "http", id: u32, method: str, path: str, body: Option<str> }
 
 /// What a reply is for. `player` is the player that asked, so a late one is dropped.
-enum Want { Scans { visit: u32, revision: u32 }, VideoTracks { visit: u32, revision: u32, key: str }, Scanned { visit: u32, paths: Vec<str> }, VideoDone { visit: u32, said: str }, FileDone { visit: u32 }, Reindexed, Find { visit: u32, what: Quest }, MediaDone { visit: u32, magnet: str }, Jobs { visit: u32 }, Account { visit: u32, step: Step }, Matches { ticket: u32 }, Matched { key: str }, Admin { visit: u32, part: Part }, Chore { visit: u32, job: Job }, Marked, Tracked, Listed { id: i64, revision: u64, done: Option<Finished> }, ListKept { id: i64, revision: u64 }, Scored { id: i64 }, PartyMade { ticket: Ticket }, PartyState { ticket: u32 }, PartyShared { ticket: u32, generation: u64 }, PartyOrdered { connection: str, end: bool }, PartyLeft, Language, Link, Unlinked, Events, Undone, Reread, LoggedOut, Found { ticket: u32, code: str }, Approved { ticket: u32 }, Catalog { ticket: u32 }, Watched { ticket: u32 }, SeasonLabels, LabelsSaved { show: str, names: bool }, Entries, Metadata, Progress, Dismissed, Info { player: u32 }, Voices { player: u32 }, Captions { player: u32 }, Choices { player: u32 }, Saved { player: u32 }, Me, AniList, SignedIn { setup: bool }, Device, Polled }
+enum Want { Scans { visit: u32, revision: u32 }, VideoTracks { visit: u32, revision: u32, key: str }, Scanned { visit: u32, paths: Vec<str> }, VideoDone { visit: u32, said: str }, FileDone { visit: u32 }, Reindexed, Find { visit: u32, what: Quest }, MediaDone { visit: u32, magnet: str }, Jobs { visit: u32 }, Account { visit: u32, step: Step }, Matches { ticket: u32 }, Matched { key: str }, Admin { visit: u32, part: Part }, Chore { visit: u32, job: Job }, Marked, Tracked, Listed { id: i64, revision: u64, done: Option<Finished> }, ListKept { id: i64, revision: u64 }, Scored { id: i64 }, PartyMade { ticket: Ticket }, PartyState { ticket: u32 }, PartyShared { ticket: u32, generation: u64 }, PartyOrdered { connection: str, end: bool }, PartyLeft, Language, Link, Unlinked, Events, Undone, Reread, LoggedOut, Found { ticket: u32, code: str }, Approved { ticket: u32 }, Catalog { ticket: u32 }, Watched { ticket: u32 }, SeasonLabels, LabelsSaved { show: str, names: bool }, Entries, Metadata, Progress, Dismissed, Info { player: u32 }, Voices { player: u32 }, Captions { player: u32 }, Choices { player: u32 }, Saved { player: u32 }, LocalMade { rel: str }, LocalCaptions { rel: str }, LocalFonts { rel: str }, LocalProgress, Me, AniList, SignedIn { setup: bool }, Device, Polled }
 
 struct Asked { id: u32, want: Want }
 
@@ -52,6 +52,7 @@ pub fn App.reply(mut s: App, id: u32, status: u32, body: [u8]) {
             if status == 200 { s.lib.labels.insert(show.clone(), Labels { seasonNames: names }); s.season_shown = false } else { s.lib.labels_error = .Some(show.clone()) }
         }
         .Dismissed => {
+            s.keep_progress()
             let got: Option<Progress> = if status == 200 { try std.json.decode_bytes<Progress>(body) } else { .None }
             if got is .Some(p) { s.lib.apply(p) } else { s.lib.dismiss_failed = true }
         }
@@ -59,6 +60,11 @@ pub fn App.reply(mut s: App, id: u32, status: u32, body: [u8]) {
         .MediaDone { visit, magnet } => s.media_done(visit, magnet, status, body)
         .Find { visit, what } => s.find_in(visit, what, status, body)
         .FileDone { visit } => s.file_done(visit, status, body)
+        .LocalMade { rel } => s.local_made(rel, status, body)
+        .LocalCaptions { rel } => s.local_captions(rel, status, body)
+        .LocalFonts { rel } => s.local_fonts(rel, status, body)
+        // Asking is what has the host keep the newer reply.
+        .LocalProgress => {}
         .Reindexed => s.lib.stale = true
         .Scans { visit, revision } => s.scans_in(visit, revision, status, body)
         .VideoTracks { visit, revision, key } => s.video_tracks_in(visit, revision, key, status, body)
@@ -110,7 +116,8 @@ fn App.start(mut s: App, move p: Player) {
     s.player = .Some(move p)
     let query = "path=${escaped(rel)}"
     s.ask("GET", "/api/media-info?$query", .None, .Info { player: id })
-    s.ask("GET", "/api/audio-tracks?$query", .None, .Voices { player: id })
+    // A saved copy has one voice, and the server isn't there to name it.
+    if s.offline && s.locals.saved(rel) { s.tracks_in(id, 0, 200, std.bytes.of_str("[]")) } else { s.ask("GET", "/api/audio-tracks?$query", .None, .Voices { player: id }) }
     s.ask("GET", "/api/subtitles?$query", .None, .Captions { player: id })
     s.ask("GET", "/api/show-preferences", .None, .Choices { player: id })
 }
@@ -133,6 +140,7 @@ fn App.tracks_in(mut s: App, player: u32, kind: u8, status: u32, body: [u8]) {
         }
         if p.tracks.has_voices && !p.opened {
             p.tracks.choose_voice(s.language)
+            p.local = s.local_key(p)
             p.launch(s.now, !s.party.following() || p.follow_play, mut s.orders)
         }
     }
