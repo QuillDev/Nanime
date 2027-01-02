@@ -3,7 +3,7 @@ namespace nanime
 
 /// What the app calls an episode's video. Each host turns it into an address, with the session it needs.
 @derive(std.Json)
-struct Source { rel: str, sample: bool, direct: bool, audio: Option<i32> }
+struct Source { rel: str, sample: bool, direct: bool, audio: Option<i32>, local: Option<str> }
 
 /// What the player is asked to do, carried out after each turn.
 enum Reel { Open(nako.platform.StreamOpen), Clear(u32), Close(u32), Play { id: u32, on: bool }, Seek { id: u32, to: f64 }, Rate { id: u32, rate: f64 }, Volume { id: u32, level: f64 }, Captions { id: u32, track: Option<str> }, Fullscreen(u32) }
@@ -52,6 +52,8 @@ pub struct Player {
     saved_at: Option<f64> = .None
     pub sample: bool = false
     pub direct: bool = false
+    /// The copy saved on this device to play instead of asking the server.
+    local: Option<str> = .None
     pub tracks: Tracks = Tracks {}
     pub opened: bool = false
     pub playing: bool = false
@@ -94,7 +96,7 @@ fn Player.launch(mut p: Player, now: f64, play: bool, mut out: Vec<Reel>) {
     p.error = ""
     p.seeking = if p.position > 0.0 { .Some(now) } else { .None }
     p.wake(now)
-    let source = std.json.encode<Source>(Source { rel: p.rel.clone(), sample: p.sample, direct: p.sample || p.direct, audio: p.tracks.audio })
+    let source = std.json.encode<Source>(Source { rel: p.rel.clone(), sample: p.sample, direct: p.sample || p.direct, audio: p.tracks.audio, local: p.local.clone() })
     out.push(.Open(nako.platform.StreamOpen { id: p.id, source, position: p.position, playing: play, rate: p.rate, volume: if p.muted { 0.0 } else { p.volume }, track: named(p.tracks.subtitle) }))
 }
 

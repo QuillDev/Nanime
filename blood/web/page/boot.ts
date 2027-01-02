@@ -19,8 +19,8 @@ async function loadFonts(): Promise<void> {
   }));
 }
 
-/** Older versions kept the app in a service worker. The one served now clears it and removes itself. */
-async function retireOldWorker(): Promise<void> {
+/** Without saved episodes, the service worker served now clears what older versions kept and removes itself. */
+async function updateWorker(): Promise<void> {
   if (!("serviceWorker" in navigator)) {
     return;
   }
@@ -32,7 +32,9 @@ async function retireOldWorker(): Promise<void> {
   }
 }
 
-async function fetchReply({ id, method, path, body }: Request): Promise<Reply> {
+interface Answer extends Reply { readonly kept: boolean }
+
+async function fetchReply({ id, method, path, body }: Request): Promise<Answer> {
   const init: RequestInit = { method, mode: "same-origin", cache: "no-store", redirect: "error" };
   if (body !== null) {
     init.body = body;
@@ -40,10 +42,10 @@ async function fetchReply({ id, method, path, body }: Request): Promise<Reply> {
   }
   try {
     const response = await fetch(path, init);
-    return { id, status: response.status, body: new Uint8Array(await response.arrayBuffer()) };
+    return { id, status: response.status, body: new Uint8Array(await response.arrayBuffer()), kept: response.headers.has("x-nanime-kept") };
   } catch {
     // Status 0 tells the app the server could not be reached.
-    return { id, status: 0, body: new Uint8Array() };
+    return { id, status: 0, body: new Uint8Array(), kept: false };
   }
 }
 
@@ -69,12 +71,19 @@ interface Host { readonly run: (json: string) => void; readonly order: (json: st
 
 /** Joins the app to the page. Returns what its commands and its player orders go to. */
 function connect(page: Window, app: App): Host {
+  let offline = false;
   function tell(json: string): void {
     app.event(json);
     page.wake();
   }
   async function ask(request: Request): Promise<void> {
-    app.reply(await fetchReply(request));
+    const reply = await fetchReply(request);
+    // A failed request says nothing new, since what was kept may just not cover it.
+    if (reply.status !== 0 && reply.kept !== offline) {
+      offline = reply.kept;
+      tell(JSON.stringify({ offline }));
+    }
+    app.reply(reply);
     page.wake();
   }
   async function paint(wanted: Artwork): Promise<void> {
@@ -140,7 +149,7 @@ try {
   if (status !== null) {
     status.dataset["ready"] = "";
   }
-  await retireOldWorker();
+  await updateWorker();
 } catch (error) {
   failed(error instanceof Error ? error : new Error(String(error)));
 }

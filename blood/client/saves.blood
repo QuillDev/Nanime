@@ -88,6 +88,7 @@ fn App.recalled(mut s: App, kept: Kept) {
     s.saves.pending = all
     s.saves.ready = true
     if kept.older is .Some(_) { s.persist(true) }
+    s.catch_up()
     s.resend()
 }
 
@@ -117,6 +118,7 @@ fn App.marked(mut s: App, status: u32, body: [u8]) {
     let item = s.saves.pending[0].clone()
     let _ = try s.saves.pending.remove(0)
     s.persist(false)
+    if status == 200 && s.locals.find(item.body.rel) is .Some(_) { s.keep_progress() }
     if status == 200 { let p: Option<Progress> = try std.json.decode_bytes<Progress>(body); if p is .Some(own) {
         s.lib.apply(own)
         let fresh = own.completed && s.saves.prompted != own.rel
@@ -146,7 +148,19 @@ fn App.save(mut s: App, event: str) {
     s.saves.pending.push(Pending { body: mark, title: p.media_title.clone() })
     s.player = .Some(move p)
     if s.saves.ready { s.persist(false) }
+    s.catch_up()
     s.resend()
+}
+
+/// Without the server, shows what it would say once it has every save.
+fn App.catch_up(mut s: App) {
+    if !s.offline { return }
+    let at: i64 = 0
+    for rel in s.lib.progress.keys_view() { if s.lib.saved(rel) is .Some(p) { at = std.num.max(at, p.updated_at) } }
+    for one in s.saves.pending {
+        at += 1
+        s.lib.apply(Progress { rel: one.body.rel.clone(), position: one.body.position, duration: one.body.duration, completed: one.body.completed, updated_at: at, dismissed_at: .None })
+    }
 }
 
 /// Decides what a report from the host is worth saving as.

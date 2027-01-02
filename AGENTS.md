@@ -55,9 +55,13 @@ qBittorrent. AniList and TVmaze supply metadata.
   completed episodes to the next unwatched episode. Fully watched shows belong
   in the separate Watched section. Finishing a mapped series should retain the
   AniList score prompt for connected accounts that do not already have a score.
-- `public/sw.js` is a migrating service worker that clears legacy `nanime-app-*`
-  app-shell caches and unregisters itself without touching IndexedDB user data.
-  Server-side offline media endpoints remain intact.
+- Episodes can be saved on the device. `blood/client/locals.blood` decides what is
+  saved; the web page keeps the files in OPFS and Android in its external files.
+  The server replies the app needs to open without the server are kept with them.
+- `public/sw.js` is registered only while something is saved. It asks the server
+  first and answers from those replies when it is away. With nothing saved it
+  removes itself, and it still clears legacy `nanime-app-*` caches without touching
+  IndexedDB user data.
 - Keep admin-only library operations—uploads, mappings, torrents, transcodes,
   track pruning, deletion, offline artifact preparation, and user provisioning—
   behind the existing authorization boundary.

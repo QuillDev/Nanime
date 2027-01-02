@@ -83,7 +83,7 @@ fn Player.top(p: Player, mut v: ui.View<Msg>, s: App, w: f32) {
         v.col("title", ui.Box { gap: 2.0 }) { mut v =>
             words(mut v, "name", p.title, if w >= 940.0 { 22.0 } else { 18.0 }, HEADING, white(1.0))
             if !p.detail.is_empty() { words(mut v, "detail", p.detail, 14.0, 1, white(0.86)) }
-            if s.saves.failed { words(mut v, "unsaved", "Progress couldn’t be saved", 13.0, 1, rgb(AMBER)) }
+            if s.saves.failed && !s.offline { words(mut v, "unsaved", "Progress couldn’t be saved", 13.0, 1, rgb(AMBER)) }
         }
         if !p.sample { v.spacer("gap", .Fill, .Fixed(1.0)); s.party_button(mut v, w >= 840.0) }
     }

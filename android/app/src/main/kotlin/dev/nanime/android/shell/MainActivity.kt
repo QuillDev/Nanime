@@ -63,6 +63,8 @@ private val MEDIA_KEYS = mapOf(
 class MainActivity : ComponentActivity() {
     private val preferences by lazy { getSharedPreferences("shell", Context.MODE_PRIVATE) }
     private val store by lazy { PreferencesSessionStore(preferences) }
+    private val kept by lazy { KeptReplies(File(filesDir, "kept")) }
+    private val locals by lazy { LocalEpisodes(this, preferences, ::tell) }
     private val updater by lazy { AppUpdater(this) }
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private val television by lazy {
@@ -76,6 +78,7 @@ class MainActivity : ComponentActivity() {
     private var playerId = -1L
     private var aspect = 16f / 9f
     private var fullscreen = false
+    private var offline = false
     private var session: Session? = null
     private var startup: Startup? = null
     private var pairing: LocalPairing? = null
@@ -90,7 +93,7 @@ class MainActivity : ComponentActivity() {
             setZOrderMediaOverlay(true)
             holder.setFormat(PixelFormat.TRANSLUCENT)
         }
-        streams = Streams(this, { session }, subtitles, ::fitVideo) { setFullscreen(!fullscreen) }
+        streams = Streams(this, { session }, locals::address, subtitles, ::fitVideo) { setFullscreen(!fullscreen) }
         player = StreamHost(video, streams, ::event)
         val root = FrameLayout(this)
         root.addView(video, FrameLayout.LayoutParams(1, 1, Gravity.CENTER))
@@ -124,7 +127,7 @@ class MainActivity : ComponentActivity() {
         if (!started) view.send(unpackFonts().toByteArray())
         started = true
         val origin = store.loadOrigin()
-        session = origin?.let { Session.create(it, television, store, ::onSessionSaved) }
+        session = origin?.let { Session.create(it, television, store, kept, ::onSessionSaved) }
         startup = Startup(this) { startup = null }
         val fresh = savedInstanceState == null
         tell(
@@ -212,7 +215,7 @@ class MainActivity : ComponentActivity() {
             "origin" -> {
                 pairingActive = false
                 stopPairing()
-                session = Session.create(message.getString("url"), television, store, ::onSessionSaved)
+                session = Session.create(message.getString("url"), television, store, kept, ::onSessionSaved)
                 session?.let { store.saveOrigin(it.origin) }
             }
             "clearSession" -> session?.clear()
@@ -227,6 +230,14 @@ class MainActivity : ComponentActivity() {
                 JSONObject().put("recalled", user).put("items", preferences.getString("saves:$user", null) ?: JSONObject.NULL).toString(),
             )
             "keep" -> preferences.edit { putString("saves:$user", if (message.isNull("items")) null else message.getString("items")) }
+            "recallLocals" -> locals.recall(user)
+            "keepLocals" -> locals.keep(user, if (message.isNull("items")) null else message.getString("items"))
+            "fetchLocal" -> session?.let {
+                locals.fetch(it, message.getString("key"), message.getString("path"), message.getLong("size"), message.getString("title"))
+            }
+            "dropLocal" -> locals.drop(message.getString("key"))
+            "stock" -> session?.stock(paths(message))
+            "unstock" -> session?.unstock(paths(message))
             // A party lasts as long as the app does, as it did before.
             "partyRecall" -> tell("party", JSONObject().put("saved", JSONObject.NULL).put("invite", JSONObject.NULL).put("ticket", ticket()))
             "partyTicket" -> tell("ticket", ticket())
@@ -237,11 +248,20 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    private fun paths(message: JSONObject) = message.getJSONArray("paths").let { all -> (0 until all.length()).map(all::getString) }
+
     private fun request(message: JSONObject) {
         val id = message.getInt("id")
         val server = session ?: return reply(id, 0, byteArrayOf())
         server.request(message.getString("path"), message.getString("method"), if (message.isNull("body")) null else message.getString("body")) {
-            if (!isDestroyed && server === session) reply(id, it.status, it.data)
+            if (!isDestroyed && server === session) {
+                // A failed request says nothing new, since what was kept may just not cover it.
+                if (it.status != 0 && it.kept != offline) {
+                    offline = it.kept
+                    tell("offline", offline)
+                }
+                reply(id, it.status, it.data)
+            }
             startup?.ready = true
         }
     }
@@ -351,7 +371,7 @@ class MainActivity : ComponentActivity() {
     /** Runs on the pairing server's own thread. */
     private fun completePairing(origin: ServerOrigin): PairResult {
         if (isDestroyed) return PairResult.Failed("Pairing was cancelled.")
-        val candidate = Session.create(origin, television, store, ::onSessionSaved)
+        val candidate = Session.create(origin, television, store, kept, ::onSessionSaved)
             ?: return PairResult.Failed("Enter a server address like https://anime.example.com")
         val request = Request.Builder().url("${origin.url}api/auth/device").post(byteArrayOf().toRequestBody()).build()
         val payload = try {
@@ -415,6 +435,7 @@ class MainActivity : ComponentActivity() {
         pairingActive = false
         stopPairing()
         player.close()
+        locals.close()
         startup?.dismiss()
         super.onDestroy()
     }

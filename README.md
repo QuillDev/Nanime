@@ -55,6 +55,14 @@ after a handoff. Empty, abandoned parties expire after 24 hours.
 
 Watch together requires a network connection; offline downloads remain independent.
 
+## Watch offline
+
+Choose **Download** or **Download season** from an episode or season menu to save it
+on that device, in the browser or the Android app. When the server can't be reached,
+Nanime opens with only the saved shows, and progress is sent once it is back. Remove
+saved episodes from the same menus or under **Downloads** in your profile. In a
+browser this needs HTTPS.
+
 ## Library files
 
 Admins can organize the library from **Admin → Files**: browse the folder tree,

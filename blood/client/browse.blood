@@ -137,7 +137,7 @@ fn App.browse(s: App, mut v: ui.View<Msg>) {
                     words(mut v, "why", s.lib.error, 14.0, 1, white(1.0))
                     area(mut v, "again", "Try again", ui.Box { w: .Hug, h: .Fixed(36.0), align: .Center, pad: ui.Insets.xy(12.0, 0.0) }, 8.0, .None, .Reload) { mut v => words(mut v, "label", "Try again", 14.0, 1, white(1.0)) }
                     area(mut v, "out", "Sign out", ui.Box { w: .Hug, h: .Fixed(36.0), align: .Center, pad: ui.Insets.xy(12.0, 0.0) }, 8.0, .None, .SignOut) { mut v => words(mut v, "label", "Sign out", 14.0, 1, white(1.0)) }
-                } else { words(mut v, "none", if s.lib.entries.len() == 0 { "No videos found yet." } else { "No mapped shows available yet." }, 14.0, 1, white(1.0)) }
+                } else { words(mut v, "none", if s.offline { "No episodes saved on this device." } else if s.lib.entries.len() == 0 { "No videos found yet." } else { "No mapped shows available yet." }, 14.0, 1, white(1.0)) }
             }
             v.col("head", ui.Box {}) { mut v => s.header(mut v, l) }
             s.overlays(mut v)
@@ -357,6 +357,7 @@ fn App.grid(s: App, mut v: ui.View<Msg>, l: Layout) {
     let width = (w + gap) * n.to_f32() - gap
     let title = if s.lib.search { "Results" } else { "All shows" }
     if !s.lib.search { for (filter, label) in FILTERS { if filter == s.lib.filter { title = label.clone() } } }
+    if s.offline && !s.lib.search && s.lib.filter is .All { title = "Downloaded" }
     let sorted = s.lib.search || !(s.lib.filter is .Watching)
     v.col("grid", ui.Box { w: .Fixed(width), gap: 18.0 }) { mut v =>
         if width < 540.0 {
@@ -489,7 +490,9 @@ fn App.episode_list(s: App, mut v: ui.View<Msg>, l: Layout, show: Show, season: 
                         }
                     }
                     v.col("info", ui.Box { w: .Fixed(room), gap: 4.0 }) { mut v =>
-                        if !e.code.is_empty() { words(mut v, "code", e.code, 14.0, 1, rgb(MUTED_INK)) }
+                        let facts: Vec<str> = if e.code.is_empty() { [] } else { [e.code.clone()] }
+                        if s.locals.find(e.rel) is .Some(at) { facts.push(s.locals.items[at].said()) }
+                        if facts.len() > 0 { paragraph(mut v, "code", std.text.join(facts, " · "), 14.0, 1, rgb(MUTED_INK), room, 18.0, 1) }
                         heading_text(mut v, "name", e.name, if still < 140.0 { 16.0 } else { 19.0 }, room, 2)
                     }
                 }

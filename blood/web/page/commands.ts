@@ -4,6 +4,7 @@ import { copyText } from "./lib/clipboard.ts";
 import { pickAndUpload } from "./lib/upload.ts";
 import { applyRoute, leaveFor, watchRoute } from "./arrival.ts";
 import { artwork } from "./art.ts";
+import { dropLocal, fetchLocal, keepLocals, locals, recallLocals, stock } from "./locals.ts";
 import { keep, keepParty, keepSaves, partyKeep, partyRecall, partyTicket, recall, recallParty, recallSaves, ticket } from "./storage.ts";
 
 const request = z.object({ op: z.literal("http"), id: z.uint32(), method: z.string(), path: z.string().startsWith("/"), body: z.string().nullable() });
@@ -89,11 +90,17 @@ interface Host {
 
 export function commands({ tell, ask, paint }: Host): (json: string) => void {
   watchRoute(tell);
+  const saved = locals(tell);
   const known = [
     on(artwork, paint),
     on(request, ask),
     on(keep, keepSaves),
     on(recall, ({ user }) => { tell(recallSaves(user)); }),
+    on(recallLocals, (command) => { void saved.recall(command); }),
+    on(keepLocals, saved.keep),
+    on(fetchLocal, saved.fetch),
+    on(dropLocal, saved.drop),
+    on(stock, saved.stock),
     on(partyRecall, ({ user }) => { tell(recallParty(user)); }),
     on(partyTicket, () => { tell(JSON.stringify({ ticket: ticket() })); }),
     on(partyKeep, keepParty),

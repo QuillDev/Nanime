@@ -189,8 +189,31 @@ fn App.library_in(mut s: App, want: Want, status: u32, body: [u8]) {
         } catch { std.json.Bad { .. } => { ok = false } }
     }
     if !ok { s.lib.pending = false; s.lib.error = if status == 401 { "Your session expired. Sign in again." } else { "Could not load your library." }; return }
+    s.join_library()
+}
+
+/// Without the server, only the shows with a saved episode are any use.
+fn App.join_library(mut s: App) {
+    if !s.lib.pending { return }
+    if s.offline {
+        if !s.locals.ready || !s.lib.has_entries { return }
+        s.lib.entries = [e.clone() for e in s.lib.entries if s.locals.saved(e.rel)]
+    }
     s.lib.join()
-    if !s.lib.pending { s.count_unmatched() }
+    if s.lib.pending { return }
+    s.catch_up()
+    s.count_unmatched()
+}
+
+/// The server answered after it couldn't be reached, or the other way round.
+fn App.reached(mut s: App, offline: bool) {
+    if s.offline == offline { return }
+    s.offline = offline
+    if offline { return }
+    s.lib.stale = true
+    s.saves.retry_at = .None
+    s.resend()
+    s.resume_locals()
 }
 
 /// The show and episode a file belongs to.

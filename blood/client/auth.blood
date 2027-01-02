@@ -69,6 +69,7 @@ fn App.enter(mut s: App, user: User) {
     s.language = user.preferred_audio_language.clone() ?? ""
     s.user = .Some(user.clone())
     s.recall()
+    s.recall_locals()
     s.load()
     s.recall_party()
     s.check_tracker()

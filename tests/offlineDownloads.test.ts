@@ -42,6 +42,7 @@ function preferAudio(audioLanguage: string | null): Promise<Response> {
 interface Artifact {
   readonly id: string;
   readonly status: string;
+  readonly audioIndex: number;
   readonly mediaUrl: string | null;
 }
 
@@ -90,7 +91,10 @@ test("an offline copy is a faststart H.264/AAC MP4 in the viewer's preferred aud
   expect(saved.status).toBe(200);
   expect(await saved.json()).toMatchObject({ username: "viewer", preferredAudioLanguage: "ja" });
 
-  const { bytes, streams } = await download(await prepare(DUBBED));
+  const artifact = await prepare(DUBBED);
+  // Devices only play a saved copy in place of the stream when it has the voice the viewer picked.
+  expect(artifact.audioIndex).toBe(2);
+  const { bytes, streams } = await download(artifact);
   expect(streams.map((stream) => [stream.codec_type, stream.codec_name])).toEqual([["video", "h264"], ["audio", "aac"]]);
   expect(audioLanguages(streams)).toEqual(["jpn"]);
   expect(streams[1]?.channels).toBe(2);

@@ -6,6 +6,7 @@ fn App.timers(s: App, mut sh: ui.app.Shell<ui.app.Main, Msg>) {
     if s.player is .Some(_) { sh.every("rest", std.time.millis(250), .Tick) }
     if s.waits() { sh.every("poll", std.time.millis(500), .Poll) }
     if s.holds() { sh.every("resend", std.time.millis(1000), .Resend) }
+    if s.saving() { sh.every("locals", std.time.millis(1000), .LocalTick) }
     if s.partying() { sh.every("party", std.time.millis(250), .PartyTick) }
     if s.tending() { sh.every("admin", std.time.millis(500), .AdminTick) }
     if s.browsing() { sh.every("refresh", std.time.millis(30000), .Refresh) }
