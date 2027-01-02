@@ -3,7 +3,7 @@ namespace nanime
 
 /// `episode` is an index into the show's episodes, or `.None` for the whole season. `at` is its button, once the host has looked it up.
 @derive(Copy)
-pub struct Menu { pub button: ui.Id, episode: Option<u64>, status: bool = false, pub at: Option<ui.Rect> = .None }
+pub struct Menu { pub button: ui.Id, episode: Option<u64>, status: bool = false, settings: bool = false, pub at: Option<ui.Rect> = .None }
 
 @derive(std.Json) @std.Json(rename_all: "camelCase")
 struct Tick {
@@ -96,6 +96,7 @@ fn App.menu_panel(s: App, mut v: ui.View<Msg>) {
     if menu.status { s.status_menu(mut v, at); return }
     let .Some(index) = s.lib.selected else { return }
     let show = s.lib.shows[index]
+    if menu.settings { s.show_settings(mut v, show, at); return }
     let season = show.seasons[s.lib.current(show)]
     let one = menu.episode is .Some(_)
     let done = if menu.episode is .Some(i) { s.lib.is_done(show.episodes[i].rel) } else { s.lib.all_done(show, season.from, season.to) }
