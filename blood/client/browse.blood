@@ -282,6 +282,10 @@ fn App.actions(s: App, mut v: ui.View<Msg>, f: Feature, detail: bool) {
             v.canvas_static("mark", ui.Size { w: 14.0, h: 16.0 }) { mut c => c.tri_solid(ui.canvas.Pt.new(1.0, 1.0), ui.canvas.Pt.new(14.0, 8.0), ui.canvas.Pt.new(1.0, 15.0), black(1.0), 0) }
             words(mut v, "label", label, 14.0, 1, black(1.0))
         }
+        if detail && show.show_seasons {
+            let button = v.scope_id().child("settings").child("hit")
+            icon_press(mut v, "settings", "Show settings", GEAR, .Some(white(0.13)), .ShowSettings { button })
+        }
         if !detail {
             area(mut v, "episodes", "Episodes", ui.Box { w: .Hug, h: .Fixed(44.0), align: .Center, pad: ui.Insets.xy(18.0, 0.0) }, 22.0, .Some(white(0.13)), .Pick(f.show)) { mut v => words(mut v, "label", "Episodes", 14.0, 1, white(1.0)) }
             if f.saved is .Some(at) { icon_press(mut v, "dismiss", "Remove from Continue Watching", CROSS, .None, .Dismiss { rel: show.episodes[at].rel.clone() }) }
@@ -384,10 +388,28 @@ fn App.tile(s: App, mut v: ui.View<Msg>, i: u64, w: f32) {
     }
 }
 
-fn App.season_switch(s: App, mut v: ui.View<Msg>, show: Show, width: f32) {
+fn App.season_switch(s: App, mut v: ui.View<Msg>, show: Show, width: f32, error: str) {
     switch_row(mut v, "Show season names", s.lib.named(show), width, .SeasonNames)
-    if s.lib.labels_error is .Some(key) && (key.is_empty() || key == show.episodes[0].show) {
-        words(mut v, "error", if key.is_empty() { "Could not load season names." } else { "Could not save season names." }, 13.0, 0, rgb(0xfbbf24))
+    if !error.is_empty() { words(mut v, "error", error, 13.0, 0, rgb(AMBER)) }
+}
+
+fn App.show_settings(s: App, mut v: ui.View<Msg>, show: Show, at: ui.Rect) {
+    let error = ""
+    if s.lib.labels_error is .Some(key) {
+        if key.is_empty() { error = "Could not load season names." } else if key == show.episodes[0].show { error = "Could not save season names." }
+    }
+    let width: f32 = 260.0
+    if s.layout().narrow() {
+        s.dialog(mut v, "settings", "Show settings", "", width, .CloseMenu, false, { mut v =>
+            s.season_switch(mut v, show, s.inside(width), error)
+        }, { mut _v => })
+        return
+    }
+    let top = nako.ui.menu_top(at, if error.is_empty() { 96.0 } else { 120.0 }, s.h - s.safe.bottom)
+    let look = ui.Style { bg: .Some(rgb(0x18181b)), radius: 14.0, border_w: 1.0, border: .Some(white(0.1)), pad: ui.Insets.xy(16.0, 12.0), shadow_blur: 18.0, shadow_dy: 6.0, shadow_alpha: 0.5 }
+    nako.ui.popup(mut v, "settings", at.x, top, width, true, .None, look, Msg.CloseMenu) { mut v =>
+        words(mut v, "title", "Show settings", 17.0, HEADING, white(1.0))
+        s.season_switch(mut v, show, width - 32.0, error)
     }
 }
 
@@ -401,8 +423,7 @@ fn App.show_page(s: App, mut v: ui.View<Msg>, l: Layout, index: u64) {
     let title = if show.show_seasons { s.lib.season_label(show, season) } else if show.media.is_movie() { "Movie" } else { "Episodes" }
     if l.wide() {
         v.row("body", ui.Box { gap: 32.0, pad: pads(l.edge, 16.0, l.edge, 0.0) }) { mut v =>
-            if show.show_seasons { v.col("seasons", ui.Box { w: .Fixed(230.0), gap: 10.0 }) { mut v =>
-                s.season_switch(mut v, show, 230.0)
+            if show.show_seasons { v.col("seasons", ui.Box { w: .Fixed(230.0), gap: 10.0, pad: ui.Insets.xy(0.0, 6.0) }) { mut v =>
                 for i in 0..show.seasons.len() { s.season_item(mut v, show, i, picked, 230.0, 44.0) }
             } }
             s.episode_list(mut v, l, show, season, title, if show.show_seasons { l.inner() - 262.0 } else { l.inner() })
@@ -411,7 +432,6 @@ fn App.show_page(s: App, mut v: ui.View<Msg>, l: Layout, index: u64) {
         v.col("body", ui.Box { gap: 20.0, pad: pads(0.0, 16.0, 0.0, 0.0) }) { mut v =>
             if l.narrow() { v.col("info", ui.Box { pad: ui.Insets.xy(l.edge, 0.0) }) { mut v => s.about(mut v, show, l.inner()) } }
             if show.show_seasons {
-                v.col("labels", ui.Box { pad: ui.Insets.xy(l.edge, 0.0) }) { mut v => s.season_switch(mut v, show, l.inner()) }
                 strip(mut v, "seasons", l, l.edge, 82.0, 10.0) { mut v => for i in 0..show.seasons.len() { s.season_item(mut v, show, i, picked, if s.lib.named(show) { 206.0 } else { 156.0 }, 36.0) } }
             }
             v.col("episodes", ui.Box { pad: ui.Insets.xy(l.edge, 0.0) }) { mut v => s.episode_list(mut v, l, show, season, title, l.inner()) }

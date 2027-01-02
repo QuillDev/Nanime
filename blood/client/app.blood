@@ -31,6 +31,7 @@ pub enum Msg {
     Pick(u64)
     Season(u64)
     SeasonNames
+    ShowSettings { button: ui.Id }
     Filter(Filter)
     Sort(Sort)
     Play { rel: str }
@@ -298,7 +299,7 @@ pub fn App.on(mut s: App, msg: Msg) {
         .Query(change) => { let _ = s.lib.query.apply_change(change); s.lib.page = 0; return }
         .Results => { s.focus = s.first_result(); return }
         .Menu { button, episode } => { s.lib.menu = .Some(Menu { button, episode }); return }
-        .CloseMenu => { s.lib.menu = .None; return }
+        .CloseMenu => { s.sheet_pull = .None; s.lib.menu = .None; return }
         .Mark { episode, watched } => { s.lib.menu = .None; s.mark(episode, watched); return }
         .RetryMarks => { s.send_mark(); return }
         .Visit { url } => { s.lib.menu = .None; put(Visit { url: url.clone() }, mut s.out); return }
@@ -327,6 +328,7 @@ pub fn App.on(mut s: App, msg: Msg) {
         .Pick(i) => { s.lib.selected = .Some(i); s.lib.season = .None; if !s.at.is_none() { s.landing = .Some(ui.key("browse").child("show").child("page").child("body").child("hero").child("copy").child("actions").child("play").child("hit")) }; return }
         .Season(i) => { s.lib.season = .Some(i); return }
         .SeasonNames => { s.toggle_names(); return }
+        .ShowSettings { button } => { s.lib.menu = .Some(Menu { button, episode: .None, settings: true }); return }
         .Filter(f) => { s.lib.filter = f; s.lib.page = 0; return }
         .Sort(o) => { s.lib.sort = o; s.lib.page = 0; return }
         .Play { rel } => { s.choose(rel); return }

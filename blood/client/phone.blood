@@ -109,7 +109,7 @@ fn App.stop_pairing(mut s: App) { if s.auth.pairing is .Some(_) { s.auth.pairing
 pub fn App.back(mut s: App) -> bool {
     if s.tracker.prompt is .Some(_) { s.close_score(); return true }
     if s.admin.picker is .Some(_) { s.admin.picker = .None; return true }
-    if s.lib.menu is .Some(_) { s.lib.menu = .None; return true }
+    if s.lib.menu is .Some(_) { s.on(.CloseMenu); return true }
     if !s.admin.matcher.key.is_empty() { s.close_match(); return true }
     if s.admin.editor.step is .Some(_) { s.close_editor(); return true }
     if s.admin.bell is .Some(_) { s.admin.bell = .None; return true }
